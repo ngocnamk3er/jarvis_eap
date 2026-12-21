@@ -129,7 +129,22 @@ router), `infra/penpot/.env`, `infra/spec-mcp/.env`. Token Jenkins nằm trong D
 
 - `backend/data/backup-2026-12-21-before-rename/`: DB, 2 bare repo, 2 job Jenkins trước khi đổi tên.
 - `backend/data/platform.db.bak-2026-12-21-before-sandbox*`, `…-before-spec`, các bản 2026-12-19: DB trước từng bước.
-- Code: GitHub `jarvis_eap`. Dữ liệu (`backend/data/`) **chưa có bản sao ngoài máy**.
+- Code: GitHub `jarvis_eap`, nhánh `main`.
+- **Dữ liệu** (`backend/data/`, trừ `.venv`/`node_modules`): bản mã hoá gpg AES-256 ở nhánh **`backup-data`** của
+  `jarvis_eap`; chỉ giữ bản mới nhất. Bản đầu: 2026-12-21 23:08, 6 MB, đã tải về giải mã thử được.
+  - Chạy lại (nên chạy sau mỗi buổi làm): `infra/backup/backup-data.sh`.
+  - Mật khẩu: `~/.config/jarvis-mvp/backup-passphrase` (mode 600). **Phải chép sang trình quản lý mật khẩu**, nếu
+    không thì mất máy là mất luôn chìa để mở backup.
+  - Khôi phục trên máy mới:
+
+    ```bash
+    git clone --single-branch -b backup-data git@github.com:ngocnamk3er/jarvis_eap.git backup && cd backup
+    gpg --batch --pinentry-mode loopback --passphrase-file ~/.config/jarvis-mvp/backup-passphrase \
+        -d jarvis-mvp-data-*.tar.gz.gpg | tar -xzf -      # ra thư mục data/
+    # chép data/ vào jarvis-platform-mvp/backend/data/, rồi tạo lại .venv trong các workspace nếu cần
+    ```
+
+  - Khi clone code, dùng `git clone --single-branch -b main …` để không tải nhánh backup.
 
 ## 8. Dọn dẹp (tuỳ chọn, chưa làm)
 
