@@ -1,5 +1,7 @@
 # Jarvis Engineering Platform — MVP
 
+> Picking this up again? Read [docs/HANDOVER.md](docs/HANDOVER.md) first (state, restart steps, open decisions).
+
 An agent-native multi-role engineering web platform built with **Next.js (Light/Dark theme)** + **FastAPI** + **SQLite** + **Real Server Executor (Local / SSH / Docker)** + **HTTP MCP Client**.
 
 ## Key Capabilities

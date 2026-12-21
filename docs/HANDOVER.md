@@ -1,0 +1,139 @@
+# Bàn giao — Jarvis Platform MVP
+
+Cập nhật: **2026-12-21 (tối)**. Đọc mục 1–3 là đủ để làm tiếp; các mục sau dùng khi cần tra cứu.
+
+## 1. Tóm tắt
+
+- **Là gì:** prototype nền tảng agent theo vai trò (PO, PM, BA, DEV, REVIEWER, TESTER, DEVOPS + Tech Lead là người).
+  Backend FastAPI + SQLite (:8000), frontend Next.js (:3000). Agent chỉ có một tool `bash`; MCP chỉ dùng cho dịch vụ
+  bên ngoài (Jira mock, Playwright, Penpot, Mermaid, draw.io, Jenkins). Merge luôn do người làm.
+- **Project demo:** **Pay-Core** (`proj_pay_core`, Jira key `PAY`), một service refunds nhỏ, deploy qua
+  Jenkins + ArgoCD lên cluster minikube `pay-mvp` (dev / staging / production).
+- **Workspace của từng người** (Nam, Linh, Huy, Minh) là **microVM Kata** trên cluster minikube `kata-poc`
+  (agent-sandbox), clone code qua git server HTTP, xem web app trong VM bằng **Preview**.
+- **Code:** `~/workspace/jarvis-all/jarvis-platform-mvp`, git, remote `origin` =
+  `git@github.com:ngocnamk3er/jarvis_eap.git` (private). Không có trong git: mọi `.env`, `backend/data/`, video demo.
+- Mở **http://localhost:3000** → chọn vai trò ở thanh trên cùng (không có đăng nhập).
+
+## 2. Việc đang chờ quyết định
+
+| # | Việc | Ai | Ghi chú |
+|---|---|---|---|
+| 1 | **MR !9 `spec-baseline`**: Tech Lead duyệt spec, rồi maintainer merge | Hai Dang (TECH_LEAD) → Quang Do | Phải merge **trước** !8. Bộ spec gốc do Claude viết từ code, chưa ai review. |
+| 2 | **MR !8** (PAY-418, spec do BA agent viết) | như trên | Dựng trên !9; thử merge-tree: cả hai merge sạch. |
+| 3 | **MR !10 `chore-rename-pay-core`**: đổi tiêu đề trang refunds sang "Pay Core" | Quang Do merge | 118 test pass. Merge xong Jenkins tự deploy dev; staging/prod release qua DEVOPS như thường. |
+| 4 | Agent làm quá phần được hỏi ("@ba hi" chạy cả chuỗi BA→PO→PM, sửa ticket) | anh | Đề xuất: chỉ làm đúng việc được hỏi; tự handoff chỉ DEV↔REVIEWER, TESTER→DEV. Chưa trả lời. |
+| 5 | Đăng nhập Keycloak thay cho nút chuyển vai trò | anh | Chưa trả lời. |
+| 6 | Deploy Jarvis lên server/cluster chung để người khác dùng | anh | Hiện chỉ chạy trên máy này; preview cần tên miền wildcard (`preview_domain`). |
+| 7 | Cho TESTER mở Preview (kiểm thử nhánh trước khi merge) | anh | Cần cấp vé cho agent + thêm origin vào Playwright MCP. |
+
+Đã quyết, không làm nữa: 4 server môi trường (DEV/TEST/STAGING/PRODUCTION) **để `local` trên máy**, không đưa vào
+sandbox (2026-12-21). Các hướng đã bàn nếu làm sau: ops console dạng sandbox + RBAC theo namespace; pod app chạy
+Kata bằng `runtimeClassName` trong Deployment. **Không** dùng `Sandbox` cho môi trường app: đã thử, controller không
+thay pod khi đổi image nên ArgoCD báo Synced mà vẫn chạy bản cũ.
+
+## 3. Khởi động lại sau khi tắt máy
+
+Theo thứ tự. Các container docker (Jenkins, Penpot, spec MCP/draw.io, `pay-registry`, `pay-gitops`) tự chạy lại.
+
+```bash
+cd ~/workspace/jarvis-all/jarvis-platform-mvp
+
+# 1. hai cluster
+minikube start -p pay-mvp --keep-context
+minikube start -p kata-poc --keep-context
+minikube -p kata-poc ssh -- sudo mount -o remount,size=3G /dev/shm   # BẮT BUỘC, mất sau mỗi lần restart node
+docker inspect kata-poc --format '{{json .NetworkSettings.Networks}}' | grep -q pay-mvp \
+  || docker network connect pay-mvp kata-poc                         # để sandbox gọi được dev/staging/prod
+
+# 2. các process (mỗi lệnh một terminal, hoặc chạy nền)
+(cd backend && .venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload --reload-dir app)
+(cd frontend && npm run dev)
+(cd backend && .venv/bin/uvicorn app.git_http:app --host 192.168.67.1 --port 8100)  # cần kata-poc đã lên
+(cd backend && .venv/bin/uvicorn app.preview:app --host 127.0.0.1 --port 8102)
+(cd infra/penpot/bridge && set -a && . ../.env && set +a && node bridge.mjs)
+# Playwright MCP cho TESTER: lệnh đầy đủ trong README.md, mục "Optional services"
+```
+
+Kiểm tra nhanh:
+
+```bash
+curl -s localhost:8000/api/health
+kubectl --context kata-poc -n jarvis-ws get sandbox            # 4 cái READY True
+kubectl --context pay-mvp -n argocd get applications           # Synced / Healthy
+curl -s -X POST localhost:8000/api/servers/srv_u_nam/exec -H 'content-type: application/json' \
+  -d '{"command":"uname -r; git log -1 --oneline"}'            # kernel 6.18.x = đang ở trong VM Kata
+```
+
+Nếu sandbox không READY (thường do quên remount `/dev/shm` trước khi pod chạy): remount, rồi tạm dừng và chạy lại
+nó. Ổ dữ liệu được giữ.
+
+```bash
+kubectl --context kata-poc -n jarvis-ws patch sandbox ws-srv-u-nam --type merge -p '{"spec":{"operatingMode":"Suspended"}}'
+kubectl --context kata-poc -n jarvis-ws patch sandbox ws-srv-u-nam --type merge -p '{"spec":{"operatingMode":"Running"}}'
+```
+
+## 4. Đã làm ngày 2026-12-21
+
+1. **Tech Lead duyệt spec**: MR đụng `docs/spec/` cần TECH_LEAD duyệt đúng commit đầu MR rồi maintainer mới merge
+   được; push mới thì phải duyệt lại. Bộ spec gốc được chuyển khỏi main sang MR !9.
+2. **Kata PoC** trên `kata-poc`: Kata 4.5.0 (`kata-qemu-runtime-rs`) + agent-sandbox v1.0.15. Đo được: kernel riêng
+   6.18.62, cold start ~3.5 s, thêm ~300 MB RAM mỗi VM.
+3. **Git server HTTP** (`app/git_http.py`): `git http-backend`, mỗi thành viên một token (DB chỉ lưu SHA-256);
+   push lên `main` vẫn bị hook chặn.
+4. **Server chế độ `sandbox`**: 4 server cá nhân chạy trong VM Kata (`ws-srv-u-*`, ns `jarvis-ws`), clone vào
+   `/workspace/pay-core`. Image `jarvis-ws:0.3` có Python, Node 20, npm, git, pytest. Xoá server chỉ tạm dừng VM, giữ ổ.
+5. **Preview** (`app/preview.py`): Servers → thẻ sandbox → **Preview** → chọn cổng. Mỗi preview một origin riêng
+   `http://<cổng>--<sandbox>.localhost:8102`; HTTP + WebSocket (hot reload Vite chạy được); ai trong project cũng mở
+   được (vé HMAC 60 s → cookie 8 h); cổng 8888 bị chặn. Dev server phải nghe `0.0.0.0`.
+6. **Sửa lỗi** lệnh chạy nền (`npm run dev &`) làm tool bash của agent treo 45 s → giờ trả về ngay.
+7. **Đổi tên project** sang Pay-Core ở mọi nơi (source, DB, repo, job Jenkins, ArgoCD, sandbox, Penpot) và đưa
+   code lên GitHub `jarvis_eap`.
+
+Test backend: **34 passed** (`cd backend && .venv/bin/python -m pytest -q tests`).
+
+## 5. Bẫy đã biết
+
+- `/dev/shm` của node kata-poc chỉ 64 MB → qemu lỗi "kvm run failed Bad address". Phải remount sau mỗi lần restart.
+- inotify của host phải ≥ 1024 instances (đã đặt vĩnh viễn ở `/etc/sysctl.d/99-inotify.conf`), nếu không kube-proxy chết.
+- `kubectl port-forward` không vào được pod Kata; mọi lưu lượng đi qua sandbox-router (NodePort 30880, cần token).
+- Router: không nhận HEAD/OPTIONS, giải nén gzip mà vẫn để header `Content-Encoding`, bỏ header `Authorization` của
+  app. Preview proxy đã xử lý hai cái đầu; cái thứ ba là giới hạn (cookie thì vẫn qua).
+- Node kata-poc có 4 GB; 4 VM đang dùng ~2.1 GB. Chưa có tự tạm dừng VM khi rảnh, chưa có chặn egress.
+- Backend chạy `--reload`: sửa `backend/app/db.py` là nó khởi động lại và chạy migration ngay trên DB thật.
+- `*.localhost` chỉ mở được trên chính máy này.
+- Agent-sandbox: với sandbox được *claim* thì xoá SandboxClaim, không xoá Sandbox (ở MVP không dùng claim).
+
+## 6. Bản đồ code
+
+| Ở đâu | Là gì |
+|---|---|
+| `backend/app/services/agent_runner.py` | prompt, vòng tool, handoff/delegate, điều phối |
+| `backend/app/services/executor.py` | chạy lệnh trên server: local / ssh / docker / sandbox, guard read-only |
+| `backend/app/services/sandbox.py` | tạo/tạm dừng sandbox, chạy lệnh qua router, cấp token git, provision |
+| `backend/app/git_http.py`, `backend/app/preview.py` | hai process phụ: git server (:8100), preview proxy (:8102) |
+| `backend/app/services/preview.py` | vé/cookie preview, dò cổng |
+| `backend/app/services/code_host.py` | code host local (bare repo) / GitLab, MR, merge |
+| `backend/app/services/spec_review.py`, `spec_tools.py` | Tech Lead gate; Mermaid/draw.io lưu vào repo |
+| `backend/app/services/deploy.py` | gọi Jenkins, đọc trạng thái 3 môi trường |
+| `backend/app/db.py` | schema, seed, migration |
+| `frontend/src/components/` | các màn hình (ServersView, CodeView, SpecView, WorkspaceView…) |
+| `infra/sandbox/` | Kata, router, namespace, image workspace — **README có toàn bộ bước cài** |
+| `infra/deploy/` | Jenkins jobs, GitOps, ArgoCD apps, git server GitOps |
+| `infra/penpot/`, `infra/spec-mcp/`, `infra/gitlab-jenkins/` | Penpot + bridge, Mermaid/draw.io, hướng dẫn nối GitLab thật (chưa làm) |
+
+Bí mật chỉ nằm trong các file `.env` (không có trong git): `backend/.env` (khoá LLM), `infra/sandbox/.env` (token
+router), `infra/penpot/.env`, `infra/spec-mcp/.env`. Token Jenkins nằm trong DB.
+
+## 7. Sao lưu
+
+- `backend/data/backup-2026-12-21-before-rename/`: DB, 2 bare repo, 2 job Jenkins trước khi đổi tên.
+- `backend/data/platform.db.bak-2026-12-21-before-sandbox*`, `…-before-spec`, các bản 2026-12-19: DB trước từng bước.
+- Code: GitHub `jarvis_eap`. Dữ liệu (`backend/data/`) **chưa có bản sao ngoài máy**.
+
+## 8. Dọn dẹp (tuỳ chọn, chưa làm)
+
+- Nhánh thử `sandbox-smoke-2026-12-21` (một commit rỗng) trong repo app.
+- App Vite demo trong sandbox của Nam: `~/preview-demo`, đang chạy ở cổng 5173 (mất khi VM khởi động lại).
+- 4 video trong `docs/` vẫn mang tên project cũ trong hình; quay lại sau khi merge !10 nếu cần.
+- Lịch sử commit/nhánh cũ của repo app và các bản sao lưu DB vẫn có tên cũ (chỉ trên máy, không lên GitHub).
