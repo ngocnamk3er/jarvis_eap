@@ -1,0 +1,361 @@
+export type RoleType = "PO" | "PM" | "BA" | "DEV" | "REVIEWER" | "TESTER" | "DEVOPS" | "TECH_LEAD";
+export type GitMode = "local" | "gitlab";
+export type JiraMode = "mock" | "cloud" | "server";
+export const PROJECT_THREAD = "_project";
+export type ExecMode = "local" | "ssh" | "docker" | "sandbox";
+
+export interface Project {
+  id: string;
+  name: string;
+  key: string;
+  description: string;
+  created_at: string;
+  jira_mode: JiraMode;
+  jira_project_key: string;
+  git_mode: GitMode;
+}
+
+export interface Member {
+  id: string;
+  project_id: string;
+  name: string;
+  email: string;
+  role: RoleType;
+  is_maintainer: boolean;
+}
+
+export interface ServerItem {
+  id: string;
+  project_id: string;
+  name: string;
+  scope: "project_env" | "personal";
+  env_tier: "dev" | "test" | "staging" | "production" | "personal";
+  owner_member_id: string | null;
+  exec_mode: ExecMode;
+  host: string;
+  port: number;
+  username: string;
+  ssh_key_path: string;
+  docker_container: string;
+  work_dir: string;
+  runtime_stack: string;
+  read_only: boolean;
+  status: string;
+}
+
+export interface ExecResult {
+  server_id: string;
+  server_name: string;
+  exec_mode: ExecMode;
+  command: string;
+  exit_code: number;
+  stdout: string;
+  stderr: string;
+  duration_ms: number;
+  blocked: boolean;
+}
+
+export interface AgentConfig {
+  id: string;
+  project_id: string;
+  member_id: string;
+  role: RoleType;
+  display_name: string;
+  model: string;
+  system_prompt: string;
+  default_server_id: string | null;
+}
+
+export interface McpServer {
+  id: string;
+  member_id: string;
+  name: string;
+  category: string;
+  transport: string;
+  url: string;
+  description: string;
+  enabled: boolean;
+  headers: Record<string, string>; // values are masked by the server
+  discovered_tools: string[];
+  allowed_tools: string[]; // empty: every discovered tool
+}
+
+export interface McpAuth {
+  type: "basic" | "bearer" | "query" | "none";
+  username?: string;
+  token?: string;
+  param?: string; // query: the URL parameter that carries the token (Penpot MCP: userToken)
+}
+
+export interface SpecTree {
+  ref: string;
+  refs: { name: string; label: string; iid: number | null }[];
+  dir: string;
+  files: string[];
+}
+
+export interface DeployEnv {
+  name: string;
+  url: string;
+  ok: boolean;
+  version: string;
+  detail: string;
+}
+
+export interface DeployBuild {
+  job: string;
+  number: number;
+  name: string;
+  result: string; // SUCCESS | FAILURE | RUNNING | ...
+  timestamp: number | null;
+  duration_ms: number | null;
+  url: string;
+}
+
+export interface DeployStatus {
+  configured: boolean;
+  jenkins_url?: string;
+  argocd_url?: string;
+  ci_job?: string;
+  promote_job?: string;
+  envs: DeployEnv[];
+  builds: DeployBuild[];
+}
+
+export interface JiraIssue {
+  key: string;
+  summary: string;
+  description: string;
+  status: string;
+  status_category: "todo" | "in_progress" | "done";
+  issue_type: string;
+  priority: string;
+  assignee: string;
+  url: string;
+  updated: string;
+  comments: { author: string; body: string; created_at: string }[];
+}
+
+export interface JiraConfig {
+  jira_mode: JiraMode;
+  jira_base_url: string;
+  jira_email: string;
+  jira_project_key: string;
+  has_token: boolean;
+  status_map: Partial<Record<RoleType, string>>;
+}
+
+export interface PendingHandoff {
+  role: RoleType;
+  summary: string;
+  from_role: RoleType;
+  from_name: string;
+  reason: string;
+}
+
+export interface ThreadInfo {
+  thread_key: string;
+  active_role: RoleType;
+  updated_at: string;
+  pending_handoff: PendingHandoff | null;
+}
+
+export interface ThreadTurnResult {
+  messages: ThreadMessage[];
+  switched_server_id: string | null;
+  active_role: RoleType;
+  issue: JiraIssue | null;
+  pending_handoff: PendingHandoff | null;
+  llm_mode: string;
+}
+
+export interface ToolCallRecord {
+  tool: string;
+  summary: string;
+  output: string;
+  ok: boolean;
+  images?: string[]; // screenshots the tool returned
+}
+
+export interface ThreadMessage {
+  id: string;
+  thread_key: string;
+  sender_type: "human" | "agent" | "system";
+  sender_name: string;
+  role: RoleType;
+  content: string;
+  tool_calls: ToolCallRecord[];
+  target_server_id: string | null;
+  created_at: string;
+}
+
+export interface CodeConfig {
+  git_mode: GitMode;
+  git_base_url: string;
+  git_project_path: string;
+  git_default_branch: string;
+  ci_command: string;
+  has_token: boolean;
+  remote_url: string;
+  web_url: string;
+}
+
+export interface MergeRequest {
+  iid: number;
+  title: string;
+  description: string;
+  source_branch: string;
+  target_branch: string;
+  state: "opened" | "merged" | "closed";
+  author: string;
+  issue_key: string;
+  url: string;
+  sha: string;
+  pipeline: "none" | "running" | "success" | "failed";
+  approved_by: string[];
+  changes_requested: boolean;
+  merged_by: string;
+  notes: { author: string; body: string; kind: string; created_at: string }[];
+  pipeline_log: string;
+  /** docs/spec files this MR changes; non-empty means the Tech Lead must approve the head before merge */
+  spec_files: string[];
+  spec_reviewers: string[];
+  spec_approved_by: string;
+  spec_approved_sha: string;
+  spec_approval_current: boolean;
+}
+
+async function req<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    ...init,
+    headers: {
+      "Content-Type": "application/json",
+      ...(init?.headers || {}),
+    },
+  });
+  if (!res.ok) {
+    const detail = await res.text();
+    throw new Error(detail || `HTTP ${res.status}`);
+  }
+  return res.json() as Promise<T>;
+}
+
+export const api = {
+  health: () => req<{ status: string; llm_configured: boolean; llm_model: string }>("/api/health"),
+
+  listProjects: () => req<Project[]>("/api/projects"),
+  createProject: (body: { name: string; key: string; description: string }) =>
+    req<Project>("/api/projects", { method: "POST", body: JSON.stringify(body) }),
+
+  listMembers: (projectId: string) => req<Member[]>(`/api/projects/${projectId}/members`),
+  addMember: (projectId: string, body: { name: string; email: string; role: RoleType }) =>
+    req<Member>(`/api/projects/${projectId}/members`, { method: "POST", body: JSON.stringify(body) }),
+
+  listServers: (projectId: string) => req<ServerItem[]>(`/api/servers?project_id=${projectId}`),
+  createServer: (body: Partial<ServerItem> & { project_id: string; name: string }) =>
+    req<ServerItem>("/api/servers", { method: "POST", body: JSON.stringify(body) }),
+  updateServer: (serverId: string, body: Partial<ServerItem>) =>
+    req<ServerItem>(`/api/servers/${serverId}`, { method: "PATCH", body: JSON.stringify(body) }),
+  testServer: (serverId: string) => req<ExecResult>(`/api/servers/${serverId}/test`, { method: "POST" }),
+  listPorts: (serverId: string) =>
+    req<{ ports: { port: number; loopback: boolean }[] }>(`/api/servers/${serverId}/ports`),
+  openPreview: (serverId: string, senderMemberId: string, port: number) =>
+    req<{ url: string; origin: string }>(`/api/servers/${serverId}/preview`, {
+      method: "POST",
+      body: JSON.stringify({ sender_member_id: senderMemberId, port }),
+    }),
+  execServer: (serverId: string, command: string) =>
+    req<ExecResult>(`/api/servers/${serverId}/exec`, { method: "POST", body: JSON.stringify({ command }) }),
+  listFiles: (serverId: string) =>
+    req<{ server_id: string; files: { path: string; is_dir: boolean; size: number }[] }>(`/api/servers/${serverId}/files`),
+  readFile: (serverId: string, path: string) =>
+    req<{ path: string; content: string }>(`/api/servers/${serverId}/files/read`, {
+      method: "POST",
+      body: JSON.stringify({ path }),
+    }),
+  writeFile: (serverId: string, path: string, content: string) =>
+    req<{ ok: boolean; message: string }>(`/api/servers/${serverId}/files/write`, {
+      method: "POST",
+      body: JSON.stringify({ path, content }),
+    }),
+
+  listAgents: (projectId: string) => req<AgentConfig[]>(`/api/agents?project_id=${projectId}`),
+  updateAgent: (agentId: string, body: Partial<AgentConfig>) =>
+    req<AgentConfig>(`/api/agents/${agentId}`, { method: "PATCH", body: JSON.stringify(body) }),
+
+  listMcps: (memberId: string) => req<McpServer[]>(`/api/mcps?member_id=${memberId}`),
+  createMcp: (body: { member_id: string; name: string; category: string; url: string; description: string; enabled: boolean }) =>
+    req<McpServer>("/api/mcps", { method: "POST", body: JSON.stringify(body) }),
+  updateMcp: (mcpId: string, body: Partial<McpServer> & { auth?: McpAuth }) =>
+    req<McpServer>(`/api/mcps/${mcpId}`, { method: "PATCH", body: JSON.stringify(body) }),
+  deleteMcp: (mcpId: string) => req<{ deleted: boolean }>(`/api/mcps/${mcpId}`, { method: "DELETE" }),
+  discoverMcp: (mcpId: string) =>
+    req<{ ok: boolean; tools: string[]; detail: string }>(`/api/mcps/${mcpId}/discover`, { method: "POST" }),
+
+  getJira: (projectId: string) => req<JiraConfig>(`/api/projects/${projectId}/jira`),
+  updateJira: (projectId: string, body: Partial<Omit<JiraConfig, "has_token">> & { jira_api_token?: string }) =>
+    req<JiraConfig>(`/api/projects/${projectId}/jira`, { method: "PUT", body: JSON.stringify(body) }),
+  testJira: (projectId: string) =>
+    req<{ ok: boolean; detail: string }>(`/api/projects/${projectId}/jira/test`, { method: "POST" }),
+
+  listIssues: (projectId: string) =>
+    req<{ mode: JiraMode; jira_key: string; statuses: string[]; issues: JiraIssue[] }>(`/api/projects/${projectId}/issues`),
+  getIssue: (projectId: string, key: string) => req<JiraIssue>(`/api/projects/${projectId}/issues/${key}`),
+  createIssue: (projectId: string, body: { summary: string; description: string }) =>
+    req<JiraIssue>(`/api/projects/${projectId}/issues`, { method: "POST", body: JSON.stringify(body) }),
+  listTransitions: (projectId: string, key: string) =>
+    req<{ statuses: string[] }>(`/api/projects/${projectId}/issues/${key}/transitions`),
+  transitionIssue: (projectId: string, key: string, status: string) =>
+    req<JiraIssue>(`/api/projects/${projectId}/issues/${key}/transition`, {
+      method: "POST",
+      body: JSON.stringify({ status }),
+    }),
+
+  listThreads: (projectId: string) => req<ThreadInfo[]>(`/api/projects/${projectId}/threads`),
+  listThreadMessages: (projectId: string, threadKey: string) =>
+    req<ThreadMessage[]>(`/api/projects/${projectId}/threads/${threadKey}/messages`),
+  chatThread: (projectId: string, threadKey: string, body: { sender_member_id: string; message: string; target_server_id: string | null }) =>
+    req<ThreadTurnResult>(`/api/projects/${projectId}/threads/${threadKey}/chat`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  approveHandoff: (projectId: string, threadKey: string, senderMemberId: string) =>
+    req<ThreadTurnResult>(`/api/projects/${projectId}/threads/${threadKey}/handoff/approve`, {
+      method: "POST",
+      body: JSON.stringify({ sender_member_id: senderMemberId }),
+    }),
+  getCode: (projectId: string) => req<CodeConfig>(`/api/projects/${projectId}/code`),
+  getSpec: (projectId: string, ref = "") =>
+    req<SpecTree>(`/api/projects/${projectId}/spec?ref=${encodeURIComponent(ref)}`),
+  getSpecFile: (projectId: string, path: string, ref = "") =>
+    req<{ path: string; ref: string; content: string }>(
+      `/api/projects/${projectId}/spec/file?path=${encodeURIComponent(path)}&ref=${encodeURIComponent(ref)}`,
+    ),
+  getDeploy: (projectId: string) => req<DeployStatus>(`/api/projects/${projectId}/deploy`),
+  updateCode: (projectId: string, body: Partial<Omit<CodeConfig, "has_token" | "remote_url" | "web_url">> & { git_token?: string }) =>
+    req<CodeConfig>(`/api/projects/${projectId}/code`, { method: "PUT", body: JSON.stringify(body) }),
+  testCode: (projectId: string) =>
+    req<{ ok: boolean; detail: string }>(`/api/projects/${projectId}/code/test`, { method: "POST" }),
+  setupCode: (projectId: string) =>
+    req<{ ok: boolean; report: string[] }>(`/api/projects/${projectId}/code/setup`, { method: "POST" }),
+  listMrs: (projectId: string, state = "all") => req<MergeRequest[]>(`/api/projects/${projectId}/code/mrs?state=${state}`),
+  getMr: (projectId: string, iid: number) => req<MergeRequest>(`/api/projects/${projectId}/code/mrs/${iid}`),
+  getMrDiff: (projectId: string, iid: number) => req<{ diff: string }>(`/api/projects/${projectId}/code/mrs/${iid}/diff`),
+  mergeMr: (projectId: string, iid: number, senderMemberId: string) =>
+    req<MergeRequest>(`/api/projects/${projectId}/code/mrs/${iid}/merge`, {
+      method: "POST",
+      body: JSON.stringify({ sender_member_id: senderMemberId }),
+    }),
+
+  approveSpec: (projectId: string, iid: number, senderMemberId: string) =>
+    req<MergeRequest>(`/api/projects/${projectId}/code/mrs/${iid}/spec-approve`, {
+      method: "POST",
+      body: JSON.stringify({ sender_member_id: senderMemberId }),
+    }),
+
+  dismissHandoff: (projectId: string, threadKey: string, senderMemberId: string) =>
+    req<ThreadTurnResult>(`/api/projects/${projectId}/threads/${threadKey}/handoff/dismiss`, {
+      method: "POST",
+      body: JSON.stringify({ sender_member_id: senderMemberId }),
+    }),
+};

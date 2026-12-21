@@ -1,0 +1,22 @@
+# secrets: every .env stays on this machine (an .env.example is fine)
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+
+# runtime data: database, repos, workspaces, screenshots, backups
+backend/data/
+
+# demo videos (large, and they show the old project name on screen)
+docs/*.mp4
+
+# dependencies and build output
+node_modules/
+.venv/
+.next/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+*.tsbuildinfo

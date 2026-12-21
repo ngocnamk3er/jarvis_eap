@@ -1,0 +1,121 @@
+# Workspace sandboxes (agent-sandbox on Kata)
+
+A server row with `exec_mode = "sandbox"` is not a machine we connect to: it is a
+[agent-sandbox](https://github.com/kubernetes-sigs/agent-sandbox) `Sandbox` in our own cluster,
+running as a **Kata Containers microVM** (its own kernel, KVM-isolated). The backend creates it on
+first use, and the agent's `bash` tool runs inside it.
+
+```
+backend ──kubectl──▶ Sandbox ws-<server id>  (ns jarvis-ws, runtimeClass kata-qemu-runtime-rs)
+   │                     ▲  PVC "workspace" 5Gi at /workspace, HOME=/workspace/.home
+   └──HTTP + token──▶ sandbox-router (NodePort 30880) ──▶ POST :8888/execute
+sandbox ──git over HTTP, member's own token──▶ app.git_http (192.168.67.1:8100) ──▶ data/remotes/*.git
+```
+
+- One sandbox per **personal** server row, named `ws-<server id>` (`srv_u_nam` → `ws-srv-u-nam`).
+  A sandbox server needs an owner; the clone uses that member's git token and name/email.
+- Commands are sent as `timeout -k 5 N bash -c '<script>'` (the runtime runs argv, no shell).
+- First use provisions: git token (stored only as SHA-256 in `git_tokens`), credential helper,
+  `user.name`/`user.email`, clone (or fetch) of `http://192.168.67.1:8100/<project>.git` into `work_dir`.
+- Pushing to `main` over HTTP is refused by the same pre-receive hook as before: merges stay human-only.
+- Deleting the server row **suspends** the VM and keeps the Sandbox and its volume. Removing them is a
+  manual `kubectl -n jarvis-ws delete sandbox ws-…` once the member's files are no longer wanted.
+
+## Preview: open a web server running in a sandbox
+
+A front-end dev server, an API, Storybook or a test report started inside a sandbox opens in the browser at its
+own origin: `http://<port>--<sandbox>.localhost:8102/`, e.g. `http://5173--srv-u-nam.localhost:8102/`. On the card
+of a sandbox server, **Servers → Preview** lists the ports something listens on and opens one in a new tab.
+
+```
+browser ─▶ app.preview (127.0.0.1:8102) ──token + X-Sandbox-Pod-IP──▶ sandbox-router ─▶ <pod ip>:<port>
+              session cookie per origin            (HTTP and WebSocket, so hot reload works)
+```
+
+- The app runs at `/`, as on localhost: no base path to configure. `*.localhost` resolves to 127.0.0.1 in
+  Chrome and Firefox. A shared deployment would use a wildcard DNS name instead (`preview_domain`).
+- The dev server must listen on `0.0.0.0`, not only localhost: `npm run dev -- --host 0.0.0.0`, `next dev -H 0.0.0.0`.
+  It sees `Host: <pod ip>:<port>`, which Vite and Next accept without `allowedHosts`.
+- To call the dev environment's API from the page, proxy it in the dev server (Vite `server.proxy`:
+  `"/api": "http://192.168.77.2:30081"`): no CORS, and the browser does not need to reach the dev cluster.
+- Who: any member of the server's project (a reviewer or tester looks at a developer's work). Jarvis issues a
+  60-second HMAC ticket (`POST /api/servers/{id}/preview`); the proxy trades it for an HttpOnly cookie on that
+  origin only (8 h). Key: `backend/data/preview.key` (mode 600, made on first use).
+- Port 8888 (the runtime's command API) is never served. Non-GET requests and WebSockets from another origin are
+  refused; the dev server sees its own origin.
+- The router drops the request's `Authorization` header (it carries the router token), so an app that sends its own
+  bearer token from the page will not receive it through a preview. Cookies work.
+- All previews share the router's per-client limit of 64 WebSockets (the proxy is one client).
+- Commands now write their output to temp files before returning it, so `npm run dev &` in an agent's bash call
+  returns at once instead of holding the call open until the router's timeout.
+
+## Install (the `kata-poc` minikube profile on this machine)
+
+Needs KVM on the host (`/dev/kvm`), containerd as the node runtime, and no sudo except the sysctl step.
+
+```bash
+# 0. host, once (sudo): kube-proxy dies with "too many open files" otherwise
+sudo sysctl -w fs.inotify.max_user_instances=1024 fs.inotify.max_user_watches=524288
+echo -e 'fs.inotify.max_user_instances=1024\nfs.inotify.max_user_watches=524288' | sudo tee /etc/sysctl.d/99-inotify.conf
+
+# 1. cluster
+minikube start -p kata-poc --driver=docker --container-runtime=containerd --memory=4096 --cpus=4 --keep-context
+# virtio-fs needs shared memory; the node's /dev/shm is 64M. NOT persistent: redo after every node restart.
+minikube -p kata-poc ssh -- sudo mount -o remount,size=3G /dev/shm
+
+# 2. Kata 4.5.0 (chart from the GitHub release kata-deploy-4.5.0.tgz) -> RuntimeClass kata-qemu-runtime-rs
+helm --kube-context kata-poc install kata-deploy kata-deploy-4.5.0.tgz -n kube-system -f kata-values.yaml --wait
+
+# 3. agent-sandbox v1.0.15 (sandbox.yaml + extensions.yaml from the release)
+kubectl --context kata-poc apply -f sandbox.yaml -f extensions.yaml
+
+# 4. router (token in .env, never commit it), namespace + NetworkPolicy
+set -a && . ./.env && set +a
+kubectl --context kata-poc -n agent-sandbox-system create secret generic sandbox-router-auth \
+  --from-literal=auth-token="$SANDBOX_ROUTER_TOKEN"
+kubectl --context kata-poc apply -f router.yaml -f workspaces.yaml
+
+# 5. let sandboxes reach the dev/staging/production services on the pay-mvp cluster (TESTER/DEVOPS curl them).
+#    The two minikube networks are isolated by docker; this gives the kata-poc node a second NIC (192.168.77.3).
+#    It survives node restarts; undo with `docker network disconnect pay-mvp kata-poc`.
+docker network connect pay-mvp kata-poc
+
+# 6. workspace image (python-runtime-sandbox + git, make, pytest…), built inside the node
+minikube -p kata-poc image build -t jarvis-ws:0.3 -f Dockerfile.workspace .
+```
+
+`.env` holds `SANDBOX_ROUTER_TOKEN=…` (mode 600); the backend reads it from here.
+Settings (`backend/app/config.py`, env prefix as for the others): `sandbox_kube_context`, `sandbox_namespace`,
+`sandbox_router_url` (`http://192.168.67.2:30880`), `sandbox_image`, `sandbox_runtime_class`,
+`sandbox_cpu`/`sandbox_memory`/`sandbox_disk`, `git_http_url` (`http://192.168.67.1:8100`).
+
+## Run (after every reboot)
+
+```bash
+minikube start -p kata-poc --keep-context
+minikube -p kata-poc ssh -- sudo mount -o remount,size=3G /dev/shm
+# git server for the sandboxes, bound to the kata-poc docker network gateway (exists only while kata-poc is up)
+cd backend && .venv/bin/uvicorn app.git_http:app --host 192.168.67.1 --port 8100
+# preview proxy (its own port = its own origins)
+cd backend && .venv/bin/uvicorn app.preview:app --host 127.0.0.1 --port 8102
+```
+
+Then **Code → Set up workspaces** (or any command on the server) creates/starts the sandboxes.
+
+## Measured on this machine (2026-12-21)
+
+| | Kata | runc |
+|---|---|---|
+| kernel seen inside | 6.18.62 (guest) | host 7.0.0 |
+| CPU / memory seen | 2 vCPU / ~1.5 GB (the pod limits) | all 16 CPU / 30 GB of the host |
+| cold start | ~3.5 s | ~1 s |
+| extra memory per sandbox | ~300 MB (qemu + virtiofsd) | — |
+
+## Known gaps
+
+- No idle suspend yet: a sandbox runs until its server row is deleted or someone suspends it.
+- No egress policy: sandboxes can reach anything the node can (incl. the pay-mvp services and NodePorts).
+- Changing the image: build a new tag, set `sandbox_image`, then for each existing sandbox patch
+  `/spec/podTemplate/spec/containers/0/image` and suspend + resume it (`operatingMode`); the volume is kept.
+- `kubectl port-forward` to a Kata pod does not work; traffic goes through the router (pod IP / Service).
+- The node has 4 GB: about 4–5 sandboxes at a time.

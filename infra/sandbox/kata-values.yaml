@@ -1,0 +1,16 @@
+# PoC on minikube (docker driver, containerd): only the default Rust runtime with QEMU.
+shims:
+  disableAll: true
+  qemu-runtime-rs:
+    enabled: true
+    supportedArches: [amd64]
+    allowedHypervisorAnnotations: []
+    hypervisor:
+      rootless: false
+    containerd:
+      snapshotter: ""
+defaultShim:
+  amd64: qemu-runtime-rs
+runtimeClasses:
+  enabled: true
+  createDefault: false

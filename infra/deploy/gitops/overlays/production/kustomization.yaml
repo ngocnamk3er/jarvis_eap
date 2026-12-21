@@ -1,0 +1,23 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: pay-production
+resources: [../../base]
+replicas:
+  - name: refunds
+    count: 2
+patches:
+  - target: {kind: Service, name: refunds}
+    patch: |-
+      - op: replace
+        path: /spec/ports/0/nodePort
+        value: 30083
+# Jenkins changes the two lines below (CI bumps dev; the promote job copies dev -> staging -> production).
+images:
+  - name: pay-refunds
+    newName: 192.168.77.250:5000/pay-refunds
+    newTag: "5f29fb7"
+configMapGenerator:
+  - name: app-config
+    literals:
+      - APP_ENV=production
+      - APP_VERSION=5f29fb7

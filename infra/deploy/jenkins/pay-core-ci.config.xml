@@ -1,0 +1,66 @@
+<?xml version='1.1' encoding='UTF-8'?>
+<flow-definition plugin="workflow-job">
+  <description>jarvis-platform-mvp: test, build and push the refunds image after a merge to main, then deploy it to DEV via GitOps (ArgoCD).</description>
+  <keepDependencies>false</keepDependencies>
+  <properties><hudson.model.ParametersDefinitionProperty><parameterDefinitions><hudson.model.StringParameterDefinition><name>GIT_SHA</name><defaultValue></defaultValue><description>Commit to build (empty: tip of main)</description><trim>true</trim></hudson.model.StringParameterDefinition></parameterDefinitions></hudson.model.ParametersDefinitionProperty></properties>
+  <definition class="org.jenkinsci.plugins.workflow.cps.CpsFlowDefinition" plugin="workflow-cps">
+    <script>// pay-core-ci: after every merge to main (the platform starts it), or by hand.
+pipeline {
+  agent any
+  parameters { string(name: &#x27;GIT_SHA&#x27;, defaultValue: &#x27;&#x27;, description: &#x27;Commit to build (empty: tip of main)&#x27;) }
+  options { disableConcurrentBuilds(); buildDiscarder(logRotator(numToKeepStr: &#x27;30&#x27;)) }
+  environment {
+    APP_REPO = &#x27;/home/ngocnamk3er/workspace/jarvis-all/jarvis-platform-mvp/backend/data/remotes/proj_pay_core.git&#x27;
+    DEPLOY_REPO = &#x27;/home/ngocnamk3er/workspace/jarvis-all/jarvis-platform-mvp/backend/data/remotes/pay-core-deploy.git&#x27;
+    CI_SCRIPTS = &#x27;/home/ngocnamk3er/workspace/jarvis-all/jarvis-platform-mvp/infra/deploy/jenkins&#x27;
+    REGISTRY = &#x27;127.0.0.1:5001&#x27;
+    TOOLS = &#x27;pay-gitops-server:1&#x27;
+  }
+  stages {
+    stage(&#x27;Checkout&#x27;) {
+      steps {
+        sh &#x27;&#x27;&#x27;
+          rm -rf src
+          docker run --rm --volumes-from &quot;$(hostname)&quot; -v &quot;$APP_REPO:/src.git:ro&quot; -w &quot;$WORKSPACE&quot; --user &quot;$(id -u):$(id -g)&quot; $TOOLS git clone -q /src.git src
+          cd src
+          if [ -n &quot;$GIT_SHA&quot; ]; then git checkout -q &quot;$GIT_SHA&quot;; fi
+          git rev-parse --short=7 HEAD &gt; ../TAG
+          git log -1 --format=&#x27;%h  %an: %s&#x27;
+        &#x27;&#x27;&#x27;
+        script { currentBuild.displayName = &quot;#${env.BUILD_NUMBER} &quot; + readFile(&#x27;TAG&#x27;).trim() }
+      }
+    }
+    stage(&#x27;Test&#x27;) {
+      steps {
+        sh &#x27;&#x27;&#x27;
+          docker run --rm --network=host --volumes-from &quot;$(hostname)&quot; -w &quot;$WORKSPACE/src&quot; --user &quot;$(id -u):$(id -g)&quot; \
+            -e HOME=/tmp -e PYTHONDONTWRITEBYTECODE=1 python:3.13-slim \
+            sh -c &#x27;pip install -q --disable-pip-version-check --target /tmp/pt pytest &amp;&amp; PYTHONPATH=/tmp/pt python -m pytest -q -p no:cacheprovider&#x27;
+        &#x27;&#x27;&#x27;
+      }
+    }
+    stage(&#x27;Build &amp; push image&#x27;) {
+      steps {
+        sh &#x27;&#x27;&#x27;
+          TAG=$(cat TAG)
+          docker build --network=host -q -t &quot;$REGISTRY/pay-refunds:$TAG&quot; src
+          docker push -q &quot;$REGISTRY/pay-refunds:$TAG&quot;
+        &#x27;&#x27;&#x27;
+      }
+    }
+    stage(&#x27;Deploy to DEV (GitOps)&#x27;) {
+      steps {
+        sh &#x27;&#x27;&#x27;
+          TAG=$(cat TAG)
+          docker run --rm -v &quot;$DEPLOY_REPO:/deploy.git&quot; -v &quot;$CI_SCRIPTS:/ci:ro&quot; --user &quot;$(id -u):$(id -g)&quot; -e HOME=/tmp $TOOLS \
+            sh /ci/set-tag.sh dev &quot;$TAG&quot; &quot;ci: deploy $TAG to dev&quot;
+        &#x27;&#x27;&#x27;
+      }
+    }
+  }
+}
+</script>
+    <sandbox>true</sandbox>
+  </definition>
+  <disabled>false</disabled>
+</flow-definition>

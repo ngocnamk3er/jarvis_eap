@@ -1,0 +1,285 @@
+"""Workspace sandboxes: a member's server is a kubernetes-sigs/agent-sandbox `Sandbox` running on Kata.
+
+One Sandbox per server row with exec_mode "sandbox" (a member's personal workspace): its own VM (Kata), a
+persistent volume at /workspace, a Service the sandbox-router reaches it by. The platform:
+- creates it on first use and resumes it when it was suspended (spec.operatingMode);
+- provisions it once: a git token for its owner (git_tokens), git identity, and a clone of the project's
+  repository over HTTP (app.git_http) into the server's work_dir;
+- runs commands through the router's /execute (token required), each under `timeout`, from work_dir.
+
+The upstream runtime splits the command with shlex and runs it without a shell, so every command goes to it as
+`timeout ... bash -c '<command>'`.
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import re
+import shlex
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from app.config import settings
+from app.db import get_conn, now_iso
+
+API = "agents.x-k8s.io/v1beta1"
+ENV_FILE = Path(__file__).resolve().parents[3] / "infra" / "sandbox" / ".env"
+READ_MARKER = "bash -c " + shlex.quote('cat "$HOME/.jarvis-provisioned" 2>/dev/null')
+CHUNK = 48_000  # base64 characters per write: one argv string must stay under the kernel's 128 KiB
+
+_ready: set[str] = set()  # sandboxes seen ready and provisioned by this process
+_locks: dict[str, asyncio.Lock] = {}
+
+
+class SandboxError(Exception):
+    pass
+
+
+def _router_token() -> str:
+    if settings.sandbox_router_token:
+        return settings.sandbox_router_token
+    if ENV_FILE.exists():
+        for line in ENV_FILE.read_text().splitlines():
+            if line.startswith("SANDBOX_ROUTER_TOKEN="):
+                return line.split("=", 1)[1].strip()
+    raise SandboxError(f"No sandbox router token: set SANDBOX_ROUTER_TOKEN or create {ENV_FILE}")
+
+
+def sandbox_name(server: dict[str, Any]) -> str:
+    """A DNS label from the server id: srv_u_nam -> ws-srv-u-nam."""
+    return ("ws-" + re.sub(r"[^a-z0-9-]+", "-", server["id"].lower())).strip("-")[:60]
+
+
+def repo_url(project_id: str) -> str:
+    return f"{settings.git_http_url.rstrip('/')}/{project_id}.git"
+
+
+async def _kubectl(*args: str, stdin: str | None = None, timeout: int = 60) -> tuple[int, str]:
+    proc = await asyncio.create_subprocess_exec(
+        "kubectl", "--context", settings.sandbox_kube_context, "-n", settings.sandbox_namespace, *args,
+        stdin=asyncio.subprocess.PIPE if stdin is not None else None,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+    )
+    try:
+        out, _ = await asyncio.wait_for(proc.communicate(stdin.encode() if stdin is not None else None), timeout)
+    except asyncio.TimeoutError:
+        proc.kill()
+        return 124, f"kubectl {' '.join(args[:2])} timed out"
+    return proc.returncode or 0, out.decode(errors="replace")
+
+
+def manifest(name: str, server: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "apiVersion": API,
+        "kind": "Sandbox",
+        "metadata": {"name": name, "namespace": settings.sandbox_namespace,
+                     "labels": {"jarvis/server": server["id"], "jarvis/project": server["project_id"]}},
+        "spec": {
+            "service": True,
+            "podTemplate": {"spec": {
+                "runtimeClassName": settings.sandbox_runtime_class,
+                "containers": [{
+                    "name": "runtime",
+                    "image": settings.sandbox_image,
+                    "imagePullPolicy": "IfNotPresent",
+                    "env": [{"name": "HOME", "value": "/workspace/.home"}],
+                    "ports": [{"containerPort": 8888}],
+                    "resources": {"limits": {"cpu": settings.sandbox_cpu, "memory": settings.sandbox_memory},
+                                  "requests": {"cpu": "250m", "memory": "512Mi"}},
+                    "volumeMounts": [{"name": "workspace", "mountPath": "/workspace"}],
+                }],
+            }},
+            "volumeClaimTemplates": [{
+                "metadata": {"name": "workspace"},
+                "spec": {"accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": settings.sandbox_disk}}},
+            }],
+        },
+    }
+
+
+async def state(server: dict[str, Any]) -> str:
+    """missing | starting | running | suspended"""
+    code, out = await _kubectl("get", "sandbox", sandbox_name(server), "-o", "json")
+    if code:
+        return "missing" if "NotFound" in out else "unknown"
+    obj = json.loads(out)
+    if (obj.get("spec") or {}).get("operatingMode") == "Suspended":
+        return "suspended"
+    ready = any(c.get("type") == "Ready" and c.get("status") == "True"
+                for c in (obj.get("status") or {}).get("conditions") or [])
+    return "running" if ready else "starting"
+
+
+async def ensure(server: dict[str, Any], wait_seconds: int = 180) -> str:
+    """Create or resume the server's sandbox and wait until it is ready. Returns its name."""
+    name = sandbox_name(server)
+    st = await state(server)
+    if st == "missing":
+        code, out = await _kubectl("apply", "-f", "-", stdin=json.dumps(manifest(name, server)))
+        if code:
+            raise SandboxError(f"Could not create sandbox {name}: {out.strip()[-400:]}")
+    elif st == "suspended":
+        code, out = await _kubectl("patch", "sandbox", name, "--type", "merge",
+                                   "-p", '{"spec":{"operatingMode":"Running"}}')
+        if code:
+            raise SandboxError(f"Could not resume sandbox {name}: {out.strip()[-400:]}")
+    elif st == "unknown":
+        raise SandboxError(f"The sandbox cluster ({settings.sandbox_kube_context}) does not answer.")
+    if st != "running":
+        code, out = await _kubectl("wait", "--for=condition=Ready", f"sandbox/{name}", f"--timeout={wait_seconds}s",
+                                   timeout=wait_seconds + 15)
+        if code:
+            raise SandboxError(f"Sandbox {name} is not ready after {wait_seconds}s: {out.strip()[-300:]}")
+    return name
+
+
+async def suspend(server: dict[str, Any]) -> None:
+    """Stop the VM; the volume (and the clone in it) stays."""
+    _ready.discard(sandbox_name(server))
+    await _kubectl("patch", "sandbox", sandbox_name(server), "--type", "merge",
+                   "-p", '{"spec":{"operatingMode":"Suspended"}}')
+
+
+async def _execute(name: str, argv_command: str, timeout_seconds: int) -> dict[str, Any]:
+    headers = {"Authorization": f"Bearer {_router_token()}", "X-Sandbox-ID": name,
+               "X-Sandbox-Namespace": settings.sandbox_namespace, "X-Sandbox-Port": "8888",
+               "X-Sandbox-Timeout": str(timeout_seconds + 15)}
+    async with httpx.AsyncClient(timeout=timeout_seconds + 20) as client:
+        for attempt in range(6):  # right after a (re)start the router may answer 502 for a few seconds
+            resp = await client.post(f"{settings.sandbox_router_url.rstrip('/')}/execute",
+                                     json={"command": argv_command}, headers=headers)
+            if resp.status_code != 502 or attempt == 5:
+                break
+            await asyncio.sleep(1 + attempt)
+    if resp.status_code != 200:
+        raise SandboxError(f"sandbox router: HTTP {resp.status_code} {resp.text[:300]}")
+    return resp.json()
+
+
+def _wrap(command: str, work_dir: str, timeout_seconds: int, env: dict[str, str] | None) -> str:
+    exports = "".join(f"export {k}={shlex.quote(v)}; " for k, v in (env or {}).items()
+                      if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k))
+    q = shlex.quote(work_dir)
+    script = f"{exports}mkdir -p {q} && cd {q} && {{ {command}\n}}"
+    inner = f"timeout -k 5 {int(timeout_seconds)} bash -c {shlex.quote(script)}"
+    # Output goes to files, not to the runtime's pipe: a server the command starts in the background
+    # (`npm run dev &`) would otherwise hold the pipe open and the call would hang until the router gives up.
+    outer = ('o=$(mktemp) e=$(mktemp); ' + inner + ' >"$o" 2>"$e" </dev/null; rc=$?; '
+             'cat "$o"; cat "$e" >&2; rm -f "$o" "$e"; exit $rc')
+    return f"bash -c {shlex.quote(outer)}"
+
+
+async def run(server: dict[str, Any], command: str, timeout_seconds: int = 30,
+              env: dict[str, str] | None = None) -> tuple[int, str, str]:
+    """(exit code, stdout, stderr) of a command in the server's workspace; 124 when it timed out."""
+    name = await _prepared(server)
+    work_dir = server.get("work_dir") or "/workspace"
+    try:
+        d = await _execute(name, _wrap(command, work_dir, timeout_seconds, env), timeout_seconds)
+    except httpx.HTTPError as exc:
+        _ready.discard(name)
+        raise SandboxError(f"sandbox {name} did not answer: {exc}") from exc
+    code = d.get("exit_code")
+    stderr = d.get("stderr") or ""
+    if code == 124:
+        stderr += f"\nCommand timed out after {timeout_seconds}s."
+    return (1 if code is None else int(code)), d.get("stdout") or "", stderr
+
+
+async def write_file(server: dict[str, Any], rel_path: str, data: bytes) -> None:
+    """Write a file in the workspace (chunks, so any size passes the argv limit)."""
+    if rel_path.startswith("/") or ".." in Path(rel_path).parts:
+        raise SandboxError("Path must stay inside the workspace")
+    b64 = base64.b64encode(data).decode()
+    q = shlex.quote(rel_path)
+    tmp = shlex.quote(rel_path + ".jarvis-part")
+    code, _, err = await run(server, f"mkdir -p \"$(dirname {q})\" && : > {tmp}", 20)
+    for i in range(0, len(b64), CHUNK):
+        if code:
+            break
+        code, _, err = await run(server, f"printf %s {shlex.quote(b64[i:i + CHUNK])} | base64 -d >> {tmp}", 20)
+    if not code:
+        code, _, err = await run(server, f"mv {tmp} {q}", 20)
+    if code:
+        raise SandboxError(f"Could not write {rel_path}: {err.strip()[-300:]}")
+
+
+# ------------------------------------------------------------------ provisioning
+
+def _owner(server: dict[str, Any]) -> dict[str, Any]:
+    with get_conn() as conn:
+        row = conn.execute("SELECT id, name, email FROM members WHERE id = ?",
+                           (server.get("owner_member_id") or "",)).fetchone()
+    if not row:
+        raise SandboxError(f"Server {server['name']} has no owner: a sandbox is a member's workspace")
+    return dict(row)
+
+
+def issue_git_token(project_id: str, member_id: str) -> str:
+    from app.git_http import hash_token, new_token
+
+    token = new_token()
+    with get_conn() as conn:
+        conn.execute(
+            """INSERT INTO git_tokens (project_id, member_id, token_hash, created_at) VALUES (?, ?, ?, ?)
+               ON CONFLICT (project_id, member_id) DO UPDATE SET token_hash = excluded.token_hash,
+                   created_at = excluded.created_at""",
+            (project_id, member_id, hash_token(token), now_iso()),
+        )
+    return token
+
+
+async def provision(server: dict[str, Any], name: str) -> str:
+    """Give the sandbox its owner's git token and identity and a clone of the repository. Returns a report line."""
+    owner = _owner(server)
+    url = repo_url(server["project_id"])
+    token = issue_git_token(server["project_id"], owner["id"])
+    host = re.sub(r"^https?://", "", settings.git_http_url.rstrip("/"))
+    scheme = settings.git_http_url.split("://", 1)[0]
+    work_dir = server.get("work_dir") or "/workspace"
+    q = shlex.quote
+    script = (
+        "set -e; mkdir -p \"$HOME\"; umask 077; "
+        f"printf '%s\\n' {q(f'{scheme}://{owner['id']}:{token}@{host}')} > \"$HOME/.git-credentials\"; "
+        "git config --global credential.helper store; "
+        f"git config --global user.name {q(owner['name'])}; "
+        f"git config --global user.email {q(owner['email'] or owner['id'] + '@localhost')}; "
+        "git config --global init.defaultBranch main; git config --global pull.rebase false; umask 022; "
+        f"if [ -d {q(work_dir)}/.git ]; then git -C {q(work_dir)} remote set-url origin {q(url)}; "
+        f"git -C {q(work_dir)} fetch -q origin; echo already-cloned; "
+        f"else mkdir -p {q(work_dir)}; git clone -q {q(url)} {q(work_dir)}; echo cloned; fi; "
+        f"echo {q(server['project_id'])} > \"$HOME/.jarvis-provisioned\""
+    )
+    argv = f"timeout -k 5 120 bash -c {q(script)}"
+    d = await _execute(name, argv, 120)
+    if d.get("exit_code"):
+        raise SandboxError(f"Provisioning {name} failed: {(d.get('stderr') or d.get('stdout') or '').strip()[-400:]}")
+    how = "already had the clone, fetched" if "already-cloned" in (d.get("stdout") or "") else "cloned"
+    return f"{server['name']}: sandbox {name} (Kata) ready, {how} {url} into {work_dir} as {owner['name']}"
+
+
+async def _prepared(server: dict[str, Any]) -> str:
+    name = sandbox_name(server)
+    if name in _ready:
+        return name
+    lock = _locks.setdefault(name, asyncio.Lock())
+    async with lock:
+        if name in _ready:
+            return name
+        await ensure(server)
+        d = await _execute(name, READ_MARKER, 20)
+        if (d.get("stdout") or "").strip() != server["project_id"]:
+            await provision(server, name)
+        _ready.add(name)
+    return name
+
+
+async def setup(server: dict[str, Any]) -> str:
+    """For the code setup button: create/resume, then (re)provision. A new token replaces the old one."""
+    name = await ensure(server)
+    line = await provision(server, name)
+    _ready.add(name)
+    return line

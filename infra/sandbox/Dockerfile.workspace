@@ -1,0 +1,18 @@
+# Image of a member's workspace sandbox: the upstream agent-sandbox runtime (the :8888 API the router talks to)
+# plus the tools a developer agent needs (incl. Node + npm for front-end work, iproute2 for `ss`). The base is pinned by digest so a rebuild cannot change the runtime.
+ARG BASE=us-central1-docker.pkg.dev/k8s-staging-images/agent-sandbox/python-runtime-sandbox@sha256:1ba60c793e7bd628ca6c21cac7204823cdde7869305b3923086c8a2b5ca96c69
+FROM ${BASE}
+
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        git ca-certificates curl make jq file unzip zip less procps openssh-client iproute2 \
+        nodejs npm \
+    && rm -rf /var/lib/apt/lists/*
+# Test runners for the project, without touching the runtime's own packages.
+RUN pip freeze > /tmp/constraints.txt \
+    && pip install --no-cache-dir -c /tmp/constraints.txt pytest \
+    && rm /tmp/constraints.txt
+# A name for UID 1000 (whoami, git, ssh and pip ask for one); HOME is on the workspace volume.
+RUN (getent group 1000 >/dev/null || groupadd -g 1000 jarvis) \
+    && (getent passwd 1000 >/dev/null || useradd -u 1000 -g 1000 -M -d /workspace/.home -s /bin/bash jarvis)
+USER 1000

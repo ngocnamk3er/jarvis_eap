@@ -1,0 +1,7 @@
+{
+  "name": "penpot-mcp-bridge",
+  "private": true,
+  "type": "module",
+  "description": "Keeps one Penpot tab open with the MCP plugin connected, so the BA agent's Penpot MCP calls have a live session.",
+  "dependencies": { "playwright-core": "1.67.0-alpha-2026-12-17" }
+}

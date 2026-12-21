@@ -1,0 +1,66 @@
+# Jarvis Engineering Platform — MVP
+
+An agent-native multi-role engineering web platform built with **Next.js (Light/Dark theme)** + **FastAPI** + **SQLite** + **Real Server Executor (Local / SSH / Docker)** + **HTTP MCP Client**.
+
+## Key Capabilities
+- **Start Here Guided Home** — Clear 3-step onboarding so any team member immediately understands the workflow.
+- **One Workspace per Project, linked to one Jira project** — The project's board, its threads and every agent read and update that Jira project through one project-level connection (Jira Cloud with email + API token, Jira Server/DC with a PAT, or a built-in mock Jira for demos). The workspace has a project thread plus one thread per Jira issue; servers, terminal and files are shared across the project.
+- **Agent tools** — `bash` on the attached server, merge-request tools on the project's code host (by role), and every tool of the member's MCP servers as its own function named `<server>__<tool>` (`jira__getJiraIssue`, `playwright__browser_navigate`, `penpot__execute_code`…), with the server's own input schema. An MCP's allowlist (Agent Studio) limits which of its tools agents may call.
+- **Jira through MCP** — Agents have no built-in Jira tools: every member gets a "Jira MCP" preset. With the mock Jira it points at the platform's own mock Jira MCP server (`POST /mcp/jira/{project_id}`), whose tools have the same names and arguments as Atlassian's Rovo MCP (`searchJiraIssuesUsingJql`, `getJiraIssue`, `createJiraIssue`, `editJiraIssue`, `addOrEditJiraIssueComment`, `transitionJiraIssue`…). Moving to Jira Cloud later means pointing that preset at `https://mcp.atlassian.com/v1/mcp` with the bot's credentials. The platform still moves statuses on handoff itself.
+- **TESTER sees the screen (Playwright MCP)** — The TESTER's "Playwright MCP" drives a real headless Chromium: open pages, read the accessibility snapshot, click, type, take screenshots. Inside one agent turn all calls share one MCP session, so the page stays open between steps. Screenshots returned by any MCP tool are saved (`/api/screenshots/…`), shown in the thread, and sent to the model as images when the agent's model accepts images (TESTER and BA use `deepseek/deepseek-v4.1-flash`). Unsafe tools (`browser_run_code_unsafe`, file upload, drop) are not allowed; the server only accepts the platform's own origins (`--allowed-origins`).
+- **BA draws in Penpot (Penpot MCP)** — A self-hosted Penpot (`infra/penpot`, http://localhost:9001) with Penpot's official MCP server. The BA draws wireframes as boards in the project's design file (`execute_code` against the Penpot plugin API), checks them with `export_shape` (the image comes back to the model), and summarises them on the ticket. Penpot's MCP works through an open Penpot tab, so `infra/penpot/bridge` keeps one open (headless, logged in as the "Jarvis Design Bot" account). See [infra/penpot/README.md](infra/penpot/README.md).
+- **Specification in the repository (Mermaid + draw.io MCPs)** — `docs/spec/` in the project repository is the spec: Markdown with rule IDs (`R-REF-4`), ```mermaid blocks and `.drawio` files. The BA writes it on the ticket branch and the DEV continues on the same branch, so spec and code reach main in one merge request; the REVIEWER checks the code against it. Disagreements and product decisions go to a human (`decisions.md`). Every merge request that changes `docs/spec/` needs the **Tech Lead's approval** of its last commit before a maintainer can merge it (a person with the `TECH_LEAD` role, no agent; demo: Hai Dang; a later push needs a new approval; agents cannot give it). The approve button is on the MR in *Code & Reviews* and on the *Specification* page when an MR is selected. The BA and the DEV get a self-hosted Mermaid MCP (renders a block to check it) and draw.io MCP (`save_as` writes the `.drawio` file into the workspace). The **Specification** page shows the spec at main or at any open MR branch, with Mermaid and draw.io rendered locally. See [infra/spec-mcp/README.md](infra/spec-mcp/README.md).
+- **Coordination** — In a ticket thread, an agent passes the ticket on with `handoff`; the next agent starts at once (up to 3 in a row), except work for DEVOPS or on STAGING/PRODUCTION, which waits for a human to approve it in the thread. The project thread is answered by the PM agent as coordinator: it has no shell, and gives one ticket at a time to a role agent with `delegate` (objective, what to report, boundaries); that agent works in the ticket's thread and reports back. Other agents' messages reach a model as `[colleague]` messages, never as its own.
+- **Code review and merge** — Each project has one code host: a local git repository (demo; CI runs a command on each MR head) or a GitLab project with a bot token (CI = Jenkins commit statuses; see `infra/gitlab-jenkins/SETUP.md`). DEV pushes a `PAY-xxx-…` branch with bash, opens a merge request (`mr_create`) and hands off to the `REVIEWER` agent, which has no shell: it reads the MR, CI result and diff (`mr_get`, `mr_diff`, `repo_read_file`) and gives a verdict (`mr_review`), handing back to DEV on request-changes. **No agent can merge**: the default branch is protected, and a human maintainer merges (Code & Reviews view, or GitLab). After the merge, QA on the TEST server waits for a human to approve it in the ticket thread.
+- **Role-Based Multi-Agent System** — `PO`, `PM`, `BA`, `DEV`, `REVIEWER`, `TESTER`, `DEVOPS` agents with `@mention` handoffs (`@ba`, `@dev`, `@reviewer`, `@tester`, `@devops`) that switch the target server and move the Jira issue to the status mapped to that role (Jira Connection → Status on handoff). The move happens when the work arrives, before the agent acts, and never reopens a done ticket or sends work in progress back to the backlog.
+- **Jenkins MCP** — The Jenkins on this machine has the official MCP Server plugin (`http://localhost:8080/mcp-server/mcp`). DEVOPS and REVIEWER get a preset of read tools (jobs, builds, logs, test results). DEVOPS may also call `triggerBuild`, but only through the release guard below; every other write tool (`createPipeline`, `replayBuild`...) is refused, because the Jenkins token is all-powerful while Jenkins uses "logged-in users can do anything". Turn it on in My Agent & MCPs: user + Jenkins API token → Save auth → Ping → ON. Credentials stay on the platform server; the browser only sees a mask.
+- **Deploy: Jenkins + ArgoCD (GitOps)** — No agent deploys with a shell. A human merge triggers Jenkins `pay-core-ci` (test → build and push the image → write the new tag into `overlays/dev` of the GitOps repo); ArgoCD syncs DEV within ~15 s. After QA passes on DEV, a human approves the DEVOPS handoff and the DEVOPS agent runs `pay-core-promote` with `TARGET=staging`. Production only when a human's own message in that turn asks for it ("…deploy production"). The platform rewrites the call to exactly `{jobFullName: promote job, parameters: {TARGET}}`, refuses any other job or parameter, and allows one release per turn. The **Deployments** view shows the version each environment runs (`/health`) and the latest Jenkins builds. Setup: [infra/deploy/README.md](infra/deploy/README.md).
+- **Per-User Customizable MCP Studio** — Each role configures their own MCP servers for services outside the server (Jira, Playwright, Penpot, Jenkins, or any custom Streamable-HTTP MCP URL with live JSON-RPC `tools/list` discovery). Credentials (Bearer, Basic, or a URL parameter such as Penpot's `?userToken=`) are stored on the platform server and shown masked. Anything that runs on the server (docker, kubectl, psql, pytest) goes through the agent's single `bash` tool instead.
+- **Real Compute Layer (No Ephemeral Sandbox Required)** —
+  - **4 Project Environments**: `DEV`, `TEST` (QA accessible), `STAGING`, `PRODUCTION` (read-only command guard).
+  - **Personal Employee Servers**: 1 dedicated server/workspace per user (`local`, `ssh`, `docker exec`, or `sandbox`: a Kata microVM in our own cluster, see `infra/sandbox/README.md`) with live browser terminal & file editor.
+- **Works Immediately With or Without an LLM Key** — Set `LLM_API_KEY` in `backend/.env` for live OpenRouter/OpenAI/vLLM tool calling, or leave it blank to use the built-in tool-executing mode (real server commands and file ops still run!).
+
+## Quick Start
+
+### 1. Backend (FastAPI — port 8000)
+```bash
+cd jarvis-platform-mvp/backend
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload --reload-dir app   # not data/: agents edit files there
+```
+
+### 2. Frontend (Next.js — port 3000)
+```bash
+cd jarvis-platform-mvp/frontend
+npm install
+npm run dev
+```
+
+Open `http://127.0.0.1:3000`.
+
+### 3. Optional services (each runs as its own long-lived process; restart them after a reboot)
+```bash
+# Playwright MCP for the TESTER (port 8931)
+mkdir -p backend/data/playwright-out && cd backend/data/playwright-out
+npx -y @playwright/mcp@0.0.88 --port 8931 --host 127.0.0.1 --headless --isolated --caps vision \
+  --image-responses allow --output-dir "$PWD" \
+  --executable-path ~/.cache/ms-playwright/chromium-1228/chrome-linux64/chrome \
+  --allowed-origins "http://127.0.0.1:3000;http://localhost:3000;http://127.0.0.1:8090;http://localhost:8090;http://192.168.77.2:30081;http://192.168.77.2:30082;http://192.168.77.2:30083"
+
+# Penpot + its MCP (docker, restarts by itself) and the bridge tab (node, needs restarting)
+cd infra/penpot && docker compose -p penpot up -d
+cd bridge && set -a && . ../.env && set +a && node bridge.mjs
+
+# Spec MCPs (Mermaid, draw.io) and the draw.io viewer: docker, restart by themselves. See infra/spec-mcp/README.md
+
+# Deploy pipeline: the pay-mvp cluster (ArgoCD + 3 environments). Registry and GitOps git server restart by themselves.
+minikube start -p pay-mvp --keep-context
+
+# Workspace sandboxes (Kata) and the git-over-HTTP server they clone from. See infra/sandbox/README.md
+minikube start -p kata-poc --keep-context && minikube -p kata-poc ssh -- sudo mount -o remount,size=3G /dev/shm
+cd backend && .venv/bin/uvicorn app.git_http:app --host 192.168.67.1 --port 8100
+# Previews of web servers running in sandboxes (Servers → Preview): http://<port>--<sandbox>.localhost:8102
+cd backend && .venv/bin/uvicorn app.preview:app --host 127.0.0.1 --port 8102
+```

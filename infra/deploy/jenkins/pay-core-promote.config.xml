@@ -1,0 +1,36 @@
+<?xml version='1.1' encoding='UTF-8'?>
+<flow-definition plugin="workflow-job">
+  <description>jarvis-platform-mvp: release the refunds service dev -&gt; staging or staging -&gt; production via GitOps. Started by the DEVOPS agent after a human approves.</description>
+  <keepDependencies>false</keepDependencies>
+  <properties><hudson.model.ParametersDefinitionProperty><parameterDefinitions><hudson.model.ChoiceParameterDefinition><name>TARGET</name><description>Environment to release to</description><choices class="java.util.Arrays$ArrayList"><a class="string-array"><string>staging</string><string>production</string></a></choices></hudson.model.ChoiceParameterDefinition></parameterDefinitions></hudson.model.ParametersDefinitionProperty></properties>
+  <definition class="org.jenkinsci.plugins.workflow.cps.CpsFlowDefinition" plugin="workflow-cps">
+    <script>// pay-core-promote: dev -&gt; staging, or staging -&gt; production. Started by the DEVOPS agent after a human approves.
+pipeline {
+  agent any
+  parameters { choice(name: &#x27;TARGET&#x27;, choices: [&#x27;staging&#x27;, &#x27;production&#x27;], description: &#x27;Environment to release to&#x27;) }
+  options { disableConcurrentBuilds(); buildDiscarder(logRotator(numToKeepStr: &#x27;30&#x27;)) }
+  environment {
+    DEPLOY_REPO = &#x27;/home/ngocnamk3er/workspace/jarvis-all/jarvis-platform-mvp/backend/data/remotes/pay-core-deploy.git&#x27;
+    CI_SCRIPTS = &#x27;/home/ngocnamk3er/workspace/jarvis-all/jarvis-platform-mvp/infra/deploy/jenkins&#x27;
+    TOOLS = &#x27;pay-gitops-server:1&#x27;
+  }
+  stages {
+    stage(&#x27;Promote (GitOps)&#x27;) {
+      steps {
+        script { currentBuild.displayName = &quot;#${env.BUILD_NUMBER} -&gt; ${params.TARGET}&quot; }
+        sh &#x27;&#x27;&#x27;
+          case &quot;$TARGET&quot; in staging) FROM=dev;; production) FROM=staging;; *) echo &quot;bad TARGET&quot;; exit 1;; esac
+          RUN=&quot;docker run --rm -v $DEPLOY_REPO:/deploy.git -v $CI_SCRIPTS:/ci:ro --user $(id -u):$(id -g) -e HOME=/tmp $TOOLS&quot;
+          TAG=$($RUN sh /ci/get-tag.sh &quot;$FROM&quot;)
+          echo &quot;Promoting $TAG: $FROM -&gt; $TARGET&quot;
+          $RUN sh /ci/set-tag.sh &quot;$TARGET&quot; &quot;$TAG&quot; &quot;release: promote $TAG from $FROM to $TARGET (build $BUILD_NUMBER)&quot;
+        &#x27;&#x27;&#x27;
+      }
+    }
+  }
+}
+</script>
+    <sandbox>true</sandbox>
+  </definition>
+  <disabled>false</disabled>
+</flow-definition>

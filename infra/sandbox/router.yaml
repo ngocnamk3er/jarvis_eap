@@ -1,0 +1,65 @@
+# sandbox-router for the MVP's member workspaces (agent-sandbox v1.0.15 manifest, adapted):
+# - token required (Secret sandbox-router-auth, created from infra/sandbox/.env)
+# - NodePort 30880, so the platform backend on the host reaches it at http://<node-ip>:30880
+# - one replica (single-node PoC), longer proxy timeout for builds and test runs
+apiVersion: v1
+kind: Service
+metadata:
+  name: sandbox-router-svc
+  namespace: agent-sandbox-system
+spec:
+  type: NodePort
+  selector:
+    app: sandbox-router
+  ports:
+  - name: http
+    protocol: TCP
+    port: 8080
+    targetPort: 8080
+    nodePort: 30880
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sandbox-router-deployment
+  namespace: agent-sandbox-system
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: sandbox-router
+  template:
+    metadata:
+      labels:
+        app: sandbox-router
+    spec:
+      containers:
+      - name: router
+        image: us-central1-docker.pkg.dev/k8s-staging-images/agent-sandbox/sandbox-router:latest-main
+        env:
+        - name: PROXY_TIMEOUT_SECONDS
+          value: "600"
+        - name: WEBSOCKET_IDLE_TIMEOUT_SECONDS
+          value: "3600"
+        - name: WEBSOCKET_MAX_LIFETIME_SECONDS
+          value: "86400"
+        - name: WEBSOCKET_MAX_MESSAGE_BYTES
+          value: "16777216"
+        - name: WEBSOCKET_MAX_CONNECTIONS_PER_CLIENT
+          value: "0"
+        - name: ALLOW_UNAUTHENTICATED_ROUTER
+          value: "false"
+        - name: ROUTER_AUTH_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: sandbox-router-auth
+              key: auth-token
+        ports:
+        - containerPort: 8080
+        readinessProbe:
+          httpGet: {path: /healthz, port: 8080}
+          initialDelaySeconds: 5
+          periodSeconds: 5
+        resources:
+          requests: {cpu: 50m, memory: 64Mi}
+          limits: {cpu: 500m, memory: 256Mi}

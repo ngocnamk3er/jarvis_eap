@@ -1,0 +1,899 @@
+from __future__ import annotations
+
+import base64
+import json
+import re
+import uuid
+from pathlib import Path
+from dataclasses import dataclass, field
+from typing import Any, Awaitable, Callable
+
+import httpx
+
+from app.config import settings
+from app.models import RoleType, ToolCallRecord
+from app.services.code_host import CodeHostError, LocalGit, RestGitLab
+from app.services.executor import run_command_on_server
+from app.services.jira_client import Issue, JiraError, MockJira, RestJira
+from app.services import spec_review, spec_tools
+from app.services.deploy import check_promotion, env_url
+from app.services.mcp_client import call_mcp_tool, call_mcp_tool_full, mcp_session_scope
+
+ROLE_MENTION_MAP: dict[str, RoleType] = {
+    "@po": "PO",
+    "@pm": "PM",
+    "@ba": "BA",
+    "@dev": "DEV",
+    "@reviewer": "REVIEWER",
+    "@review": "REVIEWER",
+    "@tester": "TESTER",
+    "@qa": "TESTER",
+    "@devops": "DEVOPS",
+    "@ops": "DEVOPS",
+}
+
+
+def detect_target_role(message: str, default_role: RoleType) -> tuple[RoleType, bool]:
+    lowered = message.lower()
+    for mention, role in ROLE_MENTION_MAP.items():
+        if re.search(rf"(^|\s){re.escape(mention)}(\b|$)", lowered):
+            return role, True
+    return default_role, False
+
+
+def choose_server_for_role(
+    role: RoleType,
+    is_handoff: bool,
+    requested_server_id: str | None,
+    agent_default_server_id: str | None,
+    all_servers: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    by_id = {s["id"]: s for s in all_servers}
+    if is_handoff:
+        # Work handed to a role runs where that role works: QA on TEST, DevOps on STAGING,
+        # everyone else on the agent's own default server.
+        preferred_tier = {"TESTER": "test", "DEVOPS": "staging"}.get(role)
+        if preferred_tier:
+            for s in all_servers:
+                if s["env_tier"] == preferred_tier:
+                    return s
+        if agent_default_server_id and agent_default_server_id in by_id:
+            return by_id[agent_default_server_id]
+
+    if requested_server_id and requested_server_id in by_id:
+        return by_id[requested_server_id]
+    if agent_default_server_id and agent_default_server_id in by_id:
+        return by_id[agent_default_server_id]
+    return all_servers[0] if all_servers else None
+
+
+def needs_approval(role: str, server: dict[str, Any] | None) -> bool:
+    """Work an agent starts on its own (handoff, delegation) waits for a human when it reaches past TEST."""
+    return role == "DEVOPS" or bool(server and server.get("env_tier") in ("staging", "production"))
+
+
+ROLES: tuple[str, ...] = ("PO", "PM", "BA", "DEV", "REVIEWER", "TESTER", "DEVOPS")
+NO_SHELL_ROLES = {"REVIEWER"}  # reviews through the code host's diff and file APIs, never touches a server
+CODE_TOOLS_BY_ROLE: dict[str, list[str]] = {
+    "DEV": ["mr_create", "mr_list", "mr_get", "mr_comment"],
+    "DEVOPS": ["mr_create", "mr_list", "mr_get", "mr_comment"],
+    "BA": ["mr_create", "mr_list", "mr_get", "mr_comment"],  # spec changes go through a merge request too
+    "REVIEWER": ["mr_list", "mr_get", "mr_diff", "repo_read_file", "mr_comment", "mr_review"],
+}
+DEFAULT_CODE_TOOLS = ["mr_list", "mr_get"]
+
+
+def code_tools_for(role: str) -> list[str]:
+    return CODE_TOOLS_BY_ROLE.get(role, DEFAULT_CODE_TOOLS)
+MAX_DELEGATIONS_PER_TURN = 3
+MAX_TOOL_ROUNDS = 24  # model calls per agent turn; implementing + testing a ticket takes 10+, fixing CI more
+LAST_ROUNDS_WARNING = 4  # the agent is told this many rounds before the limit, so it reports and hands off
+
+DelegateFn = Callable[[str, str, str], Awaitable[tuple[bool, str, str]]]
+
+
+@dataclass
+class TurnContext:
+    """Everything one agent turn may act on: the project's Jira, one server, the agent's MCPs.
+
+    mode: "ticket" (an agent working an issue thread; may hand off),
+          "project" (a role agent tagged directly in the project thread),
+          "orchestrator" (the PM coordinating from the project thread; delegates, no shell).
+    """
+
+    jira: MockJira | RestJira | None
+    jira_key: str
+    server: dict[str, Any] | None
+    enabled_mcps: list[dict[str, Any]] = field(default_factory=list)
+    author: str = "Jarvis agent"
+    role: str = ""
+    mode: str = "ticket"
+    handoff: dict[str, str] | None = None  # set by the handoff tool, acted on after the turn
+    deploy: dict[str, Any] | None = None  # the project's deploy pipeline (Jenkins + ArgoCD), if any
+    human_request: str = ""  # the human's own message when a human started this turn directly
+    delegate: DelegateFn | None = None
+    delegations: int = 0
+    code: LocalGit | RestGitLab | None = None
+    issue_key: str = ""  # the ticket this thread is about, if any
+    git_env: dict[str, str] = field(default_factory=dict)
+    events: list[dict[str, Any]] = field(default_factory=list)  # e.g. MR reviews, reported in the thread after the turn
+    images: list[dict[str, str]] = field(default_factory=list)  # screenshots waiting to be shown to the model
+    last_images: list[str] = field(default_factory=list)  # URLs of the last tool call's screenshots, for the UI
+
+
+def _issue_text(issue: Issue) -> str:
+    lines = [
+        f"{issue.key} [{issue.status}] {issue.summary}",
+        f"Type: {issue.issue_type or '-'} · Priority: {issue.priority or '-'} · Assignee: {issue.assignee or '-'}",
+        "",
+        issue.description or "(no description)",
+    ]
+    if issue.comments:
+        lines += ["", "Recent comments:"] + [f"- {c['author']}: {c['body']}" for c in issue.comments]
+    return "\n".join(lines)
+
+
+def _openai_tool_specs(enabled_mcps: list[dict[str, Any]], jira_key: str = "", mode: str = "ticket",
+                       role: str = "", has_code: bool = True) -> list[dict[str, Any]]:
+    unlisted = [m for m in enabled_mcps if not m.get("tool_schemas")]
+    mcp_names = ", ".join(m["name"] for m in unlisted) or "none"
+
+    def fn(name: str, description: str, properties: dict[str, Any], required: list[str]) -> dict[str, Any]:
+        return {
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": description,
+                "parameters": {"type": "object", "properties": properties, "required": required},
+            },
+        }
+
+    bash = fn(
+        "bash",
+        "Run a bash command on the active server, in its workspace directory. "
+        "This is the only way to act on the server: git, pytest, docker compose, kubectl, psql, curl, "
+        "and reading or writing files (cat, ls, heredoc) all go through it.",
+        {"command": {"type": "string"}},
+        ["command"],
+    )
+    handoff = fn(
+        "handoff",
+        "Hand this ticket to the next role once your part is done (e.g. DEV -> TESTER after the code is in). "
+        "The next agent starts from your summary, so say what you did, where, and what they must check. "
+        "Work for DEVOPS (staging/production) waits for a human to approve.",
+        {
+            "role": {"type": "string", "enum": list(ROLES)},
+            "summary": {"type": "string", "description": "What you did, where, and what the next role should do."},
+        },
+        ["role", "summary"],
+    )
+    delegate = fn(
+        "delegate",
+        "Give one ticket's work to a role agent. It works in that ticket's thread and its reply comes back to you. "
+        "One delegation per ticket per turn; at most 3 per turn. Work for DEVOPS waits for human approval.",
+        {
+            "role": {"type": "string", "enum": [r for r in ROLES if r != "PM"]},
+            "issue_key": {"type": "string"},
+            "objective": {"type": "string", "description": "What done looks like for this task."},
+            "output": {"type": "string", "description": "What the agent must report back, e.g. files changed + test result."},
+            "boundaries": {"type": "string", "description": "What it must not do, e.g. do not touch other tickets' files."},
+        },
+        ["role", "issue_key", "objective", "output", "boundaries"],
+    )
+    # MCP servers whose tools/list is known appear as one function per allowed tool, with the server's own
+    # input schema (as MCP hosts do). call_mcp_tool remains only for servers never discovered.
+    mcp_fns = mcp_function_specs(enabled_mcps)
+    generic = [] if not unlisted else [fn(
+        "call_mcp_tool",
+        f"Call a tool on one of this agent's enabled MCP servers ({mcp_names}).",
+        {
+            "mcp_name": {"type": "string"},
+            "tool_name": {"type": "string"},
+            "arguments": {"type": "object"},
+        },
+        ["mcp_name", "tool_name"],
+    )]
+    mcp = [*mcp_fns, *generic]
+    iid = {"iid": {"type": "integer", "description": "The MR number, e.g. 3 for !3."}}
+    code_specs = {
+        "mr_create": fn(
+            "mr_create",
+            "Open a merge request from a branch you already pushed (git push -u origin <branch>) into the default "
+            "branch. CI starts on it. Returns the MR, or the open one for that branch if it exists.",
+            {"source_branch": {"type": "string"}, "title": {"type": "string"},
+             "description": {"type": "string", "description": "What changed, why, and how it was tested."}},
+            ["source_branch", "title", "description"],
+        ),
+        "mr_list": fn("mr_list", "List merge requests with their CI and review state.",
+                      {"state": {"type": "string", "enum": ["opened", "merged", "all"]}}, []),
+        "mr_get": fn("mr_get", "Read one merge request: branches, CI result (with the end of the CI log), reviews and comments.",
+                     iid, ["iid"]),
+        "mr_diff": fn("mr_diff", "Read the changes of a merge request as a unified diff.", iid, ["iid"]),
+        "repo_read_file": fn(
+            "repo_read_file", "Read a file from the repository at a branch or commit (default: the default branch).",
+            {"path": {"type": "string"}, "ref": {"type": "string"}}, ["path"],
+        ),
+        "mr_comment": fn("mr_comment", "Comment on a merge request.",
+                         {**iid, "body": {"type": "string"}}, ["iid", "body"]),
+        "mr_review": fn(
+            "mr_review",
+            "Give your review verdict on a merge request: approve, or request_changes with numbered, concrete fixes. "
+            "Approving does not merge; a human maintainer merges.",
+            {**iid, "verdict": {"type": "string", "enum": ["approve", "request_changes"]}, "body": {"type": "string"}},
+            ["iid", "verdict", "body"],
+        ),
+    }
+    names = ["mr_list", "mr_get"] if mode == "orchestrator" else code_tools_for(role)
+    code = [code_specs[n] for n in names] if has_code else []
+    shell = [] if role in NO_SHELL_ROLES else [bash]
+    if mode == "orchestrator":
+        return [*code, delegate, *mcp]
+    if mode == "project":
+        return [*shell, *code, *mcp]
+    return [*shell, *code, handoff, *mcp]
+
+
+def spec_flow(role: str, branch_hint: str, ctx: TurnContext) -> str:
+    """How a role uses the project specification in the repository (docs/spec)."""
+    slugs = {mcp_slug(m) for m in ctx.enabled_mcps}
+    main = ctx.code.default_branch if ctx.code else "main"
+    text = (
+        "Specification: docs/spec/ in the repository is the project's specification and the source of truth for "
+        "behaviour (docs/spec/README.md is the index; rules have IDs such as R-REF-3). Read the parts the ticket "
+        "touches before you work. When the ticket and the spec disagree, or two parts of the spec do, point it out "
+        "and ask a human to decide; do not settle it yourself. A merge request that changes docs/spec is merged "
+        "only after the Tech Lead (a person) approves it at its last commit; say so when you report it, and expect "
+        "a new push to need a new approval.\n"
+    )
+    if role == "BA":
+        text += (
+            "You keep docs/spec up to date for each story, in the repository: on the ticket's branch (git fetch "
+            f"origin && git checkout -B {branch_hint} origin/{main}, or the ticket's branch if it already exists), "
+            "edit the Markdown in docs/spec/ (rules with IDs, acceptance criteria, API, UI), add a line to "
+            "docs/spec/changelog.md, commit and `git push -u origin <branch>`. DEV continues on the same branch, so "
+            "spec and code reach main together in one merge request; for a change that is only spec, open the merge "
+            "request yourself with mr_create. Put the branch name and the spec files you changed in the Jira ticket.\n"
+        )
+        if spec_tools.MERMAID_SLUG in slugs:
+            text += ("Diagrams in the text are ```mermaid blocks (flowchart, sequenceDiagram, stateDiagram-v2, "
+                     "erDiagram). Check each one with mermaid__generate_mermaid_diagram: it returns the rendered image "
+                     "or the syntax error with its line.\n")
+        if spec_tools.DRAWIO_SLUG in slugs:
+            text += ("A diagram that needs its own layout or icons (architecture, deployment, a large flow) is a "
+                     ".drawio file under docs/spec/diagrams/: make it with draw_io__create_diagram (Mermaid in, or "
+                     "draw.io XML; draw_io__search_shapes finds icon styles) and save_as=<that path>, then link it "
+                     "from the Markdown like [Deployment](diagrams/deployment.drawio).\n")
+    elif role == "DEV":
+        text += ("If the BA pushed the ticket's branch with the spec change, continue on that branch. When your code "
+                 "changes documented behaviour, update docs/spec on the same branch.\n")
+    elif role == "REVIEWER":
+        text += ("Review the code against docs/spec as well as the ticket (repo_read_file reads it at the MR branch): "
+                 "behaviour that differs from the spec, or a behaviour change without the matching spec change, is a "
+                 "reason to request changes.\n")
+    elif role == "TESTER":
+        text += "Test against the rules in docs/spec as well as the ticket's acceptance criteria.\n"
+    return text
+
+
+def mcp_slug(mcp: dict[str, Any]) -> str:
+    """'Jira MCP' -> 'jira', 'Jenkins MCP' -> 'jenkins': the prefix of that server's function names."""
+    slug = re.sub(r"[^a-z0-9]+", "_", mcp["name"].lower()).strip("_")
+    return re.sub(r"_?mcp$", "", slug) or "mcp"
+
+
+def _mcp_tools(mcp: dict[str, Any]) -> list[dict[str, Any]]:
+    allowed = mcp.get("allowed_tools") or []
+    return [t for t in mcp.get("tool_schemas") or [] if not allowed or t["name"] in allowed]
+
+
+def mcp_function_specs(enabled_mcps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    specs = []
+    for m in enabled_mcps:
+        for t in _mcp_tools(m):
+            params = spec_tools.adapt_schema(mcp_slug(m), t)
+            specs.append({"type": "function", "function": {
+                "name": f"{mcp_slug(m)}__{t['name']}"[:64],
+                "description": f"[{m['name']}] {t.get('description') or t['name']}"[:1000],
+                "parameters": params if params.get("type") == "object" else {"type": "object", "properties": {}},
+            }})
+    return specs
+
+
+async def _execute_tool(name: str, args: dict[str, Any], ctx: TurnContext) -> tuple[bool, str, str]:
+    if name == "bash":
+        server = ctx.server
+        if ctx.role in NO_SHELL_ROLES:
+            return False, "bash not available", (f"The {ctx.role} agent has no shell and never will in this turn; "
+                                                 "use only the tools you were given (mr_*, repo_read_file).")
+        if not server:
+            return False, "No server attached", "No server available."
+        cmd = str(args.get("command", ""))
+        res = await run_command_on_server(server, cmd, extra_env=ctx.git_env)
+        out = (res.stdout + ("\n" + res.stderr if res.stderr else "")).strip() or f"(exit {res.exit_code})"
+        return res.exit_code == 0, f"{server['name']}: $ {cmd}", out
+
+    if name.startswith("jira_"):
+        if not ctx.jira:
+            return False, "Jira not connected", "This project has no working Jira connection. Set it up under Jira Connection."
+        try:
+            if name == "jira_search":
+                jql = str(args.get("jql") or "")
+                issues = await ctx.jira.search(jql, limit=30)
+                out = "\n".join(f"{i.key} [{i.status}] {i.summary}" for i in issues) or "(no issues)"
+                return True, f"Jira search {ctx.jira_key}" + (f": {jql}" if jql else ""), out
+            key = str(args.get("key", "")).upper()
+            if name == "jira_get_issue":
+                return True, f"Jira read {key}", _issue_text(await ctx.jira.get(key))
+            if name == "jira_comment":
+                body = str(args.get("body", ""))
+                await ctx.jira.comment(key, body, author=ctx.author)
+                return True, f"Jira comment on {key}", body
+            if name == "jira_transition":
+                new_status = await ctx.jira.transition(key, str(args.get("status", "")))
+                return True, f"Jira {key} → {new_status}", f"{key} is now {new_status}"
+        except JiraError as exc:
+            return False, f"{name} failed", str(exc)
+
+    if name.startswith("mr_") or name == "repo_read_file":
+        return await _execute_code_tool(name, args, ctx)
+
+    if name == "handoff":
+        role = str(args.get("role", "")).upper()
+        summary = str(args.get("summary", "")).strip()
+        if ctx.mode != "ticket":
+            return False, "handoff not available", "Handoff only works inside a ticket thread."
+        if role not in ROLES or role == ctx.role:
+            return False, f"Cannot hand off to {role or '?'}", f"Pick another role from {', '.join(r for r in ROLES if r != ctx.role)}."
+        if not summary:
+            return False, "Handoff needs a summary", "Say what you did and what the next role must do."
+        if role == "REVIEWER" and ctx.code and ctx.issue_key:
+            # A review starts only on green CI: the platform checks, whatever the agent says.
+            red = [m for m in await ctx.code.list_mrs("opened")
+                   if m.issue_key == ctx.issue_key and m.pipeline == "failed"]
+            if red:
+                return False, "Handoff refused: CI failed", (
+                    f"MR !{red[0].iid} for {ctx.issue_key} has failing CI. Fix it and push until CI passes "
+                    f"(mr_get shows the log), then hand off."
+                )
+        ctx.handoff = {"role": role, "summary": summary}
+        return True, f"Handoff → {role}", f"Recorded. {role} takes over after this turn (or after a human approves). Finish your reply now."
+
+    if name == "delegate":
+        if ctx.mode != "orchestrator" or not ctx.delegate:
+            return False, "delegate not available", "Only the coordinator in the project thread can delegate."
+        if ctx.delegations >= MAX_DELEGATIONS_PER_TURN:
+            return False, "Delegation limit reached", f"At most {MAX_DELEGATIONS_PER_TURN} delegations per turn. Report back to the human."
+        role = str(args.get("role", "")).upper()
+        key = str(args.get("issue_key", "")).upper()
+        if role not in ROLES or role == "PM":
+            return False, f"Cannot delegate to {role or '?'}", "Delegate to BA, DEV, TESTER, DEVOPS or PO."
+        task = (
+            f"Objective: {args.get('objective', '').strip()}\n"
+            f"Report back: {args.get('output', '').strip()}\n"
+            f"Boundaries: {args.get('boundaries', '').strip()}"
+        )
+        ctx.delegations += 1
+        return await ctx.delegate(role, key, task)
+
+    if "__" in name:  # an MCP server's tool, exposed as its own function
+        slug, tool_name = name.split("__", 1)
+        match = next((m for m in ctx.enabled_mcps if mcp_slug(m) == slug), None)
+        if not match:
+            return False, f"MCP '{slug}' not enabled", "Enable this MCP server in Agent Studio first."
+        if tool_name not in [t["name"] for t in _mcp_tools(match)]:
+            allowed = ", ".join(t["name"] for t in _mcp_tools(match))
+            return False, f"MCP {match['name']} -> {tool_name} not allowed", (
+                f"{tool_name} is not allowed on {match['name']}. Allowed: {allowed}."
+            )
+        if tool_name == "triggerBuild":
+            done = sum(1 for e in ctx.events if e.get("type") == "release")
+            why = check_promotion(ctx.deploy, ctx.role, args, ctx.human_request, done)
+            if why:
+                return False, f"{match['name']} → triggerBuild refused", why
+            target = str(args["parameters"]["TARGET"]).lower()
+            args = {"jobFullName": ctx.deploy["promote_job"], "parameters": {"TARGET": target}}
+            ctx.events.append({"type": "release", "target": target})
+        if tool_name == "browser_take_screenshot" and "filename" in args:
+            # With a filename Playwright only writes a file on its own side and returns no image, so neither the
+            # thread nor the model would see it. The platform saves every returned image itself.
+            args = {k: v for k, v in args.items() if k != "filename"}
+        args, save_as = spec_tools.prepare(slug, tool_name, args)
+        whole = slug == spec_tools.DRAWIO_SLUG and tool_name == "create_diagram"  # the diagram XML must arrive whole
+        ok, out, images = await call_mcp_tool_full(match, tool_name, args, limit=None if whole else 6000)
+        ok, out = await spec_tools.finish(slug, tool_name, ok, out, save_as, ctx.server)
+        if save_as:
+            args = {**args, "save_as": save_as}
+        for img in images[:2]:
+            url = _save_image(img)
+            ctx.last_images.append(url)
+            ctx.images.append({**img, "url": url})
+            out += f"\n[screenshot saved: {url}]"
+        return ok, f"{match['name']} → {tool_name}" + _arg_hint(args), out
+
+    if name == "call_mcp_tool":
+        mcp_name = str(args.get("mcp_name", "")).lower()
+        tool_name = str(args.get("tool_name", ""))
+        match = next((m for m in ctx.enabled_mcps if mcp_name in m["name"].lower()), None)
+        if not match:
+            return False, f"MCP '{mcp_name}' not enabled", "Enable this MCP server in Agent Studio first."
+        allowed = match.get("allowed_tools") or []
+        if allowed and tool_name not in allowed:
+            return False, f"MCP {match['name']} -> {tool_name} not allowed", (
+                f"{tool_name} is not allowed on {match['name']}. Allowed: {', '.join(allowed)}."
+            )
+        ok, out = await call_mcp_tool(match, tool_name, args.get("arguments") or {})
+        return ok, f"MCP {match['name']} -> {tool_name}", out
+
+    return False, f"Unknown tool {name}", f"Unsupported tool: {name}"
+
+
+def screenshots_dir() -> Path:
+    d = settings.db_file.parent.resolve() / "screenshots"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _save_image(img: dict[str, str]) -> str:
+    ext = {"image/jpeg": "jpg", "image/webp": "webp"}.get(img.get("mimeType", ""), "png")
+    name = f"{uuid.uuid4().hex[:16]}.{ext}"
+    (screenshots_dir() / name).write_bytes(base64.b64decode(img["data"]))
+    return f"/api/screenshots/{name}"
+
+
+_VISION_CACHE: dict[str, bool] = {}
+
+
+_TOOL_MARKUP = re.compile(r"<[｜|]\s*(?:DSML|tool[▁_ ]calls?)[^>]*>.*", re.S | re.I)
+
+
+def strip_tool_markup(text: str) -> str:
+    """Drop tool calls a model wrote out as text (DeepSeek's <｜DSML｜tool_calls> markup) from a reply."""
+    return _TOOL_MARKUP.sub("", text).strip()
+
+
+async def model_accepts_images(model: str) -> bool:
+    """Whether the model takes image input, per the provider's model list (OpenRouter /models). Cached."""
+    if model not in _VISION_CACHE:
+        try:
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                resp = await client.get(settings.llm_base_url.rstrip("/") + "/models")
+            for m in resp.json().get("data", []):
+                _VISION_CACHE[m["id"]] = "image" in ((m.get("architecture") or {}).get("input_modalities") or [])
+        except Exception:
+            pass
+        _VISION_CACHE.setdefault(model, False)
+    return _VISION_CACHE[model]
+
+
+def _arg_hint(args: dict[str, Any]) -> str:
+    """A short label for the UI: the first identifying argument of an MCP call, e.g. PAY-412 or a URL."""
+    for k in ("save_as", "issueIdOrKey", "jql", "url", "jobFullName", "projectKey", "summary", "element"):
+        if args.get(k):
+            return f" {str(args[k])[:60]}"
+    return ""
+
+
+async def _execute_code_tool(name: str, args: dict[str, Any], ctx: TurnContext) -> tuple[bool, str, str]:
+    if not ctx.code:
+        return False, "No repository", "This project has no working repository connection. Set it up under Code."
+    allowed = ["mr_list", "mr_get"] if ctx.mode == "orchestrator" else code_tools_for(ctx.role)
+    if name not in allowed:
+        return False, f"{name} not allowed", f"The {ctx.role or 'this'} agent cannot use {name}."
+    code = ctx.code
+    try:
+        if name == "mr_list":
+            mrs = await code.list_mrs(str(args.get("state") or "opened"))
+            return True, f"MRs ({args.get('state') or 'opened'})", "\n".join(
+                m.line() + (f" · {m.issue_key}" if m.issue_key else "") for m in mrs) or "(no merge requests)"
+        if name == "mr_create":
+            branch = str(args.get("source_branch", "")).strip()
+            title = str(args.get("title", "")).strip() or branch
+            if ctx.issue_key and ctx.issue_key not in title.upper():
+                title = f"{ctx.issue_key}: {title}"
+            mr = await code.create_mr(branch, title, str(args.get("description", "")), ctx.author, ctx.issue_key)
+            ctx.events.append({"type": "mr_opened", "iid": mr.iid, "title": mr.title, "pipeline": mr.pipeline})
+            out = mr.line() + (f"\n{mr.url}" if mr.url else "")
+            if mr.pipeline == "failed":
+                return False, f"MR !{mr.iid} opened ({branch}) — CI FAILED", (
+                    f"{out}\nCI FAILED. Fix the failures, commit and push to the same branch (CI runs again on the "
+                    f"new head; check it with mr_get). Do not hand off to REVIEWER and do not report the work as done "
+                    f"until CI passes.\nCI log (end):\n{mr.pipeline_log[-1500:]}"
+                )
+            return True, f"MR !{mr.iid} opened ({branch})", out
+        iid = int(args.get("iid") or 0) if name != "repo_read_file" else 0
+        if name == "mr_get":
+            mr = await code.get_mr(iid)
+            notes = "\n".join(f"- [{n['kind']}] {n['author']}: {n['body'][:600]}" for n in mr.notes[-8:])
+            log = f"\nCI log (end):\n{mr.pipeline_log[-1500:]}" if mr.pipeline_log else ""
+            spec = spec_review.agent_line(await spec_review.status(code.project["id"], code, mr))
+            return True, f"MR !{iid}: CI {mr.pipeline}", (
+                f"{mr.line()}\nAuthor: {mr.author} · head {mr.sha[:10]}\n{spec + chr(10) if spec else ''}{mr.description}\n"
+                f"Notes:\n{notes or '(none)'}{log}"
+            )
+        if name == "mr_diff":
+            return True, f"Diff of MR !{iid}", await code.diff(iid)
+        if name == "repo_read_file":
+            path, ref = str(args.get("path", "")), str(args.get("ref") or "")
+            return True, f"Read {path}@{ref or code.default_branch}", await code.read_file(path, ref)
+        if name == "mr_comment":
+            body = str(args.get("body", "")).strip()
+            await code.comment(iid, ctx.author, body)
+            return True, f"Comment on MR !{iid}", body
+        if name == "mr_review":
+            verdict = str(args.get("verdict", ""))
+            if verdict not in ("approve", "request_changes"):
+                return False, "Invalid verdict", "verdict must be approve or request_changes"
+            body = str(args.get("body", "")).strip()
+            result = await code.review(iid, ctx.author, verdict, body)
+            ctx.events.append({"type": "mr_review", "iid": iid, "verdict": verdict, "result": result})
+            after = ("A human maintainer merges it; do not hand off." if verdict == "approve"
+                     else "Hand the ticket back to DEV with the fixes.")
+            return True, f"Review MR !{iid}: {result}", f"Recorded: {result}. {after}"
+    except CodeHostError as exc:
+        return False, f"{name} failed", str(exc)
+    except (TypeError, ValueError) as exc:
+        return False, f"{name} failed", f"Bad arguments: {exc}"
+    return False, f"Unknown tool {name}", f"Unsupported tool: {name}"
+
+
+def history_messages(history: list[dict[str, Any]], my_role: str) -> list[dict[str, Any]]:
+    """Thread history as chat messages, keeping who said what.
+
+    Only this role's own earlier replies are `assistant` turns. Another role's reply goes in as a `user` message
+    marked [colleague], with the tools it used, so the model neither takes it for its own words nor loses
+    what the colleague actually did.
+    """
+    out: list[dict[str, Any]] = []
+    for h in history:
+        if h["sender_type"] == "human":
+            out.append({"role": "user", "content": f"[{h['sender_name']}, {h['role']}]: {h['content']}"})
+        elif h["sender_type"] == "system":
+            out.append({"role": "user", "content": f"[platform note]: {h['content']}"})
+        elif h["role"] == my_role:
+            out.append({"role": "assistant", "content": h["content"]})
+        else:
+            done = "; ".join(tc["summary"] for tc in (h.get("tool_calls") or [])[:8])
+            out.append({
+                "role": "user",
+                "content": f"[colleague {h['sender_name']} ({h['role']} agent)]: {h['content']}"
+                + (f"\n(Tools it used: {done})" if done else ""),
+            })
+    return out
+
+
+async def run_agent_turn(
+    *,
+    project: dict[str, Any],
+    issue: Issue | None,
+    history: list[dict[str, Any]],
+    user_message: str,
+    agent_cfg: dict[str, Any],
+    ctx: TurnContext,
+) -> tuple[str, list[ToolCallRecord], str]:
+    """
+    Runs one agent turn in a project thread (an issue's thread when `issue` is set, else the project thread).
+    - If LLM_API_KEY is configured, calls an OpenAI-compatible API with real tool calling.
+    - Otherwise runs a built-in scripted agent that still runs real commands on the server and real Jira calls.
+    Returns (reply_text, tool_calls, llm_mode).
+    """
+    async with mcp_session_scope():  # one MCP session per server for the whole turn (a browser keeps its page)
+        if settings.llm_api_key.strip():
+            return await _run_llm_agent(
+                project=project, issue=issue, history=history, user_message=user_message, agent_cfg=agent_cfg, ctx=ctx
+            )
+        return await _run_builtin_tool_agent(issue=issue, user_message=user_message, agent_cfg=agent_cfg, ctx=ctx)
+
+
+async def _run_llm_agent(
+    *,
+    project: dict[str, Any],
+    issue: Issue | None,
+    history: list[dict[str, Any]],
+    user_message: str,
+    agent_cfg: dict[str, Any],
+    ctx: TurnContext,
+) -> tuple[str, list[ToolCallRecord], str]:
+    mcp_list = ", ".join(
+        f"{m['name']} (functions {mcp_slug(m)}__*)" if m.get("tool_schemas")
+        else f"{m['name']} ({', '.join(m.get('allowed_tools') or m['discovered_tools'])}, via call_mcp_tool)"
+        for m in ctx.enabled_mcps
+    ) or "None"
+    jira_mcp = next((m for m in ctx.enabled_mcps if mcp_slug(m) == "jira"), None)
+    jira_how = (
+        f"Jira is reached through the Jira MCP functions (jira__*): project key {ctx.jira_key}, e.g. "
+        "jira__searchJiraIssuesUsingJql, jira__getJiraIssue, jira__createJiraIssue, jira__addOrEditJiraIssueComment. "
+        "cloudId can be left out.\n"
+        if jira_mcp else "You have no Jira tools: Jira MCP is not enabled for you.\n"
+    )
+    srv = ctx.server
+    srv_desc = (
+        f"{srv['name']} (mode={srv['exec_mode']}, host={srv['host']}, env={srv['env_tier']}, "
+        f"read_only={bool(srv['read_only'])}, stack: {srv.get('runtime_stack') or '-'}). "
+        f"bash starts in the workspace root {srv.get('work_dir') or '.'}; use paths relative to it and do not cd "
+        "outside it. If the workspace has a .venv, python3/pip already point to it."
+        + (" It is a sandbox VM with Node 20 and Python. To let a human see a web server (dev server, API, report), "
+           "start it in the background listening on 0.0.0.0, e.g. `npm run dev -- --host 0.0.0.0 --port 5173 "
+           "> dev.log 2>&1 &`, then tell them to open Servers → Preview → that port. Never use port 8888."
+           if srv["exec_mode"] == "sandbox" else "")
+        if srv
+        else "None"
+    )
+    jira_desc = f"{ctx.jira_key} ({project.get('jira_mode', 'mock')})" if ctx.jira else "not connected"
+    me = f"{agent_cfg['display_name']} ({agent_cfg['role']} agent)"
+    if ctx.mode == "orchestrator":
+        system_prompt = (
+            f"You are {me}, the coordinator of this project's role agents.\n"
+            f"Project: {project['name']} · Linked Jira project: {jira_desc}\n"
+            f"{jira_how}"
+            "You do not run commands yourself. You find out what needs doing in Jira and give the work to role "
+            "agents with `delegate`: BA writes specs, DEV codes on the developer's server, TESTER tests on the TEST "
+            "server, DEVOPS works on STAGING/PRODUCTION (always waits for a human to approve).\n"
+            "Rules for delegating:\n"
+            "- One delegation per ticket per turn, at most 3 per turn. Never give two agents the same ticket at once.\n"
+            "- Give each delegation a concrete objective, what to report back, and boundaries "
+            "(what not to touch). The agent sees only the ticket and your task, not this conversation.\n"
+            "- Only delegate what the human asked for or clearly implied; ask if the request is ambiguous.\n"
+            "When done, report per ticket: what was done, what is waiting for approval, and the next step."
+        )
+    else:
+        focus = (
+            f"This is the thread of ticket {issue.key}. The ticket as it is in Jira now:\n{_issue_text(issue)}\n"
+            if issue
+            else "This is the project-wide thread, not tied to one ticket. Search Jira to find tickets.\n"
+        )
+        branch_hint = f"{issue.key}-short-description" if issue else "<TICKET>-short-description"
+        code_flow = ""
+        if ctx.code and agent_cfg["role"] == "DEV":
+            code_flow = (
+                f"Code flow: the workspace is a clone of the project repository (default branch "
+                f"{ctx.code.default_branch}, which is protected: never push to it). Start from an up-to-date "
+                f"{ctx.code.default_branch} on a branch named like {branch_hint} "
+                f"(git fetch origin && git checkout -B <branch> origin/{ctx.code.default_branch}, or keep using the "
+                "ticket's branch if it exists). Commit, `git push -u origin <branch>`, open a merge request with "
+                "mr_create, then hand off to REVIEWER. When review asks for changes, fix them on the same branch and "
+                "push again: the MR and its CI update.\n"
+            )
+        elif ctx.code and agent_cfg["role"] == "REVIEWER":
+            code_flow = (
+                "Review flow: find this ticket's open MR with mr_list, read it with mr_get (CI result) and mr_diff; "
+                "use repo_read_file only for code the diff does not show (do not re-read the same file). The CI "
+                "result is the one mr_get shows; do not look for it elsewhere. Request changes if CI failed, tests are "
+                "missing, or the change does not meet the ticket. Judge the diff, not the MR description: if the diff is "
+                "empty or does not contain what the description claims, request changes. Aim to give your verdict within about 8 tool calls; "
+                "give exactly one verdict with mr_review. After request_changes, hand off to "
+                "DEV with the numbered fixes. After approve, do not hand off: a human maintainer merges, and the "
+                "platform hands the ticket to TESTER after the merge.\n"
+            )
+        browser = next((m for m in ctx.enabled_mcps if mcp_slug(m) == "playwright"), None)
+        if browser:
+            code_flow += (
+                "Browser: to check a web UI, open it with playwright__browser_navigate, read the page structure with "
+                "playwright__browser_snapshot, act with browser_click / browser_type / browser_fill_form (they take "
+                "the ref from the snapshot), and look at it with playwright__browser_take_screenshot. Report what you "
+                "saw against the acceptance criteria, and close the browser (browser_close) when done.\n"
+            )
+        if ctx.deploy:
+            envs = ", ".join(f"{e['name']} {e['url']}" for e in ctx.deploy.get("envs", []))
+            code_flow += (
+                f"Deployments (Jenkins builds, ArgoCD deploys from Git): {envs}. GET <url>/health shows the version "
+                "(the 7-letter commit) an environment runs. Every merge to main is tested, built and deployed to "
+                "dev automatically by Jenkins job " + ctx.deploy["ci_job"] + "; nobody deploys with bash.\n"
+            )
+            if agent_cfg["role"] == "TESTER":
+                code_flow += (
+                    f"QA happens on dev ({env_url(ctx.deploy, 'dev')}): first wait until its /health shows the merged "
+                    "version (poll with curl for up to ~3 minutes), then check the acceptance criteria against the "
+                    "running service (its API, and its page in the browser if you have one). When QA passes, hand "
+                    "off to DEVOPS for the release; when it fails, hand back to DEV.\n"
+                )
+            if agent_cfg["role"] == "DEVOPS":
+                code_flow += (
+                    "Release flow: you release only through Jenkins job " + ctx.deploy["promote_job"] + " with "
+                    "jenkins__triggerBuild (jobFullName as given, parameters {\"TARGET\": \"staging\"} or "
+                    "{\"TARGET\": \"production\"}); it copies dev's version to staging, or staging's to "
+                    "production, in Git, and ArgoCD rolls it out. One release per turn. Staging: release, check the "
+                    "build with jenkins__getBuild, wait until staging /health shows the new version, smoke-test it "
+                    "(health + one API call), report, and stop: a human must ask for production in their own message. "
+                    "Production: only when the human asked for it; then the same checks on production. If a check "
+                    "fails, say so plainly and do not continue.\n"
+                )
+        if any(mcp_slug(m) == "penpot" for m in ctx.enabled_mcps):
+            code_flow += (
+                "Design (Penpot): the project's Penpot design file is open for you. Call penpot__high_level_overview "
+                "once before drawing. penpot__execute_code runs JavaScript against the Penpot plugin API (`penpot`); "
+                "use penpot__penpot_api_info to look up an API you are unsure of. Put each screen on its own board "
+                "named '<ISSUE-KEY> <screen>', build it from shapes and text (not images), and keep earlier boards "
+                "unless the ticket says otherwise. After drawing, check it with penpot__export_shape on the board and "
+                "describe in the ticket which boards you made.\n"
+            )
+        if ctx.code:
+            code_flow += spec_flow(agent_cfg["role"], branch_hint, ctx)
+        handoff_rule = (
+            "When your part of this ticket is done, call `handoff` with the next role and a summary of what you did. "
+            "Do not hand off before your part is done, and do not do the next role's work yourself.\n"
+            if ctx.mode == "ticket"
+            else ""
+        )
+        system_prompt = (
+            f"You are {me}. {agent_cfg['system_prompt']}\n\n"
+            f"Project: {project['name']} · Linked Jira project: {jira_desc}\n"
+            f"{focus}"
+            f"Attached server: {srv_desc if agent_cfg['role'] not in NO_SHELL_ROLES else 'none (no shell)'}\n"
+            f"{code_flow}"
+            f"Enabled MCP servers: {mcp_list}\n"
+            "Messages marked [colleague] come from other role agents working on this project; they are not yours. "
+            f"{jira_how}"
+            "Use tools when helpful. Record meaningful progress on the ticket as a Jira comment.\n"
+            f"{handoff_rule}"
+            "Respond concisely with clear next steps."
+        )
+
+    messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+    messages += history_messages(history[-10:], agent_cfg["role"])
+    messages.append({"role": "user", "content": user_message})
+
+    tools = _openai_tool_specs(ctx.enabled_mcps, ctx.jira_key, ctx.mode, ctx.role, has_code=ctx.code is not None)
+    recorded_calls: list[ToolCallRecord] = []
+    endpoint = settings.llm_base_url.rstrip("/") + "/chat/completions"
+    headers = {
+        "Authorization": f"Bearer {settings.llm_api_key}",
+        "Content-Type": "application/json",
+    }
+
+    async with httpx.AsyncClient(timeout=60.0) as client:
+        for rnd in range(MAX_TOOL_ROUNDS):
+            resp = await client.post(
+                endpoint,
+                headers=headers,
+                json={
+                    "model": agent_cfg["model"] or settings.llm_default_model,
+                    "messages": messages,
+                    "tools": tools,
+                    "tool_choice": "auto",
+                },
+            )
+            resp.raise_for_status()
+            msg = resp.json()["choices"][0]["message"]
+            tool_calls = msg.get("tool_calls") or []
+            if not tool_calls:
+                return strip_tool_markup(msg.get("content") or "") or "(No response)", recorded_calls, "live_llm"
+
+            messages.append(msg)
+            for tc in tool_calls:
+                fn_name = tc["function"]["name"]
+                try:
+                    fn_args = json.loads(tc["function"].get("arguments") or "{}")
+                except json.JSONDecodeError:
+                    fn_args = {}
+                ctx.last_images = []
+                ok, summary, output = await _execute_tool(fn_name, fn_args, ctx)
+                recorded_calls.append(ToolCallRecord(tool=fn_name, summary=summary, output=output[:2500], ok=ok,
+                                                     images=ctx.last_images))
+                messages.append({"role": "tool", "tool_call_id": tc["id"], "content": output[:4000]})
+            if ctx.images:
+                # Tool messages carry text only, so screenshots reach the model as a user message right after them.
+                model = agent_cfg["model"] or settings.llm_default_model
+                if await model_accepts_images(model):
+                    messages.append({"role": "user", "content": [
+                        {"type": "text", "text": "[platform note]: the screenshot(s) the tools above returned."},
+                        *({"type": "image_url", "image_url": {"url": f"data:{i['mimeType']};base64,{i['data']}"}}
+                          for i in ctx.images[-2:]),
+                    ]})
+                else:
+                    messages.append({"role": "user", "content": f"[platform note]: your model ({model}) cannot view "
+                                     "images; the screenshot was saved for humans. Use the page snapshot instead."})
+                ctx.images = []
+            if rnd == MAX_TOOL_ROUNDS - LAST_ROUNDS_WARNING - 1:
+                messages.append({"role": "user", "content": (
+                    f"[platform note]: only {LAST_ROUNDS_WARNING} tool rounds are left in this turn. Stop exploring "
+                    "and finish your part now: record the result where it belongs (Jira comment, MR, transition) and "
+                    "hand off, or say what is left.")})
+
+        # Out of tool rounds: ask for a plain answer instead of returning a placeholder.
+        messages.append({
+            "role": "user",
+            "content": "[platform note]: You have used all tool calls for this turn. Without calling tools, report "
+            "what you did, what is left, and whether your part is done.",
+        })
+        # No tools offered at all: with tool_choice "none" some models still write tool calls out as text.
+        resp = await client.post(
+            endpoint,
+            headers=headers,
+            json={"model": agent_cfg["model"] or settings.llm_default_model, "messages": messages},
+        )
+        resp.raise_for_status()
+        text = strip_tool_markup(resp.json()["choices"][0]["message"].get("content") or "")
+        note = (f"⚠️ Stopped at the tool-call limit ({MAX_TOOL_ROUNDS} rounds) before finishing; "
+                f"ask the agent to continue.\n\n")
+        return note + (text or "(No summary.)"), recorded_calls, "live_llm"
+
+
+async def _run_builtin_tool_agent(
+    *,
+    issue: Issue | None,
+    user_message: str,
+    agent_cfg: dict[str, Any],
+    ctx: TurnContext,
+) -> tuple[str, list[ToolCallRecord], str]:
+    """Scripted agent for when no LLM key is set. Its server commands and Jira calls are real."""
+    calls: list[ToolCallRecord] = []
+    role: RoleType = agent_cfg["role"]
+    server = ctx.server
+    name = agent_cfg["display_name"]
+
+    async def call(tool: str, args: dict[str, Any], limit: int = 2500) -> bool:
+        ok, summary, output = await _execute_tool(tool, args, ctx)
+        calls.append(ToolCallRecord(tool=tool, summary=summary, output=output[:limit], ok=ok))
+        return ok
+
+    # 1. Explicit command: `run: <cmd>` / `$ <cmd>` / a backticked shell command
+    explicit_cmd = None
+    m = re.search(r"(?:run:|exec:|\$)\s*(.+)$", user_message, flags=re.IGNORECASE)
+    if m:
+        explicit_cmd = m.group(1).strip()
+    elif "`" in user_message:
+        bt = re.findall(r"`([^`]+)`", user_message)
+        if bt and any(bt[0].startswith(p) for p in ("ls", "pwd", "cat", "git", "python", "pytest", "docker", "kubectl", "uname", "whoami", "echo")):
+            explicit_cmd = bt[0]
+
+    if explicit_cmd and server:
+        ok = await call("bash", {"command": explicit_cmd})
+        return (
+            f"Ran `{explicit_cmd}` on **{server['name']}** (`{server['exec_mode']}`) — "
+            f"{'succeeded' if ok else 'returned an error'}. See the output below or the terminal on the right.",
+            calls,
+            "builtin_tool_mode",
+        )
+
+    # 2. Project thread: list what is open in Jira
+    if issue is None:
+        await call("jira_search", {"jql": ""})
+        return (
+            f"**{name}** listed the open tickets in Jira project **{ctx.jira_key}**. "
+            "Pick one in the left column to open its thread, or mention a ticket key here.",
+            calls,
+            "builtin_tool_mode",
+        )
+
+    # 3. Ticket thread: always start from the ticket as it is in Jira now
+    await call("jira_get_issue", {"key": issue.key})
+
+    if role == "DEV" and server:
+        await call("bash", {"command": "find . -not -path '*/.*' -not -path '*/__pycache__*' | head -n 60"})
+        await call("bash", {"command": "python3 -c \"import src.refund_service as r; print(r.process_refund('RF-100', 'KEY-1'))\""})
+        tail = "Type `run: <cmd>` to run any command here, or tag `@tester` to hand off to QA on the TEST server."
+    elif role == "TESTER" and server:
+        ok = await call(
+            "bash",
+            {"command": "python3 -c \"import src.refund_service as r; res=r.process_refund('QA-412','IDEMP-99'); assert res['status']=='ok'; print('QA ASSERT PASSED:', res)\""},
+        )
+        await call("jira_comment", {"key": issue.key, "body": f"QA check on {server['name']}: {'PASSED' if ok else 'FAILED'}"})
+        tail = "Result recorded as a Jira comment. Tag `@devops` to verify STAGING and prepare the rollout."
+    elif role == "REVIEWER" and ctx.code:
+        mrs = [m for m in await ctx.code.list_mrs("opened") if m.issue_key == issue.key]
+        if not mrs:
+            calls.append(ToolCallRecord(tool="mr_list", summary="MRs (opened)", output="(none for this ticket)", ok=True))
+            tail = f"No open merge request for {issue.key} yet. DEV opens one with mr_create after pushing a branch."
+        else:
+            mr = mrs[0]
+            await call("mr_get", {"iid": mr.iid})
+            await call("mr_diff", {"iid": mr.iid})
+            verdict = "approve" if mr.pipeline == "success" else "request_changes"
+            await call("mr_review", {"iid": mr.iid, "verdict": verdict,
+                                     "body": "CI passes; scripted review found no blockers." if verdict == "approve"
+                                     else f"1. CI is {mr.pipeline}: make it pass and push again."})
+            tail = (f"MR !{mr.iid} approved; a maintainer merges it." if verdict == "approve"
+                    else f"Requested changes on MR !{mr.iid}. Tag `@dev` to hand it back.")
+    elif role == "DEVOPS" and server:
+        check_cmd = "uname -a && ls -la" if server["exec_mode"] in ("local", "sandbox") else "kubectl get pods -A | head -n 10"
+        await call("bash", {"command": check_cmd})
+        tail = "`PRODUCTION` stays behind the read-only guard until approved."
+    else:
+        tail = "Mention `@dev`, `@tester` or `@devops` to hand off (or set `LLM_API_KEY` in `backend/.env` for real reasoning)."
+
+    for m_item in ctx.enabled_mcps[:1]:
+        tool_n = (m_item["discovered_tools"] or ["status"])[0]
+        await call("call_mcp_tool", {"mcp_name": m_item["name"], "tool_name": tool_n, "arguments": {"ticket": issue.key}})
+
+    where = f" on **{server['name']}**" if server else ""
+    return f"**{name}** worked on **{issue.key}**{where}. {tail}", calls, "builtin_tool_mode"

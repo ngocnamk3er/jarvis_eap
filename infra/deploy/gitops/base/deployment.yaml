@@ -1,0 +1,24 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: refunds
+  labels: {app: refunds}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: refunds}
+  template:
+    metadata:
+      labels: {app: refunds}
+    spec:
+      containers:
+        - name: refunds
+          image: pay-refunds
+          ports: [{containerPort: 8080}]
+          envFrom: [{configMapRef: {name: app-config}}]
+          readinessProbe:
+            httpGet: {path: /health, port: 8080}
+            periodSeconds: 3
+          resources:
+            requests: {cpu: 20m, memory: 32Mi}
+            limits: {memory: 128Mi}

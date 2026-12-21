@@ -1,0 +1,1131 @@
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+
+@pytest.fixture()
+def client(tmp_path: Path):
+    from app.config import settings
+
+    settings.database_path = str(tmp_path / "test_platform.db")
+    settings.llm_api_key = ""  # scripted agent; no network
+    from app.main import app
+
+    with TestClient(app) as c:
+        yield c
+
+
+def _seed(client):
+    pid = client.get("/api/projects").json()[0]["id"]
+    members = {m["role"]: m for m in client.get(f"/api/projects/{pid}/members").json()}
+    servers = client.get(f"/api/servers?project_id={pid}").json()
+    return pid, members, servers
+
+
+def test_servers_exec_and_prod_guard(client):
+    pid, _, servers = _seed(client)
+    assert {s["env_tier"] for s in servers if s["scope"] == "project_env"} == {"dev", "test", "staging", "production"}
+
+    personal = next(s for s in servers if s["scope"] == "personal")
+    res = client.post(f"/api/servers/{personal['id']}/exec", json={"command": "echo hello_jarvis"}).json()
+    assert res["exit_code"] == 0 and "hello_jarvis" in res["stdout"]
+
+    prod = next(s for s in servers if s["env_tier"] == "production")
+    blocked = client.post(f"/api/servers/{prod['id']}/exec", json={"command": "rm -rf /tmp/fake"}).json()
+    assert blocked["blocked"] is True and blocked["exit_code"] == 126
+
+
+def test_project_is_linked_to_mock_jira_and_token_is_never_returned(client):
+    pid, _, _ = _seed(client)
+    cfg = client.get(f"/api/projects/{pid}/jira").json()
+    assert cfg["jira_mode"] == "mock" and cfg["jira_project_key"] == "PAY"
+    assert cfg["status_map"]["TESTER"] == "In QA"
+
+    cfg = client.put(
+        f"/api/projects/{pid}/jira",
+        json={"jira_mode": "cloud", "jira_base_url": "https://x.atlassian.net", "jira_email": "a@b.c", "jira_api_token": "secret"},
+    ).json()
+    assert cfg["has_token"] is True and "secret" not in str(cfg)
+    # An empty token on a later save keeps the stored one.
+    cfg = client.put(f"/api/projects/{pid}/jira", json={"jira_mode": "mock", "jira_api_token": ""}).json()
+    assert cfg["has_token"] is True and cfg["jira_mode"] == "mock"
+
+
+def test_issues_come_from_jira(client):
+    pid, _, _ = _seed(client)
+    data = client.get(f"/api/projects/{pid}/issues").json()
+    assert data["mode"] == "mock" and data["jira_key"] == "PAY"
+    keys = {i["key"] for i in data["issues"]}
+    assert {"PAY-412", "PAY-415", "PAY-409", "PAY-405", "PAY-418"} <= keys
+
+    created = client.post(f"/api/projects/{pid}/issues", json={"summary": "Webhook signature check"}).json()
+    assert created["key"] == "PAY-419" and created["status"] == "Backlog"
+
+    moved = client.post(f"/api/projects/{pid}/issues/PAY-419/transition", json={"status": "In Progress"}).json()
+    assert moved["status"] == "In Progress"
+    bad = client.post(f"/api/projects/{pid}/issues/PAY-419/transition", json={"status": "Nope"})
+    assert bad.status_code == 502
+
+
+def test_ticket_thread_handoff_moves_the_jira_issue(client):
+    pid, members, servers = _seed(client)
+    personal = next(s for s in servers if s["owner_member_id"] == members["DEV"]["id"])
+
+    # Migrated history from the old per-ticket chat is in the PAY-412 thread.
+    assert client.get(f"/api/projects/{pid}/threads/PAY-412/messages").json()[0]["role"] == "BA"
+
+    chat = client.post(
+        f"/api/projects/{pid}/threads/PAY-412/chat",
+        json={"sender_member_id": members["DEV"]["id"], "message": "@tester please verify", "target_server_id": personal["id"]},
+    ).json()
+    assert chat["active_role"] == "TESTER"
+    assert chat["switched_server_id"] == next(s["id"] for s in servers if s["env_tier"] == "test")
+    assert chat["issue"]["status"] == "In QA"
+    assert [m["sender_type"] for m in chat["messages"]] == ["human", "agent"]
+    tools = [tc["tool"] for tc in chat["messages"][-1]["tool_calls"]]
+    # the ticket moves when the work arrives, before the agent acts on it
+    assert tools[:2] == ["jira_transition", "jira_get_issue"] and "jira_comment" in tools
+
+    issue = client.get(f"/api/projects/{pid}/issues/PAY-412").json()
+    assert issue["status"] == "In QA" and "QA check" in issue["comments"][-1]["body"]
+
+    threads = {t["thread_key"]: t for t in client.get(f"/api/projects/{pid}/threads").json()}
+    assert threads["PAY-412"]["active_role"] == "TESTER"
+
+
+def test_project_thread_lists_jira_issues(client):
+    pid, members, _ = _seed(client)
+    chat = client.post(
+        f"/api/projects/{pid}/threads/_project/chat",
+        json={"sender_member_id": members["DEV"]["id"], "message": "what is open?"},
+    ).json()
+    assert chat["issue"] is None
+    assert chat["active_role"] == "PM"  # the project thread is the coordinator's
+    call = chat["messages"][-1]["tool_calls"][0]
+    assert call["tool"] == "jira_search" and "PAY-412" in call["output"]
+
+
+def test_mcps_only_for_services_outside_the_server(client):
+    pid, members, _ = _seed(client)
+    names = set()
+    for m in members.values():
+        names |= {x["name"] for x in client.get(f"/api/mcps?member_id={m['id']}").json()}
+    assert not names & {
+        "Docker Compose MCP", "Postgres MCP", "Postman / API MCP",
+        "Kubernetes MCP", "ArgoCD MCP", "Prometheus MCP",
+        "GitHub / GitLab MCP",  # the code host (mr_* tools) replaces it
+    }
+    for m in members.values():  # every agent works Jira through the Jira MCP (the Tech Lead is a person, no agent)
+        if m["role"] == "TECH_LEAD":
+            continue
+        jira = next(x for x in client.get(f"/api/mcps?member_id={m['id']}").json() if x["name"] == "Jira MCP")
+        assert jira["enabled"] and jira["url"].endswith(f"/mcp/jira/{pid}")
+
+
+def test_agent_tools_by_mode_and_role():
+    from app.services.agent_runner import _openai_tool_specs
+
+    jira_mcp = {"name": "Jira MCP", "allowed_tools": [], "discovered_tools": [],
+                "tool_schemas": [{"name": "getJiraIssue", "description": "Get a work item",
+                                  "inputSchema": {"type": "object", "properties": {"issueIdOrKey": {"type": "string"}}}}]}
+
+    def names(mode, role="TESTER", has_code=True, mcps=(jira_mcp,)):
+        return [t["function"]["name"] for t in _openai_tool_specs(list(mcps), "PAY", mode, role, has_code)]
+
+    jira = ["jira__getJiraIssue"]  # Jira comes from the Jira MCP, one function per tool, with its schema
+    read_mrs = ["mr_list", "mr_get"]
+    assert names("ticket") == ["bash", *read_mrs, "handoff", *jira]
+    assert names("project") == ["bash", *read_mrs, *jira]
+    assert names("orchestrator", "PM") == [*read_mrs, "delegate", *jira]  # coordinator: no shell
+    assert names("ticket", "TESTER", has_code=False) == ["bash", "handoff", *jira]
+    undiscovered = {"name": "Figma MCP", "allowed_tools": [], "discovered_tools": ["get_file"], "tool_schemas": []}
+    assert names("ticket", mcps=(jira_mcp, undiscovered))[-1] == "call_mcp_tool"  # only for servers never listed
+
+    dev = names("ticket", "DEV")
+    assert "bash" in dev and "mr_create" in dev and "mr_review" not in dev
+    reviewer = names("ticket", "REVIEWER")
+    assert "bash" not in reviewer and "mr_create" not in reviewer  # reviews, never writes code
+    assert {"mr_diff", "repo_read_file", "mr_review", "handoff"} <= set(reviewer)
+    assert not any("merge" in n for n in dev + reviewer)  # no agent can merge
+
+
+def test_history_keeps_colleagues_apart():
+    from app.services.agent_runner import history_messages
+
+    history = [
+        {"sender_type": "human", "sender_name": "Nam", "role": "DEV", "content": "do it", "tool_calls": []},
+        {"sender_type": "agent", "sender_name": "Dev Agent", "role": "DEV", "content": "code done",
+         "tool_calls": [{"summary": "srv: $ pytest"}]},
+        {"sender_type": "system", "sender_name": "Platform", "role": "DEV", "content": "handed off", "tool_calls": []},
+        {"sender_type": "agent", "sender_name": "QA Agent", "role": "TESTER", "content": "tests pass", "tool_calls": []},
+    ]
+    as_tester = history_messages(history, "TESTER")
+    assert [m["role"] for m in as_tester] == ["user", "user", "user", "assistant"]
+    assert as_tester[1]["content"].startswith("[colleague Dev Agent (DEV agent)]") and "pytest" in as_tester[1]["content"]
+    assert as_tester[2]["content"].startswith("[platform note]")
+    as_dev = history_messages(history, "DEV")
+    assert as_dev[1] == {"role": "assistant", "content": "code done"}
+
+
+def test_cloud_client_requests(monkeypatch):
+    from app.services import jira_client
+    from app.services.jira_client import JiraError, RestJira, _adf_to_text
+
+    project = {
+        "jira_mode": "cloud", "jira_base_url": "https://acme.atlassian.net/", "jira_project_key": "pay",
+        "jira_email": "bot@acme.io", "jira_api_token": "t",
+    }
+    jira = RestJira(project)
+    calls = []
+
+    async def fake_req(method, path, **kw):
+        calls.append((method, path, kw))
+        if path == "/search/jql":
+            return {"issues": [{"key": "PAY-1", "fields": {
+                "summary": "S", "status": {"name": "To Do", "statusCategory": {"key": "new"}},
+                "description": {"type": "doc", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "hello"}]}]},
+            }}]}
+        if path.endswith("/transitions") and method == "GET":
+            return {"transitions": [{"id": "21", "name": "Start", "to": {"name": "In Progress"}}]}
+        return {}
+
+    monkeypatch.setattr(jira, "_req", fake_req)
+    issues = asyncio.run(jira.search('status = "To Do"'))
+    assert calls[0][1] == "/search/jql"
+    assert calls[0][2]["json"]["jql"] == 'project = "PAY" AND (status = "To Do") ORDER BY updated DESC'
+    assert issues[0].description == "hello" and issues[0].status_category == "todo"
+    assert issues[0].url == "https://acme.atlassian.net/browse/PAY-1"
+
+    assert asyncio.run(jira.transition("PAY-1", "in progress")) == "In Progress"
+    assert calls[-1][2]["json"] == {"transition": {"id": "21"}}
+    with pytest.raises(JiraError):
+        asyncio.run(jira.get("OTHER-1"))  # outside the linked project
+
+    assert _adf_to_text(jira_client._text_to_adf("a\nb")).strip() == "a\nb"
+    with pytest.raises(JiraError):
+        RestJira({**project, "jira_email": ""})
+
+
+# ---------------------------------------------------------------- handoffs and coordination
+#
+# A scripted stand-in for the LLM agent: each role's behaviour is a function that may call the real tools
+# (handoff, delegate) through the real TurnContext, so the platform logic under test is the real one.
+
+def _script(monkeypatch, behaviours):
+    from app.api import workspace
+    from app.services.agent_runner import _execute_tool
+
+    seen = []
+
+    async def fake_turn(*, project, issue, history, user_message, agent_cfg, ctx):
+        seen.append({"role": agent_cfg["role"], "mode": ctx.mode, "thread": issue.key if issue else "_project",
+                     "message": user_message, "server": ctx.server["env_tier"] if ctx.server else None})
+        act = behaviours.get(agent_cfg["role"])
+        text = f"{agent_cfg['role']} done"
+        if act:
+            text = await act(ctx, issue, lambda name, args: _execute_tool(name, args, ctx)) or text
+        return text, [], "fake"
+
+    monkeypatch.setattr(workspace, "run_agent_turn", fake_turn)
+    return seen
+
+
+def test_safe_handoff_chains_and_staging_waits_for_approval(client, monkeypatch):
+    pid, members, _ = _seed(client)
+
+    async def dev(ctx, issue, tool):
+        await tool("handoff", {"role": "TESTER", "summary": "Added src/webhook.py; run pytest tests/"})
+
+    async def tester(ctx, issue, tool):
+        await tool("handoff", {"role": "DEVOPS", "summary": "All tests pass on TEST"})
+
+    seen = _script(monkeypatch, {"DEV": dev, "TESTER": tester})
+    chat = client.post(f"/api/projects/{pid}/threads/PAY-418/chat",
+                       json={"sender_member_id": members["DEV"]["id"], "message": "implement it"}).json()
+
+    # DEV ran, TESTER started on its own on the TEST server, DEVOPS did not start
+    assert [(x["role"], x["server"]) for x in seen] == [("DEV", "personal"), ("TESTER", "test")]
+    assert "Added src/webhook.py" in seen[1]["message"]
+    assert [m["sender_type"] for m in chat["messages"]] == ["human", "agent", "system", "agent", "system"]
+    assert chat["issue"]["status"] == "In QA"
+    assert chat["pending_handoff"]["role"] == "DEVOPS" and chat["pending_handoff"]["from_role"] == "TESTER"
+    thread = next(t for t in client.get(f"/api/projects/{pid}/threads").json() if t["thread_key"] == "PAY-418")
+    assert thread["pending_handoff"]["role"] == "DEVOPS"
+
+    approved = client.post(f"/api/projects/{pid}/threads/PAY-418/handoff/approve",
+                           json={"sender_member_id": members["DEVOPS"]["id"]}).json()
+    assert seen[-1]["role"] == "DEVOPS" and seen[-1]["server"] == "staging"
+    assert "approved by Huy Vo" in seen[-1]["message"]
+    assert approved["issue"]["status"] == "Ready for Release" and approved["pending_handoff"] is None
+    assert client.post(f"/api/projects/{pid}/threads/PAY-418/handoff/approve",
+                       json={"sender_member_id": members["DEVOPS"]["id"]}).status_code == 404
+
+
+def test_handoff_can_be_dismissed_and_chains_are_bounded(client, monkeypatch):
+    pid, members, _ = _seed(client)
+
+    async def ping_pong(ctx, issue, tool):  # DEV and TESTER keep handing the ticket back and forth
+        await tool("handoff", {"role": "TESTER" if ctx.role == "DEV" else "DEV", "summary": "your turn"})
+
+    seen = _script(monkeypatch, {"DEV": ping_pong, "TESTER": ping_pong})
+    chat = client.post(f"/api/projects/{pid}/threads/PAY-415/chat",
+                       json={"sender_member_id": members["DEV"]["id"], "message": "go"}).json()
+    assert len(seen) == 3  # MAX_CHAIN
+    assert "automatic handoffs" in chat["pending_handoff"]["reason"]
+
+    dismissed = client.post(f"/api/projects/{pid}/threads/PAY-415/handoff/dismiss",
+                            json={"sender_member_id": members["PM"]["id"]}).json()
+    assert dismissed["pending_handoff"] is None and "dismissed" in dismissed["messages"][0]["content"]
+
+
+def test_handoff_tool_rules():
+    from app.services.agent_runner import TurnContext, _execute_tool
+
+    ctx = TurnContext(jira=None, jira_key="PAY", server=None, role="DEV", mode="ticket")
+    ok, _, _ = asyncio.run(_execute_tool("handoff", {"role": "DEV", "summary": "x"}, ctx))
+    assert not ok  # not to itself
+    ok, _, _ = asyncio.run(_execute_tool("handoff", {"role": "TESTER", "summary": ""}, ctx))
+    assert not ok  # a summary is required
+    project_ctx = TurnContext(jira=None, jira_key="PAY", server=None, role="DEV", mode="project")
+    ok, _, _ = asyncio.run(_execute_tool("handoff", {"role": "TESTER", "summary": "x"}, project_ctx))
+    assert not ok and project_ctx.handoff is None
+
+
+def test_coordinator_delegates_per_ticket_and_gates_devops(client, monkeypatch):
+    pid, members, _ = _seed(client)
+    results = []
+
+    async def pm(ctx, issue, tool):
+        results.append(await tool("delegate", {"role": "DEV", "issue_key": "PAY-412", "objective": "finish retry",
+                                               "output": "files + tests", "boundaries": "only PAY-412 files"}))
+        results.append(await tool("delegate", {"role": "DEVOPS", "issue_key": "PAY-405", "objective": "roll out",
+                                               "output": "pods", "boundaries": "staging only"}))
+        results.append(await tool("delegate", {"role": "DEV", "issue_key": "PAY-999", "objective": "x",
+                                               "output": "x", "boundaries": "x"}))
+        results.append(await tool("delegate", {"role": "BA", "issue_key": "PAY-415", "objective": "spec",
+                                               "output": "spec", "boundaries": "none"}))
+        return "coordinated"
+
+    async def dev(ctx, issue, tool):
+        return f"DEV finished {issue.key}"
+
+    seen = _script(monkeypatch, {"PM": pm, "DEV": dev})
+    chat = client.post(f"/api/projects/{pid}/threads/_project/chat",
+                       json={"sender_member_id": members["PO"]["id"], "message": "push the sprint forward"}).json()
+
+    assert seen[0]["role"] == "PM" and seen[0]["mode"] == "orchestrator" and seen[0]["server"] is None
+    assert seen[1] == {"role": "DEV", "mode": "ticket", "thread": "PAY-412", "server": "personal",
+                       "message": seen[1]["message"]}
+    assert "Objective: finish retry" in seen[1]["message"] and "Boundaries: only PAY-412 files" in seen[1]["message"]
+    assert results[0][0] and results[0][2] == "DEV finished PAY-412"  # the agent's reply goes back to the coordinator
+    assert "waiting for approval" in results[1][1]
+    assert not results[2][0]  # unknown ticket
+    assert not results[3][0] and "limit" in results[3][1].lower()  # 3 delegations per turn
+    assert [x["role"] for x in seen] == ["PM", "DEV"]  # DEVOPS never started
+    assert chat["messages"][-1]["content"] == "coordinated"
+
+    pay412 = client.get(f"/api/projects/{pid}/threads/PAY-412/messages").json()
+    assert pay412[-2]["sender_type"] == "system" and "delegated" in pay412[-2]["content"]
+    assert pay412[-1]["content"] == "DEV finished PAY-412"
+    threads = {t["thread_key"]: t for t in client.get(f"/api/projects/{pid}/threads").json()}
+    assert threads["PAY-405"]["pending_handoff"]["role"] == "DEVOPS"
+    assert threads["PAY-405"]["active_role"] == "PM"  # held by the coordinator until someone approves
+
+
+def test_local_commands_use_the_workspace_python_not_the_backends(tmp_path, monkeypatch):
+    from app.services.executor import _local_env
+
+    monkeypatch.setenv("VIRTUAL_ENV", "/somewhere/else/.venv")
+    monkeypatch.setenv("PATH", "/somewhere/else/.venv/bin:/usr/bin")
+    env = _local_env(tmp_path)
+    assert "VIRTUAL_ENV" not in env and env["PATH"] == "/usr/bin"
+
+    (tmp_path / ".venv" / "bin").mkdir(parents=True)
+    env = _local_env(tmp_path)
+    assert env["VIRTUAL_ENV"] == str(tmp_path / ".venv") and env["PATH"].split(":")[0] == str(tmp_path / ".venv" / "bin")
+
+
+# ---------------------------------------------------------------- code review: branch → MR → CI → review → human merge
+
+def _point_servers_at(tmp_path, pid):
+    """Give every local server its own temp workspace; the DEV agent's holds a tiny project to import."""
+    import sqlite3
+    from app.config import settings
+
+    dev_ws = tmp_path / "dev-ws"
+    (dev_ws / "src").mkdir(parents=True)
+    (dev_ws / "tests").mkdir()
+    (dev_ws / "src" / "__init__.py").write_text("")
+    (dev_ws / "tests" / "__init__.py").write_text("")
+    (dev_ws / "src" / "calc.py").write_text("def add(a, b):\n    return a + b\n")
+    (dev_ws / "tests" / "test_calc.py").write_text(
+        "import unittest\nfrom src.calc import add\n\n"
+        "class T(unittest.TestCase):\n    def test_add(self):\n        self.assertEqual(add(2, 3), 5)\n"
+    )
+    conn = sqlite3.connect(settings.db_file)
+    for (sid,) in conn.execute("SELECT id FROM servers WHERE project_id = ? AND exec_mode = 'local'", (pid,)).fetchall():
+        conn.execute("UPDATE servers SET work_dir = ? WHERE id = ?",
+                     (str(dev_ws) if sid in ("srv_u_nam", "srv_env_dev") else str(tmp_path / f"ws-{sid}"), sid))
+    conn.commit()
+    conn.close()
+    return dev_ws
+
+
+def test_code_review_flow_ends_with_a_human_merge(client, monkeypatch, tmp_path):
+    import subprocess
+
+    pid, members, servers = _seed(client)
+    dev_ws = _point_servers_at(tmp_path, pid)
+    client.put(f"/api/projects/{pid}/code", json={"ci_command": "python3 -m unittest discover -s tests -t ."})
+
+    setup = client.post(f"/api/projects/{pid}/code/setup").json()
+    assert any("imported" in line for line in setup["report"])
+    test_ws = tmp_path / "ws-srv_env_test"
+    assert (test_ws / "src" / "calc.py").exists()  # the TEST server got its own clone
+    assert client.post(f"/api/projects/{pid}/code/test").json()["ok"]
+
+    attempts = {"dev": 0}
+    mr_results, handoffs = [], []
+
+    async def dev(ctx, issue, tool):
+        attempts["dev"] += 1
+        if attempts["dev"] == 1:
+            # protected main: a direct push is refused by the repository
+            ok, _, out = await tool("bash", {"command": "git commit --allow-empty -qm x && git push -q origin HEAD:main"})
+            assert not ok and "protected" in out
+            await tool("bash", {"command": "git reset -q --hard HEAD~1"})
+            # a branch that brings nothing (the change was committed elsewhere) cannot become an MR
+            ok, _, out = await tool("bash", {"command": "git branch PAY-412-empty && git push -q origin PAY-412-empty"})
+            assert ok, out
+            ok, _, out = await tool("mr_create", {"source_branch": "PAY-412-empty", "title": "x"})
+            assert not ok and "no commits that are not already on main" in out
+            body = "def add(a, b):\\n    return a - b\\n"  # a bug, so CI fails
+            cmd = (f"git checkout -qb PAY-412-add && printf '{body}' > src/calc.py && "
+                   "git commit -qam 'Add numbers' && git push -q -u origin PAY-412-add")
+        else:
+            body = "def add(a, b):\\n    return a + b\\n\\n\\ndef sub(a, b):\\n    return a - b\\n"
+            cmd = f"printf '{body}' > src/calc.py && git commit -qam 'Fix add' && git push -q"
+        ok, _, out = await tool("bash", {"command": cmd})
+        assert ok, out
+        mr_results.append(await tool("mr_create", {"source_branch": "PAY-412-add", "title": "Add numbers",
+                                                   "description": "adds"}))
+        handoffs.append(await tool("handoff", {"role": "REVIEWER", "summary": "MR is open"}))
+
+    async def reviewer(ctx, issue, tool):
+        assert ctx.server is None  # no shell
+        ok, _, listing = await tool("mr_list", {})
+        assert "PAY-412" in listing
+        _, _, detail = await tool("mr_get", {"iid": 1})
+        _, _, diff = await tool("mr_diff", {"iid": 1})
+        assert "src/calc.py" in diff, (detail, diff)
+        if "CI: failed" in detail:
+            await tool("mr_review", {"iid": 1, "verdict": "request_changes", "body": "1. CI fails"})
+            await tool("handoff", {"role": "DEV", "summary": "1. CI fails: fix add()"})
+        else:
+            await tool("mr_review", {"iid": 1, "verdict": "approve", "body": "LGTM"})
+
+    seen = _script(monkeypatch, {"DEV": dev, "REVIEWER": reviewer})
+    chat = client.post(f"/api/projects/{pid}/threads/PAY-412/chat",
+                       json={"sender_member_id": members["DEV"]["id"], "message": "implement add"}).json()
+
+    # CI is red: the MR opens but the platform refuses the handoff, so no review starts
+    assert [x["role"] for x in seen] == ["DEV"]
+    assert not mr_results[0][0] and "CI FAILED" in mr_results[0][1] and "CI: failed" in mr_results[0][2]
+    assert not handoffs[0][0] and "CI failed" in handoffs[0][1]
+    assert not chat["pending_handoff"]
+
+    # a human tells DEV; the fix turns CI green (same MR, CI re-ran), and the review follows at once
+    fixed = client.post(f"/api/projects/{pid}/threads/PAY-412/chat",
+                        json={"sender_member_id": members["DEV"]["id"], "message": "CI is red, fix it"}).json()
+    assert [x["role"] for x in seen] == ["DEV", "DEV", "REVIEWER"]
+    assert mr_results[1][0] and mr_results[1][1].startswith("MR !1 opened") and "CI: success" in mr_results[1][2]
+    assert fixed["issue"]["status"] == "In Review"
+    assert "Waiting for a maintainer (Quang Do)" in fixed["messages"][-1]["content"]
+
+    mr = client.get(f"/api/projects/{pid}/code/mrs/1").json()
+    assert mr["pipeline"] == "success" and mr["approved_by"] and mr["state"] == "opened"
+    assert mr["issue_key"] == "PAY-412" and mr["title"].startswith("PAY-412:")
+
+    # only a maintainer merges
+    assert client.post(f"/api/projects/{pid}/code/mrs/1/merge",
+                       json={"sender_member_id": members["DEV"]["id"]}).status_code == 403
+    merged = client.post(f"/api/projects/{pid}/code/mrs/1/merge",
+                         json={"sender_member_id": members["REVIEWER"]["id"]}).json()
+    assert merged["state"] == "merged" and merged["merged_by"] == "Quang Do"
+    assert client.post(f"/api/projects/{pid}/code/mrs/1/merge",
+                       json={"sender_member_id": members["REVIEWER"]["id"]}).status_code == 409
+
+    thread = next(t for t in client.get(f"/api/projects/{pid}/threads").json() if t["thread_key"] == "PAY-412")
+    assert thread["pending_handoff"]["role"] == "TESTER" and "merged" in thread["pending_handoff"]["summary"]
+    issue = client.get(f"/api/projects/{pid}/issues/PAY-412").json()
+    assert "MR !1 merged" in issue["comments"][-1]["body"]
+
+    subprocess.run(["git", "pull", "-q"], cwd=test_ws, check=True)
+    assert "def sub" in (test_ws / "src" / "calc.py").read_text()
+    log = subprocess.run(["git", "log", "--format=%an|%s", "-3"], cwd=test_ws, capture_output=True, text=True).stdout
+    assert log.splitlines()[0].startswith("Quang Do|Merge branch 'PAY-412-add'")
+    assert "Dev Coding & Server Agent|Fix add" in log  # commits carry the agent's name
+
+
+def test_gitlab_client_requests(monkeypatch, client):
+    from app.services.code_host import CodeHostError, RestGitLab, _record
+
+    pid = client.get("/api/projects").json()[0]["id"]
+    project = {"id": pid, "git_mode": "gitlab", "git_base_url": "http://gitlab:8929/", "git_project_path": "/demo/pay/",
+               "git_token": "t", "git_default_branch": "main", "jira_project_key": "PAY"}
+    gl = RestGitLab(project)
+    assert gl.api == "http://gitlab:8929/api/v4/projects/demo%2Fpay" and gl.remote_url == "http://gitlab:8929/demo/pay.git"
+    calls = []
+    state = {"mr": "opened"}
+
+    async def fake_req(method, url, **kw):
+        calls.append((method, url, kw))
+        if url.startswith("/repository/branches/"):
+            return {"commit": {"id": "abc123"}}
+        if url == "/merge_requests" and method == "GET":
+            return []
+        if url == "/merge_requests" and method == "POST":
+            return {"iid": 7, **kw["json"], "state": "opened", "sha": "abc123", "web_url": "http://gitlab/7",
+                    "author": {"username": "jarvis-agent"}}
+        if url == "/merge_requests/7":
+            return {"iid": 7, "title": "PAY-1: x", "source_branch": "PAY-1-x", "target_branch": "main",
+                    "state": state["mr"], "sha": "abc123", "merged_by": {"username": "lead"}}
+        if url.endswith("/statuses"):
+            return [{"name": "jenkins", "status": "running", "created_at": "1"},
+                    {"name": "jenkins", "status": "success", "created_at": "2"}]
+        if url.endswith("/approvals"):
+            return {"approved_by": [{"user": {"username": "lead"}}]}
+        return []
+
+    monkeypatch.setattr(gl, "_req", fake_req)
+    mr = asyncio.run(gl.create_mr("PAY-1-x", "PAY-1: x", "d", "Dev Agent", "PAY-1"))
+    post = next(c for c in calls if c[0] == "POST")
+    assert post[2]["json"]["target_branch"] == "main" and post[2]["json"]["remove_source_branch"] is True
+    assert mr.iid == 7 and mr.pipeline == "success" and mr.approved_by == ["lead"] and mr.issue_key == "PAY-1"
+
+    with pytest.raises(CodeHostError):
+        asyncio.run(gl.merge(7, "someone"))  # merging happens in GitLab, by a maintainer
+    with pytest.raises(CodeHostError):
+        asyncio.run(gl.create_mr("main", "t", "d", "a", ""))
+
+    assert asyncio.run(gl.sync()) == []  # still open
+    state["mr"] = "merged"
+    merged = asyncio.run(gl.sync())
+    assert [m.iid for m in merged] == [7] and merged[0].issue_key == "PAY-1"
+    assert asyncio.run(gl.sync()) == []  # reported once
+
+    with pytest.raises(CodeHostError):
+        RestGitLab({**project, "git_token": ""})
+
+
+def test_gitlab_token_reaches_git_but_not_the_browser(client):
+    from app.services.code_host import git_env
+
+    pid = client.get("/api/projects").json()[0]["id"]
+    cfg = client.put(f"/api/projects/{pid}/code", json={
+        "git_mode": "gitlab", "git_base_url": "http://localhost:8929/", "git_project_path": "jarvis/pay-core",
+        "git_token": "glpat-secret"}).json()
+    assert cfg["has_token"] and "glpat-secret" not in str(cfg)
+    assert cfg["remote_url"] == "http://localhost:8929/jarvis/pay-core.git"
+    env = git_env({"git_mode": "gitlab", "git_token": "glpat-secret"}, "Dev Agent")
+    assert env["GIT_CONFIG_KEY_0"] == "credential.helper" and env["JARVIS_GIT_TOKEN"] == "glpat-secret"
+    assert "glpat-secret" not in env["GIT_CONFIG_VALUE_0"]
+    assert "JARVIS_GIT_TOKEN" not in git_env({"git_mode": "local"}, "Dev Agent")
+
+
+def test_arrival_status_only_moves_forward(client, monkeypatch):
+    pid, members, _ = _seed(client)
+
+    async def tester_closes(ctx, issue, tool):
+        await tool("jira_transition", {"key": issue.key, "status": "Done"})
+        await tool("handoff", {"role": "PM", "summary": "verified, closed"})
+
+    seen = _script(monkeypatch, {"TESTER": tester_closes})
+    chat = client.post(f"/api/projects/{pid}/threads/PAY-412/chat",
+                       json={"sender_member_id": members["DEV"]["id"], "message": "@tester verify"}).json()
+    assert [x["role"] for x in seen] == ["TESTER", "PM"]
+    # TESTER's own "Done" stands, and handing to PM (mapped to Backlog) does not reopen the ticket
+    assert chat["issue"]["status"] == "Done"
+
+    client.post(f"/api/projects/{pid}/issues/PAY-415/transition", json={"status": "In Review"})
+    client.post(f"/api/projects/{pid}/threads/PAY-415/chat",
+                json={"sender_member_id": members["DEV"]["id"], "message": "@pm status?"})
+    assert client.get(f"/api/projects/{pid}/issues/PAY-415").json()["status"] == "In Review"  # not back to Backlog
+    client.post(f"/api/projects/{pid}/threads/PAY-415/chat",
+                json={"sender_member_id": members["REVIEWER"]["id"], "message": "@dev fix the review comments"})
+    assert client.get(f"/api/projects/{pid}/issues/PAY-415").json()["status"] == "In Progress"  # rework loop
+
+
+# ---------------------------------------------------------------- MCP: Jenkins preset, credentials, allowlist, client
+
+def test_jenkins_mcp_preset_is_read_only_and_its_credentials_stay_on_the_server(client):
+    import base64
+    from app.db import JENKINS_READ_TOOLS
+
+    pid, members, _ = _seed(client)
+    jenkins = next(m for m in client.get(f"/api/mcps?member_id={members['DEVOPS']['id']}").json() if m["name"] == "Jenkins MCP")
+    assert not jenkins["enabled"] and jenkins["url"].endswith("/mcp-server/mcp")
+    assert set(jenkins["allowed_tools"]) == set(JENKINS_READ_TOOLS)
+    assert not {"triggerBuild", "createPipeline", "replayBuild", "getSystemLog"} & set(jenkins["allowed_tools"])
+
+    out = client.patch(f"/api/mcps/{jenkins['id']}", json={
+        "enabled": True, "auth": {"type": "basic", "username": "jarvis-agent", "token": "11aa-secret"}}).json()
+    assert out["enabled"] and out["headers"] == {"Authorization": "••••••••"} and "secret" not in str(out)
+    # the browser sends the masked value back: the stored header is kept
+    client.patch(f"/api/mcps/{jenkins['id']}", json={"headers": out["headers"]})
+    from app.db import get_conn
+    import json as _json
+    with get_conn() as conn:
+        stored = _json.loads(conn.execute("SELECT headers_json FROM mcp_servers WHERE id = ?", (jenkins["id"],)).fetchone()[0])
+    assert stored["Authorization"] == "Basic " + base64.b64encode(b"jarvis-agent:11aa-secret").decode()
+
+
+def test_query_param_auth_stays_on_the_server(client):
+    """Penpot MCP takes its key as ?userToken=: stored like a header, masked in the API, added to the URL per call."""
+    from app.services.mcp_client import split_secrets
+
+    pid, members, _ = _seed(client)
+    penpot = next(m for m in client.get(f"/api/mcps?member_id={members['BA']['id']}").json() if m["name"] == "Penpot MCP")
+    assert penpot["url"].endswith(":4401/mcp")
+    out = client.patch(f"/api/mcps/{penpot['id']}", json={
+        "auth": {"type": "query", "param": "userToken", "token": "k+y/1"}}).json()
+    assert out["headers"] == {"?userToken": "••••••••"} and "k+y" not in str(out)
+    from app.db import get_conn
+    import json as _json
+    with get_conn() as conn:
+        stored = _json.loads(conn.execute("SELECT headers_json FROM mcp_servers WHERE id = ?", (penpot["id"],)).fetchone()[0])
+    url, headers = split_secrets(penpot["url"] + "?a=1", stored)
+    assert url.endswith("/mcp?a=1&userToken=k%2By%2F1") and headers == {}
+    out = client.patch(f"/api/mcps/{penpot['id']}", json={"auth": {"type": "none"}}).json()
+    assert out["headers"] == {}
+
+
+def test_release_guard():
+    """DEVOPS may start only the promote job, once per turn, and production only when a human asked for it."""
+    from app.services.deploy import check_promotion
+
+    cfg = {"jenkins_url": "http://j", "ci_job": "ci", "promote_job": "pay-promote", "envs": []}
+    stg = {"jobFullName": "pay-promote", "parameters": {"TARGET": "staging"}}
+    prod = {"jobFullName": "pay-promote", "parameters": {"TARGET": "production"}}
+    assert check_promotion(cfg, "DEVOPS", stg, "", 0) == ""
+    assert "DEVOPS" in check_promotion(cfg, "DEV", stg, "", 0)
+    assert "Only the release job" in check_promotion(cfg, "DEVOPS", {"jobFullName": "jarvis-backend"}, "", 0)
+    assert "TARGET" in check_promotion(cfg, "DEVOPS", {"jobFullName": "pay-promote", "parameters": {}}, "", 0)
+    assert "One release" in check_promotion(cfg, "DEVOPS", stg, "", 1)
+    assert "human" in check_promotion(cfg, "DEVOPS", prod, "", 0)
+    assert "human" in check_promotion(cfg, "DEVOPS", prod, "Handoff from QA: ready for staging", 0)
+    assert check_promotion(cfg, "DEVOPS", prod, "@devops deploy production", 0) == ""
+    assert check_promotion(cfg, "DEVOPS", prod, "@devops lên prod đi", 0) == ""
+    assert "no deploy" in check_promotion(None, "DEVOPS", stg, "", 0)
+
+
+def test_triggerbuild_goes_through_the_guard(monkeypatch):
+    from app.services import agent_runner
+    from app.services.agent_runner import TurnContext, _execute_tool
+
+    calls = []
+
+    async def fake_call(mcp, tool, args, **_kw):
+        calls.append((tool, args))
+        return True, "queued", []
+
+    monkeypatch.setattr(agent_runner, "call_mcp_tool_full", fake_call)
+    jenkins = {"name": "Jenkins MCP", "url": "http://j/mcp-server/mcp", "headers": {},
+               "discovered_tools": ["triggerBuild", "getBuild"], "allowed_tools": ["triggerBuild", "getBuild"],
+               "tool_schemas": [{"name": "triggerBuild"}, {"name": "getBuild"}]}
+    cfg = {"jenkins_url": "http://j", "ci_job": "ci", "promote_job": "pay-promote", "envs": []}
+    ctx = TurnContext(jira=None, jira_key="PAY", server=None, role="DEVOPS", enabled_mcps=[jenkins], deploy=cfg)
+    ok, summary, _ = asyncio.run(_execute_tool("jenkins__triggerBuild", {"jobFullName": "pay-promote",
+                                 "parameters": {"TARGET": "production"}}, ctx))
+    assert not ok and "refused" in summary and not calls
+    ok, _, _ = asyncio.run(_execute_tool("jenkins__triggerBuild", {"jobFullName": "pay-promote",
+                           "parameters": {"TARGET": "staging", "EXTRA": "x"}, "tree": "x"}, ctx))
+    assert ok and calls == [("triggerBuild", {"jobFullName": "pay-promote", "parameters": {"TARGET": "staging"}})]
+    ok, _, why = asyncio.run(_execute_tool("jenkins__triggerBuild", {"jobFullName": "pay-promote",
+                             "parameters": {"TARGET": "staging"}}, ctx))
+    assert not ok and "One release" in why and len(calls) == 1
+
+
+def test_tool_markup_written_as_text_is_dropped():
+    from app.services.agent_runner import strip_tool_markup
+
+    raw = "Fixed _round2.\n\n<｜DSML｜tool_calls> <｜DSML｜invoke name=\"bash\"> x </｜DSML｜invoke>"
+    assert strip_tool_markup(raw) == "Fixed _round2."
+    assert strip_tool_markup("<｜DSML｜tool_calls><｜DSML｜invoke>") == ""
+    assert strip_tool_markup("plain answer | with pipes") == "plain answer | with pipes"
+
+
+def test_handoff_to_review_needs_green_ci():
+    """DEV cannot hand a ticket to REVIEWER while its MR's CI is red, whatever the agent claims."""
+    from types import SimpleNamespace
+    from app.services.agent_runner import TurnContext, _execute_tool
+
+    state = {"pipeline": "failed"}
+
+    class Code:
+        async def list_mrs(self, st="opened"):
+            return [SimpleNamespace(iid=3, issue_key="PAY-423", pipeline=state["pipeline"]),
+                    SimpleNamespace(iid=4, issue_key="PAY-999", pipeline="failed")]
+
+    ctx = TurnContext(jira=None, jira_key="PAY", server=None, role="DEV", code=Code(), issue_key="PAY-423")
+    ok, summary, out = asyncio.run(_execute_tool("handoff", {"role": "REVIEWER", "summary": "done"}, ctx))
+    assert not ok and "CI failed" in summary and "!3" in out and ctx.handoff is None
+    state["pipeline"] = "success"
+    ok, _, _ = asyncio.run(_execute_tool("handoff", {"role": "REVIEWER", "summary": "done"}, ctx))
+    assert ok and ctx.handoff["role"] == "REVIEWER"
+
+
+def test_mcp_allowlist_blocks_write_tools():
+    from app.services.agent_runner import TurnContext, _execute_tool
+
+    mcp = {"name": "Jenkins MCP", "url": "", "headers": {}, "discovered_tools": ["getBuildLog", "triggerBuild"],
+           "allowed_tools": ["getBuildLog"]}
+    ctx = TurnContext(jira=None, jira_key="PAY", server=None, role="DEVOPS", enabled_mcps=[mcp])
+    ok, summary, out = asyncio.run(_execute_tool("call_mcp_tool", {"mcp_name": "jenkins", "tool_name": "triggerBuild"}, ctx))
+    assert not ok and "not allowed" in summary and "getBuildLog" in out
+    ok, _, _ = asyncio.run(_execute_tool("call_mcp_tool", {"mcp_name": "jenkins", "tool_name": "getBuildLog"}, ctx))
+    assert ok
+
+
+def test_mcp_client_handles_sessions_and_event_streams(monkeypatch):
+    import json as _json
+    import httpx
+    from app.services import mcp_client
+
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "DELETE":
+            return httpx.Response(200)
+        body = _json.loads(request.content)
+        seen.append((body.get("method"), request.headers.get("mcp-session-id"), request.headers.get("authorization")))
+        if body.get("method") == "initialize":
+            return httpx.Response(200, headers={"mcp-session-id": "s1"},
+                                  json={"jsonrpc": "2.0", "id": body["id"], "result": {"protocolVersion": "2025-06-18"}})
+        if "id" not in body:
+            return httpx.Response(202)
+        if body["method"] == "tools/list":
+            result = {"tools": [{"name": "getJobs"}, {"name": "getBuildLog"}]}
+        else:
+            result = {"content": [{"type": "text", "text": "Started by GitLab push\nFinished: SUCCESS"}]}
+        sse = f"event: message\ndata: {_json.dumps({'jsonrpc': '2.0', 'id': body['id'], 'result': result})}\n\n"
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=sse)
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(mcp_client.httpx, "AsyncClient",
+                        lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
+    ok, tools, _ = asyncio.run(mcp_client.discover_mcp_tools("http://j/mcp-server/mcp", {"Authorization": "Basic x"}))
+    assert ok and [t["name"] for t in tools] == ["getJobs", "getBuildLog"] and tools[0]["inputSchema"]["type"] == "object"
+    assert seen[0] == ("initialize", None, "Basic x") and seen[-1] == ("tools/list", "s1", "Basic x")
+    ok, text = asyncio.run(mcp_client.call_mcp_tool({"name": "Jenkins MCP", "url": "http://j/mcp-server/mcp"},
+                                                    "getBuildLog", {"jobFullName": "x"}))
+    assert ok and "Finished: SUCCESS" in text
+
+    # Inside one agent turn, calls to the same server share a session (Playwright keeps its page per session),
+    # and the session is closed when the turn ends.
+    seen.clear()
+    deletes = []
+    inner = handler
+
+    def counting(request):
+        if request.method == "DELETE":
+            deletes.append(request.headers.get("mcp-session-id"))
+        return inner(request)
+
+    monkeypatch.setattr(mcp_client.httpx, "AsyncClient",
+                        lambda **kw: real(transport=httpx.MockTransport(counting), **kw))
+    server = {"name": "Playwright MCP", "url": "http://p/mcp"}
+
+    async def turn():
+        async with mcp_client.mcp_session_scope():
+            await mcp_client.call_mcp_tool_full(server, "browser_navigate", {"url": "http://x"})
+            await mcp_client.call_mcp_tool_full(server, "browser_take_screenshot", {})
+            assert deletes == []
+
+    asyncio.run(turn())
+    assert [m for m, _, _ in seen].count("initialize") == 1
+    assert [m for m, _, _ in seen if m == "tools/call"] == ["tools/call", "tools/call"]
+    assert deletes == ["s1"]
+
+
+
+def test_agents_work_jira_through_the_mock_jira_mcp(client, monkeypatch):
+    """The agent's Jira MCP preset points at the platform's own mock Jira MCP server; calls go over real HTTP."""
+    import httpx
+    from app.main import app
+    from app.services import mcp_client
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(mcp_client.httpx, "AsyncClient",
+                        lambda **kw: real(transport=httpx.ASGITransport(app=app), **kw))
+    pid, members, _ = _seed(client)
+    created = {}
+
+    async def ba(ctx, issue, tool):
+        ok, label, out = await tool("jira__createJiraIssue", {"projectKey": "PAY", "issueType": "Story",
+                                                             "summary": "Refund status page", "priority": "High",
+                                                             "description": "## AC\n- shows status"})
+        assert ok, out
+        created["key"] = json.loads(out)["key"]
+        ok, _, out = await tool("jira__addOrEditJiraIssueComment", {"issueIdOrKey": issue.key, "commentBody": "Split out " + created["key"]})
+        assert ok, out
+        ok, _, out = await tool("jira__listJiraIssueTransitions", {"issueIdOrKey": created["key"]})
+        to_spec = next(t["id"] for t in json.loads(out)["transitions"] if t["name"] == "Spec")
+        ok, _, out = await tool("jira__transitionJiraIssue", {"issueIdOrKey": created["key"], "transition": {"id": to_spec}})
+        assert ok and json.loads(out)["status"] == "Spec"
+        ok, _, out = await tool("jira__createJiraIssue", {"projectKey": "OTHER", "issueType": "Task", "summary": "x"})
+        assert not ok and "not found" in out  # the mock site only has the linked project
+        ok, _, out = await tool("jira__searchJiraIssuesUsingJql", {"jql": 'text ~ "Refund status"'})
+        assert json.loads(out)["total"] == 1
+        return "done"
+
+    _script(monkeypatch, {"BA": ba})
+    client.post(f"/api/projects/{pid}/threads/PAY-415/chat",
+                json={"sender_member_id": members["BA"]["id"], "message": "split the export page into its own story"})
+    issue = client.get(f"/api/projects/{pid}/issues/{created['key']}").json()
+    assert issue["summary"] == "Refund status page" and issue["status"] == "Spec" and issue["priority"] == "High"
+    comments = client.get(f"/api/projects/{pid}/issues/PAY-415").json()["comments"]
+    assert comments[-1]["author"] == "BA Spec & Design Agent" and created["key"] in comments[-1]["body"]
+
+
+def test_spec_mcps_are_adapted_for_a_repository_workspace(tmp_path):
+    from app.services import spec_tools
+
+    def _finish(*a):
+        return asyncio.run(spec_tools.finish(*a))
+    from app.services.agent_runner import _openai_tool_specs
+
+    create = {"name": "create_diagram", "inputSchema": {"type": "object", "properties": {"mermaid": {"type": "string"}}}}
+    render = {"name": "generate_mermaid_diagram",
+              "inputSchema": {"type": "object", "properties": {"mermaid": {"type": "string"},
+                                                               "outputType": {"enum": ["png", "svg", "mermaid"]}}}}
+    assert "save_as" in spec_tools.adapt_schema("draw_io", create)["properties"]
+    assert "outputType" not in spec_tools.adapt_schema("mermaid", render)["properties"]
+    # a Mermaid render is always a PNG that comes back to the agent, never a link to a public renderer
+    assert spec_tools.prepare("mermaid", "generate_mermaid_diagram", {"mermaid": "a", "outputType": "svg"}) == (
+        {"mermaid": "a", "outputType": "png"}, "")
+    assert spec_tools.prepare("draw_io", "create_diagram", {"mermaid": "a", "save_as": " d/x.drawio "}) == (
+        {"mermaid": "a"}, "d/x.drawio")
+
+    mcps = [{"name": "draw.io MCP", "allowed_tools": spec_tools.DRAWIO_TOOLS, "discovered_tools": [],
+             "tool_schemas": [create]}]
+    specs = {t["function"]["name"]: t["function"] for t in _openai_tool_specs(mcps, "PAY", "ticket", "BA", True)}
+    assert "save_as" in specs["draw_io__create_diagram"]["parameters"]["properties"]
+    assert {"bash", "mr_create", "mr_list"} <= set(specs)  # the BA writes the spec on a branch and opens the MR
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    server = {"exec_mode": "local", "work_dir": str(ws)}
+    model = '<mxGraphModel><root><mxCell id="2" vertex="1"/><mxCell id="3" edge="1"/></root></mxGraphModel>'
+    out = (json.dumps({"xml": model}) + "\nOpen it at https://app.diagrams.net/#create=abc\n"
+           "The user sees the diagram inline.\nUse search_shapes for icons.")
+
+    ok, msg = _finish("draw_io", "create_diagram", True, out, "docs/spec/diagrams/flow.drawio", server)
+    saved = ws / "docs/spec/diagrams/flow.drawio"
+    assert ok and saved.exists() and "1 shapes, 1 connectors" in msg
+    assert "app.diagrams.net" not in msg and "<mxGraphModel" not in msg  # no XML or public link back to the model
+    text = saved.read_text()
+    assert text.startswith('<mxfile host="jarvis-platform">') and 'name="flow"' in text and model in text
+
+    # an agent that sends a whole <mxfile> (draw.io XML in, returned as it is) gets it saved once, not wrapped twice
+    whole = '<mxfile host="x"><diagram id="a" name="p">' + model + "</diagram></mxfile>"
+    ok, _ = _finish("draw_io", "create_diagram", True, json.dumps({"xml": whole}), "f2.drawio", server)
+    assert ok and (ws / "f2.drawio").read_text().count("<mxfile") == 1
+
+    for bad in ("../outside.drawio", "/tmp/x.drawio", "docs/spec/flow.png"):
+        ok, msg = _finish("draw_io", "create_diagram", True, out, bad, server)
+        assert not ok, bad
+    assert not (tmp_path / "outside.drawio").exists()
+    ok, msg = _finish("draw_io", "create_diagram", True, out, "x.drawio", {"exec_mode": "ssh", "work_dir": "/"})
+    assert not ok and "needs a workspace" in msg
+    ok, msg = _finish("draw_io", "create_diagram", True, out, "", server)
+    assert "NOT saved" in msg
+    # other tools and failures pass through untouched
+    assert _finish("draw_io", "search_shapes", True, out, "", server) == (True, out)
+    assert _finish("draw_io", "create_diagram", False, "boom", "x.drawio", server) == (False, "boom")
+
+
+def test_spec_view_reads_docs_spec_at_main_and_at_an_mr_branch(client, tmp_path):
+    import os
+    import subprocess
+
+    from app.api.workspace import _load_project
+    from app.services.code_host import code_host_for
+
+    pid, _, _ = _seed(client)
+    dev_ws = _point_servers_at(tmp_path, pid)
+    client.post(f"/api/projects/{pid}/code/setup")
+    assert client.get(f"/api/projects/{pid}/spec").json()["files"] == []
+
+    def git(*args, env=None):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=dev_ws, check=True,
+                       capture_output=True, env={**os.environ, **(env or {})})
+
+    (dev_ws / "docs/spec/diagrams").mkdir(parents=True)
+    (dev_ws / "docs/spec/README.md").write_text("# Spec\n\n### R-1\nAdd numbers.\n")
+    (dev_ws / "docs/spec/diagrams/flow.drawio").write_text("<mxfile/>")
+    git("add", "docs")
+    git("commit", "-qm", "spec")
+    git("push", "-q", "origin", "HEAD:main", env={"JARVIS_ALLOW_PROTECTED": "1"})
+    git("checkout", "-qb", "PAY-1-spec")
+    (dev_ws / "docs/spec/README.md").write_text("# Spec\n\n### R-1\nAdd and subtract numbers.\n")
+    git("commit", "-qam", "spec: subtract")
+    git("push", "-q", "origin", "PAY-1-spec")
+    asyncio.run(code_host_for(_load_project(pid)).create_mr("PAY-1-spec", "Spec", "", "Linh Tran", "PAY-1"))
+
+    tree = client.get(f"/api/projects/{pid}/spec").json()
+    assert tree["files"] == ["docs/spec/README.md", "docs/spec/diagrams/flow.drawio"]
+    assert {"name": "PAY-1-spec", "label": "!1 PAY-1-spec", "iid": 1} in tree["refs"]
+
+    url = f"/api/projects/{pid}/spec/file?path=docs/spec/README.md"
+    assert "subtract" not in client.get(url).json()["content"]
+    assert "subtract" in client.get(url + "&ref=PAY-1-spec").json()["content"]  # the spec as it would be after merge
+
+    for bad in ("src/calc.py", "docs/spec/../src/calc.py", "docs/specs/x.md"):
+        assert client.get(f"/api/projects/{pid}/spec/file?path={bad}").status_code == 400, bad
+    assert client.get(f"/api/projects/{pid}/spec/file?path=docs/spec/nope.md").status_code == 404
+
+
+def test_spec_changes_need_the_tech_leads_approval_of_the_head_before_merge(client, tmp_path):
+    import os
+    import subprocess
+
+    from app.api.workspace import _load_project
+    from app.services.code_host import code_host_for
+
+    pid, members, _ = _seed(client)
+    lead, maintainer, reviewer = members["TECH_LEAD"], members["REVIEWER"], members["DEV"]
+    assert maintainer["is_maintainer"] and not lead["is_maintainer"]
+    dev_ws = _point_servers_at(tmp_path, pid)
+    client.put(f"/api/projects/{pid}/code", json={"ci_command": "python3 -m unittest discover -s tests -t ."})
+    client.post(f"/api/projects/{pid}/code/setup")
+
+    def git(*args, env=None):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=dev_ws, check=True,
+                       capture_output=True, env={**os.environ, **(env or {})})
+
+    git("checkout", "-qb", "PAY-2-spec")
+    (dev_ws / "docs/spec").mkdir(parents=True)
+    (dev_ws / "docs/spec/README.md").write_text("# Spec\n")
+    git("add", "docs")
+    git("commit", "-qm", "spec")
+    git("push", "-q", "origin", "PAY-2-spec")
+    asyncio.run(code_host_for(_load_project(pid)).create_mr("PAY-2-spec", "Spec", "", "Linh Tran", "PAY-2"))
+
+    mr = client.get(f"/api/projects/{pid}/code/mrs/1").json()
+    assert mr["pipeline"] == "success" and mr["spec_files"] == ["docs/spec/README.md"]
+    assert mr["spec_reviewers"] == [lead["name"]] and not mr["spec_approval_current"]
+    merge = lambda who: client.post(f"/api/projects/{pid}/code/mrs/1/merge", json={"sender_member_id": who["id"]})  # noqa: E731
+    approve = lambda who: client.post(f"/api/projects/{pid}/code/mrs/1/spec-approve",  # noqa: E731
+                                      json={"sender_member_id": who["id"]})
+
+    r = merge(maintainer)
+    assert r.status_code == 409 and "Tech Lead's approval" in r.json()["detail"]
+    assert approve(maintainer).status_code == 403 and approve(reviewer).status_code == 403  # only a Tech Lead
+    r = approve(lead)
+    assert r.status_code == 200 and r.json()["spec_approval_current"] and r.json()["spec_approved_by"] == lead["name"]
+    assert any("Spec approved" in n["body"] for n in r.json()["notes"])
+
+    # a push after the approval makes it stale: the Tech Lead approves what is merged
+    (dev_ws / "docs/spec/README.md").write_text("# Spec\n\nChanged after approval.\n")
+    git("commit", "-qam", "more spec")
+    git("push", "-q", "origin", "PAY-2-spec")
+    assert not client.get(f"/api/projects/{pid}/code/mrs/1").json()["spec_approval_current"]
+    r = merge(maintainer)
+    assert r.status_code == 409 and "earlier version" in r.json()["detail"]
+    assert approve(lead).status_code == 200
+    assert merge(lead).status_code == 403  # approving the spec does not make the Tech Lead a maintainer
+    r = merge(maintainer)
+    assert r.status_code == 200 and r.json()["state"] == "merged"
+
+    # the Tech Lead has no agent: a message in a ticket thread must tag one
+    r = client.post(f"/api/projects/{pid}/threads/PAY-412/chat",
+                    json={"sender_member_id": lead["id"], "message": "looks good", "target_server_id": None})
+    assert r.status_code == 400 and "@ba" in r.json()["detail"]
+
+
+def test_git_over_http_needs_the_members_token_and_keeps_main_protected(client, tmp_path):
+    import os
+    import socket
+    import subprocess
+    import threading
+    import time
+
+    import uvicorn
+
+    from app import git_http
+    from app.services import sandbox
+
+    pid, members, _ = _seed(client)
+    _point_servers_at(tmp_path, pid)
+    client.post(f"/api/projects/{pid}/code/setup")
+    dev = members["DEV"]
+    token = sandbox.issue_git_token(pid, dev["id"])
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    server = uvicorn.Server(uvicorn.Config(git_http.app, host="127.0.0.1", port=port, log_level="warning"))
+    threading.Thread(target=server.run, daemon=True).start()
+    while not server.started:
+        time.sleep(0.05)
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1", "HOME": str(tmp_path)}
+    env.pop("JARVIS_ALLOW_PROTECTED", None)
+
+    def git(*args, cwd=tmp_path):
+        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=cwd, env=env,
+                              capture_output=True, text=True)
+
+    try:
+        url = f"http://{dev['id']}:{{}}@127.0.0.1:{port}/{pid}.git"
+        assert git("clone", "-q", url.format("wrong"), "nope").returncode != 0
+        assert git("clone", "-q", f"http://127.0.0.1:{port}/{pid}.git", "anon").returncode != 0  # no token, no code
+        r = git("clone", "-q", url.format(token), "ws")
+        assert r.returncode == 0, r.stderr
+        ws = tmp_path / "ws"
+        assert (ws / "src" / "calc.py").exists()
+
+        git("checkout", "-qb", "PAY-9-x", cwd=ws)
+        (ws / "notes.md").write_text("hello\n")
+        git("add", "notes.md", cwd=ws)
+        git("commit", "-qm", "notes", cwd=ws)
+        r = git("push", "-q", "origin", "PAY-9-x", cwd=ws)
+        assert r.returncode == 0, r.stderr
+        from app.api.workspace import _load_project
+        from app.services.code_host import code_host_for
+        assert asyncio.run(code_host_for(_load_project(pid)).branch_sha("PAY-9-x"))
+
+        r = git("push", "-q", "origin", "HEAD:main", cwd=ws)  # the hook still guards main over HTTP
+        assert r.returncode != 0 and "protected" in r.stderr
+
+        sandbox.issue_git_token(pid, dev["id"])  # a new token replaces the old one
+        assert git("fetch", "-q", cwd=ws).returncode != 0
+    finally:
+        server.should_exit = True
+
+
+def test_sandbox_commands_run_under_timeout_and_bash_in_the_workspace(monkeypatch):
+    import shlex
+
+    from app.services import sandbox
+
+    sent = []
+
+    async def prepared(server):
+        return "ws-srv-u-nam"
+
+    async def execute(name, argv, timeout):
+        sent.append((name, argv, timeout))
+        return {"stdout": "ok\n", "stderr": "", "exit_code": 0}
+
+    monkeypatch.setattr(sandbox, "_prepared", prepared)
+    monkeypatch.setattr(sandbox, "_execute", execute)
+    server = {"id": "srv_u_nam", "name": "n", "project_id": "p", "exec_mode": "sandbox", "work_dir": "/workspace/repo"}
+    code, out, _ = asyncio.run(sandbox.run(server, "git status && ls | wc -l", 30, {"GIT_AUTHOR_NAME": "Dev Agent",
+                                                                                   "BAD-KEY": "x"}))
+    assert (code, out) == (0, "ok\n")
+    name, argv, timeout = sent[0]
+    parts = shlex.split(argv)  # what the upstream runtime does with the command: no shell of its own
+    assert parts[:2] == ["bash", "-c"] and len(parts) == 3
+    outer = parts[2]
+    assert '>"$o" 2>"$e" </dev/null' in outer and outer.endswith("exit $rc")  # background jobs cannot hold the pipe
+    inner = shlex.split(outer.split("; ", 1)[1].split(' >"$o"')[0])
+    assert inner[:6] == ["timeout", "-k", "5", "30", "bash", "-c"] and len(inner) == 7
+    assert "export GIT_AUTHOR_NAME='Dev Agent';" in inner[6] and "BAD-KEY" not in inner[6]
+    assert "cd /workspace/repo && { git status && ls | wc -l" in inner[6]
+    assert sandbox.sandbox_name({"id": "srv_U_nam"}) == "ws-srv-u-nam"
+    m = sandbox.manifest("ws-x", {"id": "srv_u_nam", "project_id": "p"})
+    pod = m["spec"]["podTemplate"]["spec"]
+    assert pod["runtimeClassName"].startswith("kata") and m["spec"]["service"] is True
+    assert m["spec"]["volumeClaimTemplates"][0]["metadata"]["name"] == "workspace"
+
+
+def test_a_sandbox_server_is_a_personal_workspace_named_after_its_id(client, monkeypatch):
+    from app.services import sandbox
+
+    base = {"project_id": "proj_pay_core", "name": "my vm", "exec_mode": "sandbox", "host": "ignored"}
+    assert client.post("/api/servers", json={**base, "scope": "project_env"}).status_code == 400
+    assert client.post("/api/servers", json={**base, "scope": "personal"}).status_code == 400  # no owner
+    r = client.post("/api/servers", json={**base, "scope": "personal", "env_tier": "personal",
+                                          "owner_member_id": "mem_dev"})
+    assert r.status_code == 200, r.text
+    srv = r.json()
+    assert srv["host"] == sandbox.sandbox_name(srv) and srv["work_dir"] == "/workspace/repo"
+
+    calls = []
+
+    async def state(server):
+        return "running"
+
+    async def suspend(server):
+        calls.append(server["id"])
+
+    monkeypatch.setattr(sandbox, "state", state)
+    monkeypatch.setattr(sandbox, "suspend", suspend)
+    r = client.delete(f"/api/servers/{srv['id']}")
+    assert r.status_code == 200 and calls == [srv["id"]] and "volume is kept" in r.json()["note"]
+
+
+def test_previews_need_a_members_ticket_and_never_expose_the_runtime_port(client, monkeypatch):
+    from starlette.testclient import TestClient
+
+    import app.preview as proxy
+    from app.services import preview
+
+    srv = client.post("/api/servers", json={"project_id": "proj_pay_core", "name": "fe", "exec_mode": "sandbox",
+                                            "scope": "personal", "env_tier": "personal",
+                                            "owner_member_id": "mem_dev"}).json()
+    ask = lambda port, who="mem_reviewer": client.post(f"/api/servers/{srv['id']}/preview",
+                                                       json={"sender_member_id": who, "port": port})
+    assert ask(8888).status_code == 400 and ask(5173, "mem_nobody").status_code == 400
+    assert client.post("/api/servers/srv_env_dev/preview",
+                       json={"sender_member_id": "mem_dev", "port": 5173}).status_code == 400  # not a sandbox
+    r = ask(5173)
+    assert r.status_code == 200
+    url, origin = r.json()["url"], r.json()["origin"]
+    assert origin == f"http://5173--{preview.label(srv)}.localhost:8102" and url.startswith(origin + "/?")
+    assert preview.resolve_host(origin.split("//")[1])[0]["id"] == srv["id"]
+    assert preview.resolve_host("5173--nope.localhost:8102") is None
+
+    ticket = url.split(preview.TICKET_PARAM + "=")[1]
+    assert preview.verify(ticket, "t", srv["id"], 5173) == "mem_reviewer"
+    assert preview.verify(ticket, "t", srv["id"], 3000) is None  # another port
+    assert preview.verify(ticket, "s", srv["id"], 5173) is None  # a ticket is not a session
+    assert preview.verify(ticket[:-2] + "xx", "t", srv["id"], 5173) is None
+
+    seen = []
+
+    async def pod_ip(server, fresh=False):
+        return "10.0.0.9"
+
+    async def send(request, stream=False):
+        seen.append(request)
+        import httpx
+
+        # what the router really sends: a body it already decoded, with the upstream's Content-Encoding left on
+        return httpx.Response(200, headers={"content-type": "text/plain", "content-encoding": "gzip"},
+                              stream=httpx.ByteStream(b"hello from the sandbox"), request=request)
+
+    monkeypatch.setattr(proxy, "pod_ip", pod_ip)
+    monkeypatch.setattr(proxy.sandbox, "_router_token", lambda: "router-secret")
+    monkeypatch.setattr(proxy._http(), "send", send)
+    web = TestClient(proxy.app, base_url=origin)
+    assert web.get("/").status_code == 401  # no session
+    assert web.get("/?" + preview.TICKET_PARAM + "=bogus").status_code == 401
+    r = web.get(f"/?a=1&{preview.TICKET_PARAM}={ticket}", follow_redirects=False)
+    assert r.status_code == 302 and r.headers["location"] == "/?a=1" and preview.COOKIE in r.cookies
+    r = web.post("/api/x?q=1", content=b'{"a":1}', headers={"Origin": origin, "Authorization": "Bearer app"})
+    assert r.status_code == 200, r.text[:300]
+    assert r.text == "hello from the sandbox" and "content-encoding" not in r.headers
+    up = seen[-1]
+    assert str(up.url) == "http://192.168.67.2:30880/api/x?q=1"
+    assert up.headers["authorization"] == "Bearer router-secret" and up.headers["x-sandbox-pod-ip"] == "10.0.0.9"
+    assert up.headers["x-sandbox-port"] == "5173" and up.headers["content-length"] == "7"
+    assert up.headers["origin"] == "http://10.0.0.9:5173" and preview.COOKIE not in up.headers.get("cookie", "")
+    assert web.post("/api/x", content=b"{}", headers={"Origin": "http://evil.example"}).status_code == 403
+    assert TestClient(proxy.app, base_url=f"http://8888--{preview.label(srv)}.localhost:8102").get("/").status_code == 403
