@@ -24,6 +24,17 @@ def _f(key: str, label: str, kind: str = "text", *, required: bool = True, defau
             "placeholder": placeholder, "help": help}
 
 
+DEFAULT_ENVIRONMENTS = [
+    {"name": "dev", "auto_deploy": True, "promote_from": "", "qa": False, "protected": False, "approver_roles": [],
+     "replicas": 1},
+    {"name": "test", "auto_deploy": False, "promote_from": "dev", "qa": True, "protected": False,
+     "approver_roles": [], "replicas": 1},
+    {"name": "staging", "auto_deploy": False, "promote_from": "test", "qa": False, "protected": False,
+     "approver_roles": [], "replicas": 1},
+    {"name": "production", "auto_deploy": False, "promote_from": "staging", "qa": False, "protected": True,
+     "approver_roles": ["TECH_LEAD", "PO"], "replicas": 2},
+]
+
 TICKET_SLOT = {
     "id": "ticket",
     "label": "Tickets",
@@ -94,14 +105,17 @@ DEV_TEMPLATE: dict[str, Any] = {
                  "help": "Environments are added later in Deployments; each is an overlay in the GitOps repository.",
                  "fields": [
                      _f("argocd_url", "ArgoCD URL", "url"),
-                     _f("gitops_repo", "GitOps repository (path on this machine)",
-                        placeholder="data/remotes/{key}-deploy.git"),
+                     _f("gitops_repo", "GitOps repository", placeholder="http://localhost:8929/root/{key}-deploy.git",
+                        help="On the same GitLab as the code (read and written with its token), or a path on "
+                             "this machine"),
                      _f("promote_job", "Jenkins release job", default="{key}-promote"),
                      _f("namespace_prefix", "Namespace prefix", default="{key}-"),
                      _f("env_url_template", "Environment URL", placeholder="http://<node-ip>:{node_port}",
                         help="{node_port} is replaced by the environment's NodePort"),
                      _f("node_ports", "NodePort range", default="30100-30199"),
-                 ]},
+                 ],
+                 # The pipeline made with the project; each row becomes an overlay in the GitOps repository.
+                 "environments": DEFAULT_ENVIRONMENTS},
             ],
         },
         {
@@ -236,6 +250,8 @@ def public(template: dict[str, Any]) -> dict[str, Any]:
             out["requires"] = p["requires"]
         if p.get("mcp"):
             out["roles"] = p["mcp"]["roles"]
+        if p.get("environments"):
+            out["environments"] = p["environments"]
         return out
 
     return {

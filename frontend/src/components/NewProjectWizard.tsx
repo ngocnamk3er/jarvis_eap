@@ -1,9 +1,10 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import { Check, ChevronLeft, ChevronRight, Lock, X } from "lucide-react";
+import { Check, ChevronLeft, ChevronRight, Lock, Plus, Trash2, X } from "lucide-react";
 import {
   api,
+  type EnvDraft,
   type Project,
   type ProjectTemplate,
   type RoleType,
@@ -19,6 +20,22 @@ interface Props {
 const STEPS = ["Template", "Project", "Tools", "Agents", "Review"] as const;
 
 const input = "w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-xs";
+
+const ENV_NAME = /^[a-z][a-z0-9-]{1,18}[a-z0-9]$/;
+
+/** What is wrong with a pipeline, in words; "" when it is fine. The server checks the rest. */
+function envProblem(envs: EnvDraft[]): string {
+  const names = envs.map((e) => e.name);
+  for (const e of envs) {
+    if (!ENV_NAME.test(e.name)) return `Environment '${e.name}': 3-20 lowercase letters, digits or '-'`;
+    if (names.filter((n) => n === e.name).length > 1) return `Environment '${e.name}' is there twice`;
+    if (!e.auto_deploy && !names.includes(e.promote_from)) return `${e.name}: pick where its versions come from`;
+    if (e.protected && e.approver_roles.length === 0) return `${e.name}: a protected environment needs an approver`;
+  }
+  if (envs.length && !envs.some((e) => e.auto_deploy)) return "At least one environment must be deployed by CI";
+  if (envs.filter((e) => e.qa).length > 1) return "Only one environment is where QA happens";
+  return "";
+}
 
 function fill(text: string, key: string): string {
   return text.replaceAll("{key}", key.toLowerCase()).replaceAll("{KEY}", key.toUpperCase());
@@ -38,6 +55,7 @@ export function NewProjectWizard({ onClose, onCreated }: Props) {
   const [values, setValues] = useState<Record<string, Record<string, string>>>({}); // slot -> field -> value
   const [agents, setAgents] = useState<Record<string, { on: boolean; owner: string; email: string }>>({});
   const [people, setPeople] = useState<Record<string, { name: string; email: string }>>({});
+  const [envDrafts, setEnvDrafts] = useState<Record<string, EnvDraft[]>>({}); // slot -> edited pipeline
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
 
@@ -51,6 +69,7 @@ export function NewProjectWizard({ onClose, onCreated }: Props) {
     setTemplateId(t.id);
     setFields({});
     setValues({});
+    setEnvDrafts({});
     setProviders(Object.fromEntries(t.slots.map((s) => [s.id, s.required ? s.providers[0].id : ""])));
     setAgents(Object.fromEntries(t.agents.map((a) => [a.role, { on: a.default || a.required, owner: "", email: "" }])));
     setPeople(Object.fromEntries(t.people.map((p) => [p.role, { name: "", email: "" }])));
@@ -63,6 +82,16 @@ export function NewProjectWizard({ onClose, onCreated }: Props) {
     template?.slots.find((s) => s.id === slotId)?.providers.find((p) => p.id === providers[slotId]);
 
   const pentestOn = !!agents.PENTEST?.on;
+
+  /** The pipeline a CD tool starts the project with: the template's, until it is edited here. */
+  const envsFor = (slotId: string): EnvDraft[] | undefined => {
+    const p = chosen(slotId);
+    return p?.environments ? (envDrafts[slotId] ?? p.environments) : undefined;
+  };
+  const setEnvs = (slotId: string, f: (envs: EnvDraft[]) => EnvDraft[]) =>
+    setEnvDrafts((prev) => ({ ...prev, [slotId]: f(prev[slotId] ?? chosen(slotId)?.environments ?? []) }));
+  const projectRoles = (): RoleType[] =>
+    template ? [...template.agents.filter((a) => agents[a.role]?.on).map((a) => a.role), ...template.people.map((p) => p.role)] : [];
 
   /** What is still missing on a step, in words; "" when the step is complete. */
   function missing(at: number): string {
@@ -87,12 +116,22 @@ export function NewProjectWizard({ onClose, onCreated }: Props) {
         for (const [needSlot, needProvider] of Object.entries(p.requires ?? {})) {
           if (providers[needSlot] !== needProvider) return `${p.label} needs ${needProvider} as ${needSlot.toUpperCase()}`;
         }
+        const envs = envsFor(slot.id);
+        if (envs) {
+          const problem = envProblem(envs);
+          if (problem) return problem;
+        }
       }
     }
     if (at === 3) {
       const req = template.agents.find((a) => a.required && !agents[a.role]?.on);
       if (req) return `The ${req.title} agent is required`;
       if (pentestOn && workspace !== "sandbox") return "The penetration tester runs only in sandbox workspaces";
+      const roles = projectRoles();
+      for (const slot of template.slots) {
+        const e = envsFor(slot.id)?.find((e) => e.protected && !e.approver_roles.some((r) => roles.includes(r)));
+        if (e) return `Nobody in this project may approve releases to ${e.name}: turn on ${e.approver_roles.join(" or ")}`;
+      }
     }
     return "";
   }
@@ -113,7 +152,14 @@ export function NewProjectWizard({ onClose, onCreated }: Props) {
       slots: Object.fromEntries(
         template.slots
           .filter((s) => providers[s.id])
-          .map((s) => [s.id, { provider: providers[s.id], values: withDefaults(chosen(s.id)!.fields, values[s.id]) }]),
+          .map((s) => [
+            s.id,
+            {
+              provider: providers[s.id],
+              values: withDefaults(chosen(s.id)!.fields, values[s.id]),
+              ...(envsFor(s.id) ? { environments: envsFor(s.id) } : {}),
+            },
+          ]),
       ),
       agents: template.agents
         .filter((a) => agents[a.role]?.on)
@@ -121,7 +167,7 @@ export function NewProjectWizard({ onClose, onCreated }: Props) {
       people: Object.fromEntries(Object.entries(people).map(([r, p]) => [r, { name: p.name.trim(), email: p.email.trim() }])),
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [template, name, key, description, workspace, fields, providers, values, agents, people]);
+  }, [template, name, key, description, workspace, fields, providers, values, agents, people, envDrafts]);
 
   async function create() {
     if (!body) return;
@@ -157,6 +203,125 @@ export function NewProjectWizard({ onClose, onCreated }: Props) {
           className={`${input} ${f.kind !== "text" ? "font-mono" : ""}`}
         />
         {f.help && <p className="text-[10px] text-[var(--text-muted)]">{f.help}</p>}
+      </div>
+    );
+  }
+
+  function envEditor(slotId: string, envs: EnvDraft[]) {
+    const patch = (i: number, change: Partial<EnvDraft>) =>
+      setEnvs(slotId, (all) => all.map((e, j) => (j === i ? { ...e, ...change } : e)));
+    const approverChoices: RoleType[] = template
+      ? [...template.agents.map((a) => a.role), ...template.people.map((p) => p.role)]
+      : [];
+    const small = "rounded-md border border-[var(--border)] bg-[var(--bg)] px-1.5 py-1 text-[11px]";
+    return (
+      <div className="space-y-1.5">
+        <div className="text-[11px] font-semibold text-[var(--text-muted)]">Environments</div>
+        <p className="text-[10px] text-[var(--text-muted)]">
+          Each one gets its own overlay in the GitOps repository and its own namespace. They all wait for the first CI
+          build; after that CI deploys the first one and each release moves a version one step along.
+        </p>
+        {envs.map((e, i) => (
+          <div key={i} className="rounded-lg border border-[var(--border)] p-2 flex flex-wrap items-center gap-2 text-[11px]">
+            <input
+              value={e.name}
+              onChange={(ev) => patch(i, { name: ev.target.value.toLowerCase().replace(/[^a-z0-9-]/g, "") })}
+              placeholder="name"
+              className={`${small} font-mono w-28`}
+            />
+            <label className="flex items-center gap-1">
+              from
+              <select
+                value={e.auto_deploy ? "" : e.promote_from}
+                onChange={(ev) => patch(i, { auto_deploy: !ev.target.value, promote_from: ev.target.value })}
+                className={small}
+              >
+                <option value="">CI build (after each merge)</option>
+                {envs
+                  .filter((o, j) => j !== i && o.name)
+                  .map((o) => (
+                    <option key={o.name} value={o.name}>
+                      release from {o.name}
+                    </option>
+                  ))}
+              </select>
+            </label>
+            <label className="flex items-center gap-1 cursor-pointer">
+              <input type="checkbox" checked={e.qa} onChange={(ev) => patch(i, { qa: ev.target.checked })} /> QA here
+            </label>
+            <label className="flex items-center gap-1">
+              replicas
+              <input
+                type="number"
+                min={1}
+                max={5}
+                value={e.replicas}
+                onChange={(ev) => patch(i, { replicas: Math.min(5, Math.max(1, Number(ev.target.value) || 1)) })}
+                className={`${small} w-12`}
+              />
+            </label>
+            <label className="flex items-center gap-1 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={e.protected}
+                onChange={(ev) => patch(i, { protected: ev.target.checked, approver_roles: ev.target.checked ? e.approver_roles : [] })}
+              />{" "}
+              <Lock className="w-3 h-3" /> approval
+            </label>
+            {e.protected && (
+              <span className="flex flex-wrap items-center gap-1.5">
+                by
+                {approverChoices.map((r) => (
+                  <label key={r} className="flex items-center gap-0.5 font-mono cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={e.approver_roles.includes(r)}
+                      onChange={(ev) =>
+                        patch(i, {
+                          approver_roles: ev.target.checked ? [...e.approver_roles, r] : e.approver_roles.filter((x) => x !== r),
+                        })
+                      }
+                    />
+                    {r}
+                  </label>
+                ))}
+              </span>
+            )}
+            <button
+              onClick={() =>
+                setEnvs(slotId, (all) =>
+                  all
+                    .filter((_, j) => j !== i)
+                    // whatever was released from it now comes from where it got its versions
+                    .map((o) => (o.promote_from === e.name ? { ...o, promote_from: e.promote_from, auto_deploy: e.auto_deploy } : o)),
+                )
+              }
+              title="Remove this environment"
+              className="ml-auto p-1 text-[var(--text-muted)] hover:text-red-600 cursor-pointer"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        ))}
+        <button
+          onClick={() =>
+            setEnvs(slotId, (all) => [
+              ...all,
+              {
+                name: "",
+                auto_deploy: all.length === 0,
+                promote_from: all.length ? all[all.length - 1].name : "",
+                qa: false,
+                protected: false,
+                approver_roles: [],
+                replicas: 1,
+              },
+            ])
+          }
+          className="inline-flex items-center gap-1 rounded-lg border border-dashed border-[var(--border)] px-2.5 py-1 text-[11px] font-semibold cursor-pointer hover:border-[var(--accent)]"
+        >
+          <Plus className="w-3 h-3" /> Add environment
+        </button>
       </div>
     );
   }
@@ -306,6 +471,7 @@ export function NewProjectWizard({ onClose, onCreated }: Props) {
                         )}
                       </div>
                     )}
+                    {envsFor(slot.id) && envEditor(slot.id, envsFor(slot.id)!)}
                   </div>
                 );
               })}
@@ -394,6 +560,20 @@ export function NewProjectWizard({ onClose, onCreated }: Props) {
                   <div key={s.id}>
                     {s.label}: <span className="font-semibold">{chosen(s.id)?.label ?? "none"}</span>
                     {chosen(s.id)?.roles && <span className="text-[var(--text-muted)]"> → {chosen(s.id)!.roles!.join(", ")}</span>}
+                    {envsFor(s.id)?.length ? (
+                      <div className="pl-3 text-[var(--text-muted)]">
+                        Environments:{" "}
+                        {envsFor(s.id)!.map((e, i) => (
+                          <span key={e.name}>
+                            {i > 0 && " · "}
+                            <span className="font-mono text-[var(--text)]">{e.name}</span>
+                            {e.auto_deploy ? " (CI)" : ` (from ${e.promote_from})`}
+                            {e.qa ? " QA" : ""}
+                            {e.protected ? `, approved by ${e.approver_roles.filter((r) => projectRoles().includes(r)).join("/")}` : ""}
+                          </span>
+                        ))}
+                      </div>
+                    ) : null}
                   </div>
                 ))}
               </div>

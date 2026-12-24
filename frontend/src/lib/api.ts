@@ -28,6 +28,17 @@ export interface TemplateField {
   help: string;
 }
 
+/** One environment of a new project's pipeline, as the creation form sends it. */
+export interface EnvDraft {
+  name: string;
+  auto_deploy: boolean; // deployed by CI after each merge
+  promote_from: string; // otherwise: released from this environment
+  qa: boolean;
+  protected: boolean;
+  approver_roles: RoleType[];
+  replicas: number;
+}
+
 export interface TemplateProvider {
   id: string;
   label: string;
@@ -36,6 +47,7 @@ export interface TemplateProvider {
   help?: string;
   requires?: Record<string, string>; // slot id -> provider id that must be chosen there
   roles?: RoleType[]; // MCP tools: the agents that get it
+  environments?: EnvDraft[]; // CD: the pipeline a new project starts with
 }
 
 export interface TemplateSlot {
@@ -62,7 +74,7 @@ export interface ProjectFromTemplate {
   description: string;
   workspace: "local" | "sandbox";
   fields: Record<string, string>;
-  slots: Record<string, { provider: string; values: Record<string, string> }>;
+  slots: Record<string, { provider: string; values: Record<string, string>; environments?: EnvDraft[] }>;
   agents: { role: RoleType; owner: string; email: string }[];
   people: Record<string, { name: string; email: string }>;
 }

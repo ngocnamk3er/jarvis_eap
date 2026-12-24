@@ -18,6 +18,7 @@ from urllib.parse import urlparse
 from app.config import settings
 from app.db import DEFAULT_MOCK_STATUS_MAP, add_jira_mcp, get_conn, new_id, now_iso
 from app.project_templates import AGENT_PROMPTS, TEMPLATES
+from app.services import environments
 from app.services.mcp_client import discover_mcp_tools
 
 KEY_RE = re.compile(r"^[A-Z][A-Z0-9]{1,15}$")
@@ -115,7 +116,11 @@ def plan(body: dict[str, Any]) -> dict[str, Any]:
         provider = next((p for p in slot["providers"] if p["id"] == pid), None)
         if not provider:
             raise SetupError(f"{slot['label']}: unknown tool '{pid}'")
-        chosen[slot["id"]] = (provider, _values(provider["fields"], pick.get("values") or {}, key, slot["label"]))
+        vals = _values(provider["fields"], pick.get("values") or {}, key, slot["label"])
+        if provider.get("environments") is not None:
+            # "_environments" travels with the provider's values; the list on the form, else the template's.
+            vals["_environments"] = pick.get("environments", provider["environments"])  # type: ignore[assignment]
+        chosen[slot["id"]] = (provider, vals)
     for sid, (provider, _) in chosen.items():
         for need_slot, need_provider in (provider.get("requires") or {}).items():
             if chosen.get(need_slot, ({}, {}))[0].get("id") != need_provider:
@@ -148,12 +153,30 @@ def plan(body: dict[str, Any]) -> dict[str, Any]:
         people.append({**p, "name": str(given.get("name") or "").strip() or p["title"].split(" (")[0],
                        "email": str(given.get("email") or "").strip()})
 
+    envs: list[dict[str, Any]] = []
+    if "cd" in chosen:
+        cd = chosen["cd"][1]
+        try:
+            envs = environments.plan_initial({"node_ports": _node_ports(cd["node_ports"]),
+                                              "env_url_template": cd["env_url_template"]},
+                                             list(cd.get("_environments") or []))
+        except environments.EnvError as exc:
+            raise SetupError(f"Environments: {exc}") from exc
+        except (KeyError, IndexError, ValueError) as exc:
+            raise SetupError(f"Environments: {exc}") from exc
+        # Approvers are roles of this project: one that is not in it (e.g. PO left out) is dropped.
+        roles = {a["role"] for a in agents} | {p["role"] for p in template["people"]}
+        for e in envs:
+            e["approver_roles"] = [r for r in e["approver_roles"] if r in roles]
+            if e["protected"] and not e["approver_roles"]:
+                raise SetupError(f"Environments: {e['name']} is protected but nobody in this project may approve "
+                                 "its releases")
     scope: list[str] = []
     if "target_url" in fields:
         scope = scope_hosts(fields["target_url"], fields.get("extra_scope", ""))
     return {"template": template, "name": name, "key": key, "description": str(body.get("description") or ""),
             "workspace": workspace, "fields": fields, "chosen": chosen, "agents": agents, "people": people,
-            "scope": scope}
+            "scope": scope, "environments": envs}
 
 
 def _project_row(p: dict[str, Any]) -> dict[str, Any]:
@@ -185,7 +208,9 @@ def _project_row(p: dict[str, Any]) -> dict[str, Any]:
             cd = p["chosen"]["cd"][1]
             deploy.update(argocd_url=cd["argocd_url"].rstrip("/"), gitops_repo=cd["gitops_repo"],
                           promote_job=cd["promote_job"], namespace_prefix=cd["namespace_prefix"],
-                          env_url_template=cd["env_url_template"], node_ports=_node_ports(cd["node_ports"]))
+                          env_url_template=cd["env_url_template"], node_ports=_node_ports(cd["node_ports"]),
+                          # the names in the GitOps base: Deployment/Service <app_name>, image <image>
+                          app_name=p["key"].lower(), image=f"{p['key'].lower()}-app")
         row["deploy_json"] = json.dumps(deploy)
     return row
 
@@ -196,7 +221,7 @@ def _tool_rows(p: dict[str, Any], project_id: str) -> list[dict[str, Any]]:
                    if f["kind"] == "secret"}
     for slot, (provider, v) in p["chosen"].items():
         mcp = provider.get("mcp")
-        config = {k: val for k, val in v.items() if k not in secret_keys}
+        config = {k: val for k, val in v.items() if k not in secret_keys and not k.startswith("_")}
         row = {"id": new_id("ptool"), "project_id": project_id, "slot": slot, "provider": provider["id"],
                "kind": "mcp" if mcp else "builtin", "name": provider["label"], "category": "", "description": "",
                "url": "", "roles_json": "[]", "config_json": json.dumps(config), "headers_json": "{}",
@@ -270,6 +295,16 @@ def create(body: dict[str, Any]) -> str:
                          list(t.values()))
         conn.execute("INSERT INTO threads (project_id, thread_key, active_role, updated_at) "
                      "VALUES (?, '_project', ?, ?)", (pid, p["agents"][0]["role"], now_iso()))
+    if p["environments"]:
+        # The overlays go to the GitOps repository (on GitLab: with the project's token, so after the insert). If
+        # that fails the project is not made: a project whose pipeline exists only half is worse than none.
+        cfg = {**json.loads(row["deploy_json"]), "project_id": pid}
+        try:
+            environments.write_initial(pid, cfg, p["environments"], "platform")
+        except environments.EnvError as exc:
+            with get_conn() as conn:
+                conn.execute("DELETE FROM projects WHERE id = ?", (pid,))
+            raise SetupError(f"Environments: {exc}") from exc
     return pid
 
 

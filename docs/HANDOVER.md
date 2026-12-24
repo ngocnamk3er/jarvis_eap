@@ -167,21 +167,78 @@ router), `infra/penpot/.env`, `infra/spec-mcp/.env`. Token Jenkins nằm trong D
 - `backend/data/backup-2026-12-21-before-rename/`: DB, 2 bare repo, 2 job Jenkins trước khi đổi tên.
 - `backend/data/platform.db.bak-2026-12-21-before-sandbox*`, `…-before-spec`, các bản 2026-12-19: DB trước từng bước.
 - Code: GitHub `jarvis_eap`, nhánh `main`.
-- **Dữ liệu** (`backend/data/`, trừ `.venv`/`node_modules`): bản mã hoá gpg AES-256 ở nhánh **`backup-data`** của
-  `jarvis_eap`; chỉ giữ bản mới nhất. Bản đầu: 2026-12-21 23:08, 6 MB, đã tải về giải mã thử được.
-  - Chạy lại (nên chạy sau mỗi buổi làm): `infra/backup/backup-data.sh`.
+- **Dữ liệu**: bản mã hoá gpg AES-256 ở nhánh **`backup-data`** của `jarvis_eap`; chỉ giữ bản mới nhất. Hai file:
+  - `jarvis-mvp-data-*.tar.gz.gpg`: `backend/data/` (DB, repo Pay-Core, workspace, ảnh), trừ `.venv`/`node_modules`;
+  - `jarvis-mvp-extras-*.tar.gz.gpg`: mọi file `.env` của repo, Penpot (pg_dump + volume assets), Jenkins (cấu hình,
+    user + API token, credential, config các job, danh sách plugin), bundle git của repo GitLab mà các dự án dùng
+    (`shop/shop-demo`, `shop/shop-deploy`). Bản thân GitLab (13 GB) không sao lưu: dựng mới rồi đẩy bundle vào.
+  - Chạy lại (nên chạy sau mỗi buổi làm, khi Penpot/Jenkins/GitLab đang chạy): `infra/backup/backup-data.sh`.
   - Mật khẩu: `~/.config/jarvis-mvp/backup-passphrase` (mode 600). **Phải chép sang trình quản lý mật khẩu**, nếu
     không thì mất máy là mất luôn chìa để mở backup.
-  - Khôi phục trên máy mới:
+  - Khi clone code, dùng `git clone --single-branch -b <nhánh> …` để không tải nhánh backup.
 
-    ```bash
-    git clone --single-branch -b backup-data git@github.com:ngocnamk3er/jarvis_eap.git backup && cd backup
-    gpg --batch --pinentry-mode loopback --passphrase-file ~/.config/jarvis-mvp/backup-passphrase \
-        -d jarvis-mvp-data-*.tar.gz.gpg | tar -xzf -      # ra thư mục data/
-    # chép data/ vào jarvis-platform-mvp/backend/data/, rồi tạo lại .venv trong các workspace nếu cần
-    ```
+### Dựng lại trên máy khác
 
-  - Khi clone code, dùng `git clone --single-branch -b main …` để không tải nhánh backup.
+Giữ đúng user và thư mục như máy cũ (`~/workspace/jarvis-all/jarvis-platform-mvp`, `~/workspace/jarvis`): Jenkins
+mount script theo đường dẫn tuyệt đối, workspace local của agent cũng ghi đường dẫn tuyệt đối trong DB. Cần sẵn:
+docker, minikube, kubectl, git, gpg, sqlite3, python 3.14, node 22.
+
+```bash
+# 0. mật khẩu backup: chép từ trình quản lý mật khẩu
+mkdir -p ~/.config/jarvis-mvp && chmod 700 ~/.config/jarvis-mvp
+(umask 077; cat > ~/.config/jarvis-mvp/backup-passphrase)      # dán mật khẩu, Enter, Ctrl-D
+
+# 1. code
+mkdir -p ~/workspace/jarvis-all && cd ~/workspace/jarvis-all
+git clone --single-branch -b project-templates git@github.com:ngocnamk3er/jarvis_eap.git jarvis-platform-mvp
+git clone git@github.com:ngocnamk3er/jarvis.git ~/workspace/jarvis    # compose của GitLab + Jenkins
+
+# 2. giải mã backup
+git clone --single-branch -b backup-data git@github.com:ngocnamk3er/jarvis_eap.git ~/jarvis-backup && cd ~/jarvis-backup
+for f in *.gpg; do gpg --batch --pinentry-mode loopback --passphrase-file ~/.config/jarvis-mvp/backup-passphrase -d "$f" | tar -xzf -; done
+B=~/jarvis-backup/extras
+M=~/workspace/jarvis-all/jarvis-platform-mvp
+cp -a ~/jarvis-backup/data "$M/backend/data"
+cp -a "$B/env/." "$M/"                                           # các file .env về đúng chỗ
+
+# 3. backend + frontend
+cd "$M/backend" && python3.14 -m venv .venv && .venv/bin/pip install -r requirements.txt
+cd "$M/frontend" && npm ci
+
+# 4. Penpot: khôi phục DB và assets TRƯỚC khi chạy backend của nó
+cd "$M/infra/penpot" && docker compose up -d penpot-postgres && sleep 10
+docker exec -i penpot-penpot-postgres-1 pg_restore -U penpot -d penpot --clean --if-exists < "$B/penpot/penpot.dump"
+docker volume create penpot_penpot_assets
+docker run --rm -i -v penpot_penpot_assets:/a alpine tar -C /a -xf - < "$B/penpot/assets.tar"
+docker compose up -d
+
+# 5. Jenkins: dựng image, đổ cấu hình cũ vào, cài lại plugin (user jarvis-agent + API token giữ nguyên)
+docker network create citools 2>/dev/null || true
+cd ~/workspace/jarvis/jenkins && docker compose up -d --build && docker compose stop
+docker run --rm -i -v jenkins_jenkins_home:/h alpine tar -C /h -xf - < "$B/jenkins/home.tar"
+docker compose start && docker cp "$B/jenkins/plugins.txt" jenkins-jenkins-1:/tmp/plugins.txt
+docker exec jenkins-jenkins-1 jenkins-plugin-cli -d /var/jenkins_home/plugins -f /tmp/plugins.txt
+docker compose restart
+
+# 6. cluster pay-mvp, registry, pay-gitops, ArgoCD: infra/deploy/README.md, mục "Re-creating from scratch"
+
+# 7. GitLab: dựng mới, rồi đẩy repo SHOP từ backup
+cd ~/workspace/jarvis/gitlab && docker compose up -d       # chờ ~3 phút tới khi "healthy"
+docker exec gitlab-gitlab-1 cat /etc/gitlab/initial_root_password   # đăng nhập root ở http://localhost:8929
+#    tạo Personal access token cho root (scope api + write_repository), lưu vào ~/.config/jarvis-mvp/root.token
+cd "$M/infra/shop" && ADMIN_TOKEN_FILE=~/.config/jarvis-mvp/root.token OUT_DIR=~/.config/jarvis-mvp \
+  RESTORE_DIR="$B/gitlab" JENKINS_AUTH=jarvis-agent:<API token của jarvis-agent> ./setup-gitlab.sh
+#    token mới của nhóm shop thay token cũ trong DB; xong thì thu hồi root token trong GitLab
+sqlite3 "$M/backend/data/platform.db" \
+  "UPDATE projects SET git_token = '$(cat ~/.config/jarvis-mvp/shop-gitlab-developer.token)' WHERE key = 'SHOP'"
+
+# 8. chạy: mục 3 ở trên (backend, frontend, bridge Penpot, ...). Registry mới thì trống: chạy lại CI để có image
+curl -u jarvis-agent:<API token> -X POST "http://localhost:8080/job/shop-ci/buildWithParameters?DEPLOY_ENVS=dev"
+curl -u jarvis-agent:<API token> -X POST "http://localhost:8080/job/pay-core-ci/buildWithParameters?DEPLOY_ENVS=dev"
+```
+
+Không có trong backup: cluster `kata-poc` (sandbox; chỉ cần khi dùng chế độ sandbox, xem `infra/sandbox/`),
+image trong registry (CI build lại), lịch sử build Jenkins, Langfuse.
 
 ## 8. Dọn dẹp (tuỳ chọn, chưa làm)
 

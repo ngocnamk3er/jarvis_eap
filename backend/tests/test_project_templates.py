@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -17,6 +18,21 @@ def client(tmp_path: Path):
 
     with TestClient(app) as c:
         yield c
+
+
+@pytest.fixture()
+def gitops(tmp_path: Path) -> Path:
+    """A bare GitOps repository with a main branch, as Jenkins and ArgoCD expect."""
+    bare = tmp_path / "shop-deploy.git"
+    work = tmp_path / "seed"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
+    subprocess.run(["git", "init", "-q", "-b", "main", str(work)], check=True)
+    (work / "README.md").write_text("gitops\n")
+    for cmd in (["add", "-A"], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "seed"],
+                ["push", "-q", str(bare), "main"]):
+        subprocess.run(["git", "-C", str(work), *cmd], check=True)
+    DEV_BODY["slots"]["cd"]["values"]["gitops_repo"] = str(bare)
+    return bare
 
 
 DEV_BODY = {
@@ -49,7 +65,7 @@ def test_templates_are_listed_without_mcp_wiring(client):
     assert ts["pv"]["fields"][0]["key"] == "target_url"
 
 
-def test_dev_project_from_template(client):
+def test_dev_project_from_template(client, gitops):
     res = client.post("/api/projects/from-template", json=DEV_BODY)
     assert res.status_code == 200, res.text
     proj = res.json()
@@ -75,10 +91,11 @@ def test_dev_project_from_template(client):
     with get_conn() as conn:
         cfg = json.loads(conn.execute("SELECT deploy_json FROM projects WHERE id = ?", (proj["id"],)).fetchone()[0])
     assert cfg["ci_job"] == "shop-ci" and cfg["promote_job"] == "shop-promote" and cfg["node_ports"] == [30100, 30199]
+    assert cfg["app_name"] == "shop" and cfg["image"] == "shop-app"
     assert deploy.jenkins_auth(proj["id"]).startswith("Basic ")
 
 
-def test_project_tools_reach_the_right_agents(client):
+def test_project_tools_reach_the_right_agents(client, gitops):
     proj = client.post("/api/projects/from-template", json=DEV_BODY).json()
     from app.db import get_conn
     from app.services.project_setup import mcps_for_role
@@ -88,7 +105,7 @@ def test_project_tools_reach_the_right_agents(client):
         assert mcps_for_role(conn, proj["id"], "DEV") == []
 
 
-def test_tools_are_fixed_after_creation(client):
+def test_tools_are_fixed_after_creation(client, gitops):
     proj = client.post("/api/projects/from-template", json=DEV_BODY).json()
     pid = proj["id"]
     assert client.put(f"/api/projects/{pid}/code", json={"git_mode": "gitlab"}).status_code == 409
@@ -146,7 +163,7 @@ def test_pv_request_is_checked(client, change, error):
     assert res.status_code in (400, 422) and error in res.text, res.text
 
 
-def test_cd_needs_jenkins_and_keys_are_unique(client):
+def test_cd_needs_jenkins_and_keys_are_unique(client, gitops):
     body = {**DEV_BODY, "slots": {**DEV_BODY["slots"], "ci": {"provider": "platform_ci"}}}
     res = client.post("/api/projects/from-template", json=body)
     assert res.status_code == 400 and "needs jenkins as CI" in res.text
@@ -183,3 +200,58 @@ def test_blocked_tools_are_not_offered_or_called():
     assert not ok and "not allowed" in out
     ok, summary, _ = asyncio.run(_execute_tool("playwright__browser_navigate", {"url": "https://evil.io"}, ctx))
     assert not ok and "out of scope" in summary
+
+
+def test_remote_gitops_uses_the_project_token_and_hides_it(client):
+    proj = client.post("/api/projects/from-template", json={
+        **DEV_BODY, "slots": {**DEV_BODY["slots"],
+                              "vcs": {"provider": "gitlab", "values": {"base_url": "http://127.0.0.1:9", "project_path": "root/shop",
+                                                                       "token": "glpat-secret"}},
+                              "cd": {"provider": "argocd", "values": {
+                                  "argocd_url": "https://argo.local", "gitops_repo": "http://127.0.0.1:9/root/shop-deploy.git",
+                                  "env_url_template": "http://10.0.0.1:{node_port}"}, "environments": []}}}).json()
+    from app.services import environments
+    from app.services.deploy import deploy_config
+    from app.api.workspace import _load_project
+
+    cfg = deploy_config(_load_project(proj["id"]))
+    assert environments.gitops_repo(cfg) is None
+    src, secret = environments._source(cfg)
+    assert src == "http://oauth2:glpat-secret@127.0.0.1:9/root/shop-deploy.git" and secret == "glpat-secret"
+    assert environments.overlay_names(cfg) == []  # unreachable: no overlays, no error
+    with pytest.raises(environments.EnvError) as exc:
+        environments._commit_overlays(cfg, {"dev": "x"}, "m", "a")
+    assert "glpat-secret" not in str(exc.value)
+
+
+def test_dev_project_gets_its_pipeline_in_gitops(client, gitops):
+    proj = client.post("/api/projects/from-template", json=DEV_BODY).json()
+    from app.services import environments as env_store
+    envs = env_store.list_envs(proj["id"])
+    assert [(e["name"], e["promote_from"], e["qa"], e["protected"], e["node_port"]) for e in envs] == [
+        ("dev", "", False, False, 30100), ("test", "dev", True, False, 30101),
+        ("staging", "test", False, False, 30102), ("production", "staging", False, True, 30103)]
+    files = subprocess.run(["git", "--git-dir", str(gitops), "ls-tree", "-r", "--name-only", "main"],
+                           capture_output=True, text=True, check=True).stdout.split()
+    assert "overlays/production/kustomization.yaml" in files
+    prod = subprocess.run(["git", "--git-dir", str(gitops), "show", "main:overlays/production/kustomization.yaml"],
+                          capture_output=True, text=True, check=True).stdout
+    assert "namespace: shop-production" in prod and "shop-app" in prod and "count: 2" in prod
+    from app.services import environments
+    from app.services.deploy import deploy_config
+    from app.api.workspace import _load_project
+
+    assert environments.read_tag(deploy_config(_load_project(proj["id"])), "dev") == ""  # no build yet
+
+
+def test_environments_on_the_form_are_checked(client, gitops):
+    bad = [{"name": "dev", "auto_deploy": True}, {"name": "prod", "promote_from": "dev", "protected": True,
+                                                   "approver_roles": ["PO"]}]
+    body = json.loads(json.dumps(DEV_BODY))
+    body["slots"]["cd"]["environments"] = bad
+    res = client.post("/api/projects/from-template", json=body)
+    assert res.status_code == 400 and "nobody in this project may approve" in res.text  # no PO in DEV_BODY
+    body["slots"]["cd"]["environments"] = [{"name": "dev", "promote_from": "dev"}]
+    res = client.post("/api/projects/from-template", json=body)
+    assert res.status_code == 400 and "Environments" in res.text
+    assert not any(p["key"] == "SHOP" for p in client.get("/api/projects").json())

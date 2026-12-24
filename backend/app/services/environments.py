@@ -14,6 +14,7 @@ import json
 import re
 import subprocess
 import tempfile
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -89,9 +90,17 @@ def may_manage(member: dict[str, Any]) -> bool:
 
 # ------------------------------------------------------------------------------------------------ GitOps repository
 
+NO_VERSION_YET = "0000000"
+
+
+def _is_url(raw: str) -> bool:
+    return raw.startswith(("http://", "https://"))
+
+
 def gitops_repo(cfg: dict[str, Any]) -> Path | None:
+    """The GitOps repository when it is a bare repository on this machine (Pay-Core); None for a remote one."""
     raw = cfg.get("gitops_repo") or ""
-    if not raw:
+    if not raw or _is_url(raw):
         return None
     path = Path(raw)
     if not path.is_absolute():
@@ -99,35 +108,84 @@ def gitops_repo(cfg: dict[str, Any]) -> Path | None:
     return path if path.is_dir() else None
 
 
-def _git(*args: str, cwd: Path | None = None) -> str:
+def _token(cfg: dict[str, Any]) -> str:
+    """A remote GitOps repository is reached with the project's code host token (it is on the same GitLab)."""
+    with get_conn() as conn:
+        row = conn.execute("SELECT git_token FROM projects WHERE id = ?", (cfg.get("project_id", ""),)).fetchone()
+    return (row[0] if row else "") or ""
+
+
+def _source(cfg: dict[str, Any]) -> tuple[str, str]:
+    """(what git clones and pushes to, a secret to keep out of messages). Raises EnvError when there is none."""
+    raw = (cfg.get("gitops_repo") or "").strip()
+    if _is_url(raw):
+        token = _token(cfg)
+        if not token:
+            raise EnvError("The GitOps repository is on the code host, but this project has no code host token.")
+        scheme, rest = raw.split("://", 1)
+        return f"{scheme}://oauth2:{token}@{rest}", token
+    repo = gitops_repo(cfg)
+    if not repo:
+        raise EnvError("This project has no GitOps repository.")
+    return str(repo), ""
+
+
+def _git(*args: str, cwd: Path | None = None, secret: str = "") -> str:
     res = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, timeout=30, env=GIT_ENV)
     if res.returncode != 0:
-        raise EnvError(f"git {args[0]} failed: {(res.stderr or res.stdout).strip()[:300]}")
+        text = (res.stderr or res.stdout).strip()[:300]
+        raise EnvError(f"git {args[0]} failed: {text.replace(secret, '***') if secret else text}")
     return res.stdout
+
+
+# A remote repository is read through a shallow clone, kept a few seconds: the deploy status reads every
+# environment's version at once, and commits made here drop it.
+_SNAPSHOT_SECONDS = 10.0
+_snapshots: dict[str, tuple[float, dict[str, str]]] = {}
+
+
+def _overlays(cfg: dict[str, Any]) -> dict[str, str]:
+    """Environment name -> its kustomization.yaml, as on the main branch of the GitOps repository."""
+    repo = gitops_repo(cfg)
+    if repo:
+        try:
+            out = _git("--git-dir", str(repo), "ls-tree", "--name-only", "main", "overlays/")
+        except EnvError:
+            return {}
+        names = [line.split("/", 1)[1] for line in out.splitlines() if "/" in line]
+        texts = {}
+        for n in names:
+            try:
+                texts[n] = _git("--git-dir", str(repo), "show", f"main:overlays/{n}/kustomization.yaml")
+            except EnvError:
+                texts[n] = ""
+        return texts
+    raw = cfg.get("gitops_repo") or ""
+    if not _is_url(raw):
+        return {}
+    cached = _snapshots.get(raw)
+    if cached and time.monotonic() - cached[0] < _SNAPSHOT_SECONDS:
+        return cached[1]
+    try:
+        src, secret = _source(cfg)
+        with tempfile.TemporaryDirectory(prefix="gitops-") as tmp:
+            _git("clone", "-q", "--depth", "1", "--branch", "main", src, tmp + "/w", secret=secret)
+            texts = {d.name: (d / "kustomization.yaml").read_text() for d in sorted(Path(tmp, "w", "overlays").glob("*"))
+                     if (d / "kustomization.yaml").is_file()}
+    except EnvError:
+        return {}
+    _snapshots[raw] = (time.monotonic(), texts)
+    return texts
 
 
 def read_tag(cfg: dict[str, Any], env: str) -> str:
     """The version (image tag) the GitOps repository asks for in one environment; '' if it has no overlay."""
-    repo = gitops_repo(cfg)
-    if not repo:
-        return ""
-    try:
-        text = _git("--git-dir", str(repo), "show", f"main:overlays/{env}/kustomization.yaml")
-    except EnvError:
-        return ""
-    m = re.search(r'^\s*newTag:\s*"?([0-9a-f]+)"?\s*$', text, re.M)
-    return m.group(1) if m else ""
+    m = re.search(r'^\s*newTag:\s*"?([0-9a-f]+)"?\s*$', _overlays(cfg).get(env, ""), re.M)
+    return m.group(1) if m and m.group(1) != NO_VERSION_YET else ""  # waiting for its first build: no version
 
 
 def overlay_names(cfg: dict[str, Any]) -> list[str]:
-    repo = gitops_repo(cfg)
-    if not repo:
-        return []
-    try:
-        out = _git("--git-dir", str(repo), "ls-tree", "--name-only", "main", "overlays/")
-    except EnvError:
-        return []
-    return [line.split("/", 1)[1] for line in out.splitlines() if "/" in line]
+    return list(_overlays(cfg))
 
 
 def overlay_yaml(cfg: dict[str, Any], env: dict[str, Any], tag: str) -> str:
@@ -164,13 +222,12 @@ def overlay_yaml(cfg: dict[str, Any], env: dict[str, Any], tag: str) -> str:
 
 def _commit_overlays(cfg: dict[str, Any], changes: dict[str, str | None], message: str, author: str) -> str:
     """Write (or with None, delete) overlays/<name>/kustomization.yaml and push; retried when Jenkins pushed first."""
-    repo = gitops_repo(cfg)
-    if not repo:
-        raise EnvError("This project has no GitOps repository on this machine.")
+    src, secret = _source(cfg)
+    _snapshots.pop(cfg.get("gitops_repo") or "", None)
     for _ in range(3):
         with tempfile.TemporaryDirectory(prefix="gitops-") as tmp:
             work = Path(tmp) / "w"
-            _git("clone", "-q", str(repo), str(work))
+            _git("clone", "-q", src, str(work), secret=secret)
             for name, content in changes.items():
                 d = work / "overlays" / name
                 if content is None:
@@ -185,11 +242,12 @@ def _commit_overlays(cfg: dict[str, Any], changes: dict[str, str | None], messag
             _git("-c", f"user.name={author}", "-c", "user.email=platform@jarvis.local", "commit", "-q", "-m", message,
                  cwd=work)
             try:
-                _git("push", "-q", "origin", "HEAD:main", cwd=work)
+                _git("push", "-q", "origin", "HEAD:main", cwd=work, secret=secret)
             except EnvError as exc:
                 if "rejected" in str(exc) or "fetch first" in str(exc) or "non-fast-forward" in str(exc):
                     continue  # someone pushed in between: start again from the new tip
                 raise
+            _snapshots.pop(cfg.get("gitops_repo") or "", None)
             return _git("rev-parse", "--short", "HEAD", cwd=work).strip()
     raise EnvError("The GitOps repository kept changing; try again.")
 
@@ -250,6 +308,38 @@ def _single_qa(envs: list[dict[str, Any]], qa_name: str) -> None:
         e["qa"] = e["name"] == qa_name
 
 
+def plan_initial(cfg: dict[str, Any], bodies: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """A new project's whole pipeline, as given on the creation form: checked, with ports and URLs, in order."""
+    envs: list[dict[str, Any]] = []
+    for b in bodies:
+        e = _normalise(b)
+        e["node_port"] = _free_port(cfg, envs)
+        e["url"] = (cfg.get("env_url_template") or "").format(node_port=e["node_port"])
+        e["position"] = len(envs)
+        envs.append(e)
+    if sum(e["qa"] for e in envs) > 1:
+        raise EnvError("Only one environment is where QA happens.")
+    if envs:
+        validate(envs)
+    return _ordered(envs)
+
+
+def write_initial(project_id: str, cfg: dict[str, Any], envs: list[dict[str, Any]], author: str) -> str:
+    """Commit every overlay of a new project at once and save the rows. All of them wait for the first CI build
+    (version NO_VERSION_YET); after it, CI deploys its environments and releases move the others."""
+    if not envs:
+        return ""
+    if list_envs(project_id):
+        raise EnvError("This project already has environments; add more in Deployments.")
+    taken = set(overlay_names(cfg)) & {e["name"] for e in envs}
+    if taken:
+        raise EnvError(f"The GitOps repository already has overlays/{', overlays/'.join(sorted(taken))}.")
+    sha = _commit_overlays(cfg, {e["name"]: overlay_yaml(cfg, e, NO_VERSION_YET) for e in envs},
+                           f"env: add {', '.join(e['name'] for e in envs)} (new project, by {author})", author)
+    _save(project_id, envs)
+    return sha
+
+
 def add_env(project: dict[str, Any], cfg: dict[str, Any], body: dict[str, Any], by: dict[str, Any]) -> dict[str, Any]:
     envs = list_envs(project["id"])
     e = _normalise(body)
@@ -264,6 +354,10 @@ def add_env(project: dict[str, Any], cfg: dict[str, Any], body: dict[str, Any], 
         raise EnvError(f"overlays/{e['name']} already exists in the GitOps repository; pick another name.")
     source = e["promote_from"] or next((x["name"] for x in envs if x["auto_deploy"]), "")
     tag = read_tag(cfg, source) if source else ""
+    if not tag and e["auto_deploy"] and not envs:
+        # A new project's first environment: nothing is built yet. It waits for the first CI build, which sets
+        # its version (until then its pod cannot pull an image).
+        tag = NO_VERSION_YET
     if not tag:
         raise EnvError("No version to start from: deploy something first.")
     sha = _commit_overlays(cfg, {e["name"]: overlay_yaml(cfg, e, tag)},

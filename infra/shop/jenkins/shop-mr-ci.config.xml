@@ -1,0 +1,96 @@
+<?xml version='1.1' encoding='UTF-8'?>
+<flow-definition plugin="workflow-job">
+  <description>shop-mr-ci: tests every pushed commit of shop/shop-demo (GitLab push webhook) and posts the result on the commit as</description>
+  <keepDependencies>false</keepDependencies>
+  <properties>
+    <org.jenkinsci.plugins.workflow.job.properties.PipelineTriggersJobProperty>
+      <triggers>
+        <com.dabsquared.gitlabjenkins.GitLabPushTrigger plugin="gitlab-plugin">
+          <spec></spec>
+          <triggerOnPush>true</triggerOnPush>
+          <triggerToBranchDeleteRequest>false</triggerToBranchDeleteRequest>
+          <triggerOnMergeRequest>false</triggerOnMergeRequest>
+          <triggerOnlyIfNewCommitsPushed>false</triggerOnlyIfNewCommitsPushed>
+          <triggerOnPipelineEvent>false</triggerOnPipelineEvent>
+          <triggerOnAcceptedMergeRequest>false</triggerOnAcceptedMergeRequest>
+          <triggerOnClosedMergeRequest>false</triggerOnClosedMergeRequest>
+          <triggerOnApprovedMergeRequest>false</triggerOnApprovedMergeRequest>
+          <triggerOpenMergeRequestOnPush>never</triggerOpenMergeRequestOnPush>
+          <triggerOnNoteRequest>false</triggerOnNoteRequest>
+          <noteRegex></noteRegex>
+          <ciSkip>true</ciSkip>
+          <skipWorkInProgressMergeRequest>false</skipWorkInProgressMergeRequest>
+          <setBuildDescription>true</setBuildDescription>
+          <branchFilterType>All</branchFilterType>
+          <cancelPendingBuildsOnUpdate>false</cancelPendingBuildsOnUpdate>
+          <cancelRunningBuildsOnUpdate>false</cancelRunningBuildsOnUpdate>
+        </com.dabsquared.gitlabjenkins.GitLabPushTrigger>
+      </triggers>
+    </org.jenkinsci.plugins.workflow.job.properties.PipelineTriggersJobProperty>
+    <hudson.model.ParametersDefinitionProperty><parameterDefinitions><hudson.model.StringParameterDefinition><name>SHA</name><description>Commit to test (set by the webhook otherwise)</description><defaultValue></defaultValue><trim>true</trim></hudson.model.StringParameterDefinition></parameterDefinitions></hudson.model.ParametersDefinitionProperty>
+  </properties>
+  <definition class="org.jenkinsci.plugins.workflow.cps.CpsFlowDefinition" plugin="workflow-cps">
+    <script>// shop-mr-ci: tests every pushed commit of shop/shop-demo (GitLab push webhook) and posts the result on the commit as
+// status &quot;jenkins-ci&quot;. GitLab shows it on the merge request; the platform reads it (CI of an MR) and the REVIEWER
+// agent waits for it. Started by hand, it tests SHA.
+pipeline {
+  agent any
+  parameters { string(name: &#x27;SHA&#x27;, defaultValue: &#x27;&#x27;, description: &#x27;Commit to test (set by the webhook otherwise)&#x27;) }
+  options { timeout(time: 10, unit: &#x27;MINUTES&#x27;); buildDiscarder(logRotator(numToKeepStr: &#x27;50&#x27;)) }
+  environment {
+    GITLAB = &#x27;gitlab:8929&#x27;
+    APP_PATH = &#x27;shop/shop-demo&#x27;
+    APP_PATH_ENC = &#x27;shop%2Fshop-demo&#x27;
+  }
+  stages {
+    stage(&#x27;Checkout&#x27;) {
+      steps {
+        script {
+          env.COMMIT = env.gitlabAfter ?: params.SHA
+          if (!env.COMMIT || env.COMMIT ==~ /0+/) { error(&#x27;No commit to test (branch deleted?)&#x27;) }
+          currentBuild.displayName = &quot;#${env.BUILD_NUMBER} ${env.gitlabSourceBranch ?: &#x27;&#x27;} ${env.COMMIT.take(7)}&quot;
+        }
+        withCredentials([string(credentialsId: &#x27;shop-gitlab-token&#x27;, variable: &#x27;GL_TOKEN&#x27;)]) {
+          sh &#x27;&#x27;&#x27;
+            rm -rf src
+            git clone -q &quot;http://oauth2:$GL_TOKEN@$GITLAB/$APP_PATH.git&quot; src
+            cd src &amp;&amp; git remote set-url origin &quot;http://$GITLAB/$APP_PATH.git&quot; &amp;&amp; git checkout -q &quot;$COMMIT&quot;
+            git log -1 --format=&#x27;%h  %an: %s&#x27;
+          &#x27;&#x27;&#x27;
+        }
+        script { reportStatus(&#x27;running&#x27;) }
+      }
+    }
+    stage(&#x27;Test&#x27;) {
+      steps {
+        sh &#x27;&#x27;&#x27;
+          docker run --rm --network=host --volumes-from &quot;$(hostname)&quot; -w &quot;$WORKSPACE/src&quot; --user &quot;$(id -u):$(id -g)&quot; \
+            -e HOME=/tmp -e PYTHONDONTWRITEBYTECODE=1 python:3.13-slim \
+            sh -c &#x27;pip install -q --disable-pip-version-check --target /tmp/pt pytest &amp;&amp; PYTHONPATH=/tmp/pt python -m pytest -q -p no:cacheprovider&#x27;
+        &#x27;&#x27;&#x27;
+      }
+    }
+  }
+  post {
+    success { script { reportStatus(&#x27;success&#x27;) } }
+    failure { script { if (env.COMMIT) { reportStatus(&#x27;failed&#x27;) } } }
+    aborted { script { if (env.COMMIT) { reportStatus(&#x27;canceled&#x27;) } } }
+  }
+}
+
+// Best effort: the test result decides the build, not whether GitLab took the status.
+def reportStatus(String state) {
+  withCredentials([string(credentialsId: &#x27;shop-gitlab-token&#x27;, variable: &#x27;GL_TOKEN&#x27;)]) {
+    sh &quot;&quot;&quot;
+      curl -sf -o /dev/null -X POST -H &quot;PRIVATE-TOKEN: \$GL_TOKEN&quot; \
+        &quot;http://\$GITLAB/api/v4/projects/\$APP_PATH_ENC/statuses/\$COMMIT&quot; \
+        --data-urlencode &quot;state=${state}&quot; --data-urlencode &quot;name=jenkins-ci&quot; --data-urlencode &quot;target_url=\$BUILD_URL&quot; \
+        || echo &quot;could not post status ${state} (a Developer token cannot mark commits of the protected main; MR branches are fine)&quot;
+    &quot;&quot;&quot;
+  }
+}
+</script>
+    <sandbox>true</sandbox>
+  </definition>
+  <disabled>false</disabled>
+</flow-definition>

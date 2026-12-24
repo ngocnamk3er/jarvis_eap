@@ -1,0 +1,33 @@
+# SHOP: one ArgoCD Application per environment. Every overlays/<env> directory of GitLab shop/shop-deploy becomes app
+# shop-<env> in namespace shop-<env>. The platform adds and removes those directories (Deployments → Environments).
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: shop
+  namespace: argocd
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  generators:
+    - git:
+        repoURL: http://192.168.77.1:8929/shop/shop-deploy.git
+        revision: main
+        directories:
+          - path: overlays/*
+        requeueAfterSeconds: 15
+  template:
+    metadata:
+      name: 'shop-{{.path.basename}}'
+      finalizers: [resources-finalizer.argocd.argoproj.io]
+    spec:
+      project: default
+      source:
+        repoURL: http://192.168.77.1:8929/shop/shop-deploy.git
+        targetRevision: main
+        path: '{{.path.path}}'
+      destination:
+        server: https://kubernetes.default.svc
+        namespace: 'shop-{{.path.basename}}'
+      syncPolicy:
+        automated: {prune: true, selfHeal: true}
+        syncOptions: [CreateNamespace=true]
