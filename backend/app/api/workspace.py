@@ -30,8 +30,9 @@ from app.services.agent_runner import (
     needs_approval,
     run_agent_turn,
 )
+from app.services import project_setup
 from app.services.code_host import CodeHostError, MergeRequest, code_host_for, git_env
-from app.services.deploy import deploy_config, env_url, trigger_ci
+from app.services.deploy import auto_envs, deploy_config, qa_env, trigger_ci
 from app.services.jira_client import MOCK_STATUSES, Issue, JiraError, jira_for
 
 router = APIRouter(prefix="/api/projects/{project_id}", tags=["workspace"])
@@ -81,7 +82,11 @@ def get_jira_config(project_id: str):
 @router.put("/jira", response_model=JiraConfigOut)
 def update_jira_config(project_id: str, body: JiraConfigUpdate):
     with get_conn() as conn:
-        _project(conn, project_id)
+        current = _project(conn, project_id)
+        if current.get("template") and any(
+                v is not None and v.strip().rstrip("/") != current[k]
+                for k, v in (("jira_mode", body.jira_mode), ("jira_base_url", body.jira_base_url))):
+            raise HTTPException(status_code=409, detail="The tools were fixed when this project was created from its template: the ticket system cannot be changed")
         updates: dict[str, Any] = {}
         for f in ("jira_mode", "jira_base_url", "jira_email"):
             v = getattr(body, f)
@@ -340,7 +345,7 @@ async def _agent_turn(project: dict[str, Any], thread_key: str, role: str, messa
             for r in conn.execute(
                 "SELECT * FROM mcp_servers WHERE member_id = ? AND enabled = 1", (agent_cfg["member_id"],)
             ).fetchall()
-        ]
+        ] + project_setup.mcps_for_role(conn, project_id, agent_cfg["role"])
         all_servers = _servers(conn, project_id)
         history = [
             _row_to_msg(r)
@@ -389,6 +394,11 @@ async def _agent_turn(project: dict[str, Any], thread_key: str, role: str, messa
         git_env=git_env(project, agent_cfg["display_name"]),
         deploy=deploy_config(project),
         human_request=human_request,
+        project_id=project_id,
+        thread_key=thread_key,
+        asked_msg_id=skip_msg_id,
+        target_url=project.get("target_url") or "",
+        scope=json.loads(project.get("scope_json") or "[]"),
     )
     if mode == "orchestrator":
         async def delegate(to_role: str, key: str, task: str) -> tuple[bool, str, str]:
@@ -528,12 +538,14 @@ async def on_merged(project: dict[str, Any], mr: MergeRequest, by: str) -> None:
         except CodeHostError:
             sha = ""
         ok, detail = await trigger_ci(project, sha) if sha else (False, "merge commit not found")
-        ci_note = (f" Jenkins ({cfg['ci_job']}) is testing and building {sha} and will deploy it to dev "
-                   f"({env_url(cfg, 'dev')}) through ArgoCD." if ok else f" CI could not start: {detail}.")
+        targets = ", ".join(f"{e['name']} ({e['url']})" for e in auto_envs(cfg)) or "no environment"
+        qa = qa_env(cfg) or {"name": "dev", "url": ""}
+        ci_note = (f" Jenkins ({cfg['ci_job']}) is testing and building {sha} and will deploy it to {targets} "
+                   "through ArgoCD." if ok else f" CI could not start: {detail}.")
         summary = (f"MR !{mr.iid} ({mr.source_branch}) was merged into {mr.target_branch} by {by} as commit {sha}. "
-                   f"Jenkins deploys it to dev ({env_url(cfg, 'dev')}); verify the ticket's acceptance criteria "
-                   "there once dev runs that version.")
-        where = "on dev"
+                   f"Jenkins deploys it to {qa['name']} ({qa['url']}); verify the ticket's acceptance criteria "
+                   f"there once {qa['name']} runs that version.")
+        where = f"on {qa['name']}"
     else:
         summary = (f"MR !{mr.iid} ({mr.source_branch}) was merged into {mr.target_branch} by {by}. "
                    f"Update the TEST server's checkout (git checkout {mr.target_branch} && git pull) and verify "

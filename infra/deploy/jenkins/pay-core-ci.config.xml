@@ -2,12 +2,15 @@
 <flow-definition plugin="workflow-job">
   <description>jarvis-platform-mvp: test, build and push the refunds image after a merge to main, then deploy it to DEV via GitOps (ArgoCD).</description>
   <keepDependencies>false</keepDependencies>
-  <properties><hudson.model.ParametersDefinitionProperty><parameterDefinitions><hudson.model.StringParameterDefinition><name>GIT_SHA</name><defaultValue></defaultValue><description>Commit to build (empty: tip of main)</description><trim>true</trim></hudson.model.StringParameterDefinition></parameterDefinitions></hudson.model.ParametersDefinitionProperty></properties>
+  <properties><hudson.model.ParametersDefinitionProperty><parameterDefinitions><hudson.model.StringParameterDefinition><name>GIT_SHA</name><description>Commit to build (empty: tip of main)</description><defaultValue></defaultValue><trim>true</trim></hudson.model.StringParameterDefinition><hudson.model.StringParameterDefinition><name>DEPLOY_ENVS</name><description>Comma-separated environments to deploy the build to (the platform passes the ones marked "deployed by CI")</description><defaultValue>dev</defaultValue><trim>true</trim></hudson.model.StringParameterDefinition></parameterDefinitions></hudson.model.ParametersDefinitionProperty></properties>
   <definition class="org.jenkinsci.plugins.workflow.cps.CpsFlowDefinition" plugin="workflow-cps">
     <script>// pay-core-ci: after every merge to main (the platform starts it), or by hand.
 pipeline {
   agent any
-  parameters { string(name: &#x27;GIT_SHA&#x27;, defaultValue: &#x27;&#x27;, description: &#x27;Commit to build (empty: tip of main)&#x27;) }
+  parameters {
+    string(name: &#x27;GIT_SHA&#x27;, defaultValue: &#x27;&#x27;, description: &#x27;Commit to build (empty: tip of main)&#x27;)
+    string(name: &#x27;DEPLOY_ENVS&#x27;, defaultValue: &#x27;dev&#x27;, description: &#x27;Comma-separated environments to deploy the build to (the platform passes the ones marked &quot;deployed by CI&quot;)&#x27;)
+  }
   options { disableConcurrentBuilds(); buildDiscarder(logRotator(numToKeepStr: &#x27;30&#x27;)) }
   environment {
     APP_REPO = &#x27;/home/ngocnamk3er/workspace/jarvis-all/jarvis-platform-mvp/backend/data/remotes/proj_pay_core.git&#x27;
@@ -48,12 +51,15 @@ pipeline {
         &#x27;&#x27;&#x27;
       }
     }
-    stage(&#x27;Deploy to DEV (GitOps)&#x27;) {
+    stage(&#x27;Deploy (GitOps)&#x27;) {
       steps {
         sh &#x27;&#x27;&#x27;
           TAG=$(cat TAG)
-          docker run --rm -v &quot;$DEPLOY_REPO:/deploy.git&quot; -v &quot;$CI_SCRIPTS:/ci:ro&quot; --user &quot;$(id -u):$(id -g)&quot; -e HOME=/tmp $TOOLS \
-            sh /ci/set-tag.sh dev &quot;$TAG&quot; &quot;ci: deploy $TAG to dev&quot;
+          for ENV_NAME in $(echo &quot;$DEPLOY_ENVS&quot; | tr &#x27;,&#x27; &#x27; &#x27;); do
+            case &quot;$ENV_NAME&quot; in *[!a-z0-9-]*|&quot;&quot;) echo &quot;bad environment name: $ENV_NAME&quot;; exit 1;; esac
+            docker run --rm -v &quot;$DEPLOY_REPO:/deploy.git&quot; -v &quot;$CI_SCRIPTS:/ci:ro&quot; --user &quot;$(id -u):$(id -g)&quot; -e HOME=/tmp $TOOLS \\
+              sh /ci/set-tag.sh &quot;$ENV_NAME&quot; &quot;$TAG&quot; &quot;ci: deploy $TAG to $ENV_NAME&quot;
+          done
         &#x27;&#x27;&#x27;
       }
     }

@@ -575,6 +575,8 @@ class RestGitLab:
 
 
 def code_host_for(project: dict[str, Any]) -> LocalGit | RestGitLab:
+    if project.get("git_mode") == "none":  # a project made without a repository (product verification)
+        raise CodeHostError("This project has no repository")
     if (project.get("git_mode") or "local") == "gitlab":
         return RestGitLab(project)
     return LocalGit(project)

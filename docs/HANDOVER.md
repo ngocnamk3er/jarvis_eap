@@ -1,6 +1,6 @@
 # Bàn giao — Jarvis Platform MVP
 
-Cập nhật: **2026-12-21 (tối)**. Đọc mục 1–3 là đủ để làm tiếp; các mục sau dùng khi cần tra cứu.
+Cập nhật: **2026-12-22**. Đọc mục 1–3 là đủ để làm tiếp; các mục sau dùng khi cần tra cứu.
 
 ## 1. Tóm tắt
 
@@ -8,7 +8,8 @@ Cập nhật: **2026-12-21 (tối)**. Đọc mục 1–3 là đủ để làm ti
   Backend FastAPI + SQLite (:8000), frontend Next.js (:3000). Agent chỉ có một tool `bash`; MCP chỉ dùng cho dịch vụ
   bên ngoài (Jira mock, Playwright, Penpot, Mermaid, draw.io, Jenkins). Merge luôn do người làm.
 - **Project demo:** **Pay-Core** (`proj_pay_core`, Jira key `PAY`), một service refunds nhỏ, deploy qua
-  Jenkins + ArgoCD lên cluster minikube `pay-mvp` (dev / staging / production).
+  Jenkins + ArgoCD lên cluster minikube `pay-mvp`. Môi trường là dữ liệu, thêm/bớt trên UI (hiện dev → staging →
+  production, production được bảo vệ).
 - **Workspace của từng người** (Nam, Linh, Huy, Minh) là **microVM Kata** trên cluster minikube `kata-poc`
   (agent-sandbox), clone code qua git server HTTP, xem web app trong VM bằng **Preview**.
 - **Code:** `~/workspace/jarvis-all/jarvis-platform-mvp`, git, remote `origin` =
@@ -21,7 +22,7 @@ Cập nhật: **2026-12-21 (tối)**. Đọc mục 1–3 là đủ để làm ti
 |---|---|---|---|
 | 1 | **MR !9 `spec-baseline`**: Tech Lead duyệt spec, rồi maintainer merge | Hai Dang (TECH_LEAD) → Quang Do | Phải merge **trước** !8. Bộ spec gốc do Claude viết từ code, chưa ai review. |
 | 2 | **MR !8** (PAY-418, spec do BA agent viết) | như trên | Dựng trên !9; thử merge-tree: cả hai merge sạch. |
-| 3 | **MR !10 `chore-rename-pay-core`**: đổi tiêu đề trang refunds sang "Pay Core" | Quang Do merge | 118 test pass. Merge xong Jenkins tự deploy dev; staging/prod release qua DEVOPS như thường. |
+| 3 | **MR !10 `chore-rename-pay-core`**: đổi tiêu đề trang refunds sang "Pay Core" | Quang Do merge | 118 test pass. Merge xong Jenkins tự deploy dev; staging release qua DEVOPS; production cần TECH_LEAD/PO bấm **Approve** trước. |
 | 4 | Agent làm quá phần được hỏi ("@ba hi" chạy cả chuỗi BA→PO→PM, sửa ticket) | anh | Đề xuất: chỉ làm đúng việc được hỏi; tự handoff chỉ DEV↔REVIEWER, TESTER→DEV. Chưa trả lời. |
 | 5 | Đăng nhập Keycloak thay cho nút chuyển vai trò | anh | Chưa trả lời. |
 | 6 | Deploy Jarvis lên server/cluster chung để người khác dùng | anh | Hiện chỉ chạy trên máy này; preview cần tên miền wildcard (`preview_domain`). |
@@ -73,7 +74,41 @@ kubectl --context kata-poc -n jarvis-ws patch sandbox ws-srv-u-nam --type merge 
 kubectl --context kata-poc -n jarvis-ws patch sandbox ws-srv-u-nam --type merge -p '{"spec":{"operatingMode":"Running"}}'
 ```
 
-## 4. Đã làm ngày 2026-12-21
+## 4. Đã làm
+
+### 2026-12-22: vòng agent chuyển sang LangGraph + deepagents (chưa commit)
+
+- `backend/app/services/agent_graph.py` (mới): mỗi lượt là một graph `create_agent` của LangChain trên LangGraph,
+  model qua `ChatOpenAI` trỏ vào OpenRouter. Thay vòng `httpx` tự viết trong `agent_runner.py`; prompt, danh sách
+  tool và mọi luật trong `_execute_tool` giữ nguyên. Tool chạy lần lượt (khoá), đúng thứ tự như trước.
+- **Mỗi role nhớ hội thoại của mình trong từng thread**: checkpoint SQLite `backend/data/checkpoints.sqlite`, khoá
+  `<project>:<thread>:<ROLE>`, chỉ giữ checkpoint mới nhất (`durability="exit"` + xoá bản cũ). Lượt đầu lấy 10 tin cuối
+  của thread như cũ; lượt sau chỉ thêm tin chưa thấy (`seen_ids` trong state), không lặp lại câu trả lời của chính nó.
+- Middleware: `SummarizationMiddleware` của deepagents (nén khi > 60k token, giữ 20 tin), `PatchToolCallsMiddleware`
+  của deepagents, `TurnLimits` (24 lần gọi model, cảnh báo trước 4, lần cuối không có tool) và ảnh chụp màn hình chỉ
+  gửi model một lần, không lưu vào checkpoint.
+- Không dùng hệ file ảo hay subagent của deepagents: agent vẫn chỉ có `bash`; `handoff`/`delegate` vẫn là của platform
+  vì mỗi role có thread, server và trạng thái Jira riêng. Duyệt (merge, release, handoff sang DEVOPS) vẫn ở platform.
+- Chế độ không có `LLM_API_KEY` (agent kịch bản) không đổi. Thư viện ghim cùng phiên bản `jarvis-backend`.
+- Test: `tests/test_agent_graph.py` (model giả theo kịch bản). Chạy thật với OpenRouter: DEV chạy `git log` trong
+  sandbox, lượt sau trả lời từ kết quả tool đã lưu.
+- Muốn một role quên một thread: `agent_graph.forget_thread("<project>:<thread>:<ROLE>")`. Chưa nối Langfuse.
+
+### 2026-12-22: thêm/bớt môi trường không cần sửa code
+
+- Môi trường nằm trong bảng `environments` (DB), sửa ở **Deployments → Environments** (TECH_LEAD, DEVOPS hoặc
+  maintainer). Mỗi môi trường: nhận bản từ CI sau mỗi merge **hoặc** release từ môi trường khác; có thể là nơi QA;
+  có thể **protected** (vai trò được chỉ định bấm *Approve release of &lt;version&gt;*, dùng một lần, hết hạn sau 2 h).
+- Thêm môi trường → platform ghi `overlays/<tên>` vào repo GitOps → **ApplicationSet** `refunds` của ArgoCD tự tạo app
+  (~20 s). Xoá → ArgoCD gỡ app + pod (~1 phút; namespace rỗng còn lại). Đã chạy thử thật với `uat` rồi xoá đi.
+- Agent DEVOPS có tool `deploy_status` và `release(environment)`; không còn gọi `triggerBuild` của Jenkins. Production
+  không còn dựa vào chữ "prod" trong tin nhắn mà cần nút Approve.
+- Jenkins: `pay-core-ci` thêm `DEPLOY_ENVS`; `pay-core-promote` đổi sang `FROM/TO/TAG` (từ chối nếu FROM không còn
+  chạy đúng TAG). Ba file app ArgoCD cũ thay bằng `infra/deploy/argocd/appset.yaml`.
+- Chưa làm: rollback về bản cũ (job đã nhận `TAG`, chỉ cần thêm luật), thanh "4 Project Envs" ở sidebar vẫn là danh
+  sách server SSH cũ, không liên quan môi trường deploy.
+
+### 2026-12-21
 
 1. **Tech Lead duyệt spec**: MR đụng `docs/spec/` cần TECH_LEAD duyệt đúng commit đầu MR rồi maintainer mới merge
    được; push mới thì phải duyệt lại. Bộ spec gốc được chuyển khỏi main sang MR !9.
@@ -90,7 +125,7 @@ kubectl --context kata-poc -n jarvis-ws patch sandbox ws-srv-u-nam --type merge 
 7. **Đổi tên project** sang Pay-Core ở mọi nơi (source, DB, repo, job Jenkins, ArgoCD, sandbox, Penpot) và đưa
    code lên GitHub `jarvis_eap`.
 
-Test backend: **34 passed** (`cd backend && .venv/bin/python -m pytest -q tests`).
+Test backend: **38 passed** (`cd backend && .venv/bin/python -m pytest -q tests`).
 
 ## 5. Bẫy đã biết
 
@@ -108,18 +143,20 @@ Test backend: **34 passed** (`cd backend && .venv/bin/python -m pytest -q tests`
 
 | Ở đâu | Là gì |
 |---|---|
-| `backend/app/services/agent_runner.py` | prompt, vòng tool, handoff/delegate, điều phối |
+| `backend/app/services/agent_runner.py` | prompt, danh sách tool, `_execute_tool`, handoff/delegate, điều phối |
+| `backend/app/services/agent_graph.py` | vòng agent LangGraph: checkpoint theo role/thread, middleware, giới hạn lượt |
 | `backend/app/services/executor.py` | chạy lệnh trên server: local / ssh / docker / sandbox, guard read-only |
 | `backend/app/services/sandbox.py` | tạo/tạm dừng sandbox, chạy lệnh qua router, cấp token git, provision |
 | `backend/app/git_http.py`, `backend/app/preview.py` | hai process phụ: git server (:8100), preview proxy (:8102) |
 | `backend/app/services/preview.py` | vé/cookie preview, dò cổng |
 | `backend/app/services/code_host.py` | code host local (bare repo) / GitLab, MR, merge |
 | `backend/app/services/spec_review.py`, `spec_tools.py` | Tech Lead gate; Mermaid/draw.io lưu vào repo |
-| `backend/app/services/deploy.py` | gọi Jenkins, đọc trạng thái 3 môi trường |
+| `backend/app/services/deploy.py` | gọi Jenkins (CI, release), trạng thái môi trường, luật release |
+| `backend/app/services/environments.py` | bảng môi trường, ghi overlay GitOps, duyệt release |
 | `backend/app/db.py` | schema, seed, migration |
 | `frontend/src/components/` | các màn hình (ServersView, CodeView, SpecView, WorkspaceView…) |
 | `infra/sandbox/` | Kata, router, namespace, image workspace — **README có toàn bộ bước cài** |
-| `infra/deploy/` | Jenkins jobs, GitOps, ArgoCD apps, git server GitOps |
+| `infra/deploy/` | Jenkins jobs, GitOps, ArgoCD ApplicationSet, git server GitOps |
 | `infra/penpot/`, `infra/spec-mcp/`, `infra/gitlab-jenkins/` | Penpot + bridge, Mermaid/draw.io, hướng dẫn nối GitLab thật (chưa làm) |
 
 Bí mật chỉ nằm trong các file `.env` (không có trong git): `backend/.env` (khoá LLM), `infra/sandbox/.env` (token

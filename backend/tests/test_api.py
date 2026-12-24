@@ -605,26 +605,133 @@ def test_query_param_auth_stays_on_the_server(client):
     assert out["headers"] == {}
 
 
-def test_release_guard():
-    """DEVOPS may start only the promote job, once per turn, and production only when a human asked for it."""
-    from app.services.deploy import check_promotion
+def _gitops_project(client, tmp_path):
+    """The demo project with a deploy pipeline on a throwaway GitOps repository (dev, staging, production at abc1234)."""
+    import shutil
+    import subprocess
+    from app.db import _move_envs_to_table, get_conn
 
-    cfg = {"jenkins_url": "http://j", "ci_job": "ci", "promote_job": "pay-promote", "envs": []}
-    stg = {"jobFullName": "pay-promote", "parameters": {"TARGET": "staging"}}
-    prod = {"jobFullName": "pay-promote", "parameters": {"TARGET": "production"}}
-    assert check_promotion(cfg, "DEVOPS", stg, "", 0) == ""
-    assert "DEVOPS" in check_promotion(cfg, "DEV", stg, "", 0)
-    assert "Only the release job" in check_promotion(cfg, "DEVOPS", {"jobFullName": "jarvis-backend"}, "", 0)
-    assert "TARGET" in check_promotion(cfg, "DEVOPS", {"jobFullName": "pay-promote", "parameters": {}}, "", 0)
-    assert "One release" in check_promotion(cfg, "DEVOPS", stg, "", 1)
-    assert "human" in check_promotion(cfg, "DEVOPS", prod, "", 0)
-    assert "human" in check_promotion(cfg, "DEVOPS", prod, "Handoff from QA: ready for staging", 0)
-    assert check_promotion(cfg, "DEVOPS", prod, "@devops deploy production", 0) == ""
-    assert check_promotion(cfg, "DEVOPS", prod, "@devops lên prod đi", 0) == ""
-    assert "no deploy" in check_promotion(None, "DEVOPS", stg, "", 0)
+    pid, members, _ = _seed(client)
+    repo, work = tmp_path / "deploy.git", tmp_path / "seed"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(repo)], check=True)
+    shutil.copytree(Path(__file__).resolve().parents[2] / "infra/deploy/gitops", work)
+    for f in work.glob("overlays/*/kustomization.yaml"):
+        f.write_text(f.read_text().replace('newTag: "5f29fb7"', 'newTag: "abc1234"'))
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@t"]
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=work, check=True)
+    subprocess.run(["git", "add", "-A"], cwd=work, check=True)
+    subprocess.run([*git, "commit", "-qm", "seed"], cwd=work, check=True)
+    subprocess.run(["git", "push", "-q", str(repo), "main"], cwd=work, check=True)
+    cfg = {"jenkins_url": "http://jenkins", "ci_job": "ci", "promote_job": "promote", "argocd_url": "",
+           "gitops_repo": str(repo), "namespace_prefix": "pay-", "env_url_template": "http://node:{node_port}",
+           "node_ports": [30081, 30099],
+           "envs": [{"name": n, "url": f"http://node:{p}"} for n, p in
+                    (("dev", 30081), ("staging", 30082), ("production", 30083))]}
+    with get_conn() as conn:
+        conn.execute("UPDATE projects SET deploy_json = ? WHERE id = ?", (json.dumps(cfg), pid))
+        _move_envs_to_table(conn)
+        if "TECH_LEAD" not in members:
+            conn.execute("INSERT INTO members (id, project_id, name, email, role) "
+                         "VALUES ('mem_tl', ?, 'Hai Dang', 'hai@x', 'TECH_LEAD')", (pid,))
+    members = {m["role"]: m for m in client.get(f"/api/projects/{pid}/members").json()}
+    return pid, members, repo
 
 
-def test_triggerbuild_goes_through_the_guard(monkeypatch):
+def _overlay(repo, env):
+    import subprocess
+    return subprocess.run(["git", "--git-dir", str(repo), "show", f"main:overlays/{env}/kustomization.yaml"],
+                          capture_output=True, text=True).stdout
+
+
+def test_environments_are_added_and_removed_without_code(client, tmp_path):
+    pid, members, repo = _gitops_project(client, tmp_path)
+    url = f"/api/projects/{pid}/deploy/environments"
+    from app.services.environments import list_envs
+    envs = {e["name"]: e for e in list_envs(pid)}
+    assert envs["dev"]["auto_deploy"] and envs["dev"]["qa"] and envs["staging"]["promote_from"] == "dev"
+    assert envs["production"]["protected"] and envs["production"]["approver_roles"] == ["TECH_LEAD", "PO"]
+
+    devops, ba = members["DEVOPS"]["id"], members["BA"]["id"]
+    assert client.post(url, json={"member_id": ba, "name": "uat", "promote_from": "dev"}).status_code == 403
+    assert "lowercase" in client.post(url, json={"member_id": devops, "name": "UAT 1", "promote_from": "dev"}).text
+    assert "no environment" in client.post(url, json={"member_id": devops, "name": "uat", "promote_from": "qa"}).text
+
+    out = client.post(url, json={"member_id": devops, "name": "uat", "promote_from": "dev", "replicas": 2}).json()
+    assert out["environment"]["url"] == "http://node:30084" and out["version"] == "abc1234"
+    yaml = _overlay(repo, "uat")
+    assert "namespace: pay-uat" in yaml and "value: 30084" in yaml and 'newTag: "abc1234"' in yaml and "count: 2" in yaml
+
+    # staging now releases from uat; uat cannot go while staging depends on it, nor may releases loop
+    assert client.patch(f"{url}/staging", json={"member_id": devops, "promote_from": "uat"}).status_code == 200
+    assert [e["name"] for e in list_envs(pid)] == ["dev", "uat", "staging", "production"]
+    assert "circle" in client.patch(f"{url}/uat", json={"member_id": devops, "promote_from": "staging"}).text
+    assert "staging release from uat" in client.delete(f"{url}/uat?member_id={devops}").text
+    assert client.patch(f"{url}/dev", json={"member_id": devops, "auto_deploy": False,
+                                            "promote_from": "uat"}).status_code == 400  # nothing would get a build
+    # protected: only its approvers change or remove it
+    assert client.patch(f"{url}/production", json={"member_id": devops, "protected": False}).status_code == 403
+    assert "protected" in client.delete(f"{url}/production?member_id={devops}").text
+
+    client.patch(f"{url}/staging", json={"member_id": devops, "promote_from": "dev"})
+    assert client.delete(f"{url}/uat?member_id={devops}").status_code == 200
+    assert _overlay(repo, "uat") == "" and "uat" not in {e["name"] for e in list_envs(pid)}
+
+
+def test_releases_follow_the_environment_rules(client, tmp_path, monkeypatch):
+    import httpx
+    from app.db import get_conn
+    from app.services import deploy, environments
+    from app.services.agent_runner import TurnContext, _execute_tool, _openai_tool_specs
+
+    pid, members, repo = _gitops_project(client, tmp_path)
+    # dev moves ahead: def5678 waits for staging
+    environments._commit_overlays({"gitops_repo": str(repo)}, {"dev": _overlay(repo, "dev").replace("abc1234", "def5678")},
+                                  "ci", "jenkins")
+    calls = []
+
+    def handler(request):
+        calls.append(dict(request.url.params))
+        return httpx.Response(201)
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(deploy.httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
+    monkeypatch.setattr(deploy, "jenkins_auth", lambda _pid: "Basic x")
+    with get_conn() as conn:
+        project = dict(conn.execute("SELECT * FROM projects WHERE id = ?", (pid,)).fetchone())
+    cfg = deploy.deploy_config(project)
+
+    tools = {t["function"]["name"]: t for t in _openai_tool_specs([], role="DEVOPS", deploy=cfg)}
+    assert tools["release"]["function"]["parameters"]["properties"]["environment"]["enum"] == ["staging", "production"]
+    assert "release" not in {t["function"]["name"] for t in _openai_tool_specs([], role="DEV", deploy=cfg)}
+
+    ctx = TurnContext(jira=None, jira_key="PAY", server=None, role="DEVOPS", deploy=cfg)
+    ok, _, why = asyncio.run(_execute_tool("release", {"environment": "dev"}, ctx))
+    assert not ok and "deployed by CI" in why
+    ok, title, _ = asyncio.run(_execute_tool("release", {"environment": "staging"}, ctx))
+    assert ok and calls == [{"FROM": "dev", "TO": "staging", "TAG": "def5678"}]
+    ok, _, why = asyncio.run(_execute_tool("release", {"environment": "production"}, ctx))
+    assert not ok and "One release per turn" in why
+
+    # production is protected: nothing happens without a Tech Lead's or PO's approval of that exact version
+    ctx = TurnContext(jira=None, jira_key="PAY", server=None, role="DEVOPS", deploy=cfg)
+    environments._commit_overlays({"gitops_repo": str(repo)},
+                                  {"staging": _overlay(repo, "staging").replace("abc1234", "def5678")}, "rel", "jenkins")
+    ok, title, why = asyncio.run(_execute_tool("release", {"environment": "production"}, ctx))
+    assert not ok and "approval" in title and "TECH_LEAD or PO" in why and len(calls) == 1
+    approve = f"/api/projects/{pid}/deploy/environments/production/approve"
+    assert "Only TECH_LEAD or PO" in client.post(approve, json={"member_id": members["DEVOPS"]["id"]}).text
+    out = client.post(approve, json={"member_id": members["TECH_LEAD"]["id"]}).json()
+    assert out["version"] == "def5678" and out["member_name"] == members["TECH_LEAD"]["name"]
+    ok, title, _ = asyncio.run(_execute_tool("release", {"environment": "production"}, ctx))
+    assert ok and "approved by" in title and calls[-1] == {"FROM": "staging", "TO": "production", "TAG": "def5678"}
+    assert environments.active_approval(pid, "production") is None  # used once
+
+    ctx = TurnContext(jira=None, jira_key="PAY", server=None, role="DEV", deploy=cfg)
+    ok, _, why = asyncio.run(_execute_tool("release", {"environment": "staging"}, ctx))
+    assert not ok and "Only the DEVOPS" in why
+
+
+def test_triggerbuild_is_never_used_for_releases(monkeypatch):
     from app.services import agent_runner
     from app.services.agent_runner import TurnContext, _execute_tool
 
@@ -638,17 +745,9 @@ def test_triggerbuild_goes_through_the_guard(monkeypatch):
     jenkins = {"name": "Jenkins MCP", "url": "http://j/mcp-server/mcp", "headers": {},
                "discovered_tools": ["triggerBuild", "getBuild"], "allowed_tools": ["triggerBuild", "getBuild"],
                "tool_schemas": [{"name": "triggerBuild"}, {"name": "getBuild"}]}
-    cfg = {"jenkins_url": "http://j", "ci_job": "ci", "promote_job": "pay-promote", "envs": []}
-    ctx = TurnContext(jira=None, jira_key="PAY", server=None, role="DEVOPS", enabled_mcps=[jenkins], deploy=cfg)
-    ok, summary, _ = asyncio.run(_execute_tool("jenkins__triggerBuild", {"jobFullName": "pay-promote",
-                                 "parameters": {"TARGET": "production"}}, ctx))
-    assert not ok and "refused" in summary and not calls
-    ok, _, _ = asyncio.run(_execute_tool("jenkins__triggerBuild", {"jobFullName": "pay-promote",
-                           "parameters": {"TARGET": "staging", "EXTRA": "x"}, "tree": "x"}, ctx))
-    assert ok and calls == [("triggerBuild", {"jobFullName": "pay-promote", "parameters": {"TARGET": "staging"}})]
-    ok, _, why = asyncio.run(_execute_tool("jenkins__triggerBuild", {"jobFullName": "pay-promote",
-                             "parameters": {"TARGET": "staging"}}, ctx))
-    assert not ok and "One release" in why and len(calls) == 1
+    ctx = TurnContext(jira=None, jira_key="PAY", server=None, role="DEVOPS", enabled_mcps=[jenkins], deploy={})
+    ok, summary, why = asyncio.run(_execute_tool("jenkins__triggerBuild", {"jobFullName": "promote"}, ctx))
+    assert not ok and "refused" in summary and "release" in why and not calls
 
 
 def test_tool_markup_written_as_text_is_dropped():

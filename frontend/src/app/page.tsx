@@ -10,6 +10,7 @@ import {
   Home,
   Link2,
   Moon,
+  Plus,
   Puzzle,
   Server,
   Sun,
@@ -34,6 +35,7 @@ import { AgentStudio } from "@/components/AgentStudio";
 import { CodeView } from "@/components/CodeView";
 import { DeployView } from "@/components/DeployView";
 import { SpecView } from "@/components/SpecView";
+import { NewProjectWizard } from "@/components/NewProjectWizard";
 
 type ViewId = "home" | "workspace" | "board" | "spec" | "code" | "deploy" | "servers" | "studio" | "jira";
 
@@ -58,6 +60,7 @@ export default function PlatformPage() {
   const [threadKey, setThreadKey] = useState<string>(PROJECT_THREAD);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string>("");
+  const [creating, setCreating] = useState(false);
 
   useEffect(() => {
     document.documentElement.classList.toggle("dark", dark);
@@ -172,7 +175,8 @@ export default function PlatformPage() {
     );
   }
 
-  const navItems: { id: ViewId; label: string; icon: React.ReactNode; badge?: string }[] = [
+  const hasRepo = activeProject.git_mode !== "none"; // a product-verification project tests a link, no repository
+  const allNavItems: { id: ViewId; label: string; icon: React.ReactNode; badge?: string }[] = [
     { id: "home", label: "Start Here", icon: <Home className="w-4 h-4" /> },
     { id: "board", label: "Jira Board", icon: <FolderKanban className="w-4 h-4" />, badge: jiraError ? "!" : String(issues.length) },
     { id: "workspace", label: "Workspace", icon: <Bot className="w-4 h-4" />, badge: displayKey },
@@ -183,6 +187,9 @@ export default function PlatformPage() {
     { id: "studio", label: "My Agent & MCPs", icon: <Puzzle className="w-4 h-4" /> },
     { id: "jira", label: "Jira Connection", icon: <Link2 className="w-4 h-4" />, badge: jiraMode === "mock" ? "mock" : undefined },
   ];
+  const navItems = allNavItems.filter((i) => hasRepo || !["spec", "code", "deploy"].includes(i.id));
+  const projectEnvs = servers.filter((s) => s.scope === "project_env");
+  const shown: ViewId = navItems.some((i) => i.id === view) ? view : "home";
 
   return (
     <div className="h-screen flex flex-col overflow-hidden">
@@ -204,6 +211,13 @@ export default function PlatformPage() {
               </option>
             ))}
           </select>
+          <button
+            onClick={() => setCreating(true)}
+            title="Create a project from a template"
+            className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-xs font-semibold hover:border-[var(--accent)] cursor-pointer"
+          >
+            <Plus className="w-3.5 h-3.5" /> New project
+          </button>
         </div>
 
         {/* Role Switcher */}
@@ -259,12 +273,21 @@ export default function PlatformPage() {
             </button>
           ))}
 
+          {!hasRepo && (
+            <div className="mt-auto rounded-xl border border-[var(--border)] bg-[var(--surface-subtle)]/70 p-3 space-y-1">
+              <div className="text-[10px] font-bold uppercase tracking-wider text-[var(--text-muted)]">Product under test</div>
+              <a href={activeProject.target_url} target="_blank" rel="noreferrer" className="block text-[11px] font-mono break-all hover:text-[var(--accent)]">
+                {activeProject.target_url}
+              </a>
+              <div className="text-[10px] text-[var(--text-muted)]">Scope: {activeProject.scope.join(", ")}</div>
+            </div>
+          )}
+          {projectEnvs.length > 0 && (
           <div className="mt-auto rounded-xl border border-[var(--border)] bg-[var(--surface-subtle)]/70 p-3 space-y-1.5">
             <div className="text-[10px] font-bold uppercase tracking-wider text-[var(--text-muted)]">
-              4 Project Envs
+              {projectEnvs.length} Project Envs
             </div>
-            {servers
-              .filter((s) => s.scope === "project_env")
+            {projectEnvs
               .map((s) => (
                 <button
                   key={s.id}
@@ -279,11 +302,12 @@ export default function PlatformPage() {
                 </button>
               ))}
           </div>
+          )}
         </aside>
 
         {/* Main Content */}
         <main className="flex-1 overflow-y-auto bg-[var(--bg)]">
-          {view === "home" && (
+          {shown === "home" && (
             <HomeGuide
               project={activeProject}
               activeMember={activeMember}
@@ -297,7 +321,7 @@ export default function PlatformPage() {
             />
           )}
 
-          {view === "board" && (
+          {shown === "board" && (
             <JiraBoard
               projectId={activeProject.id}
               jiraKey={displayKey}
@@ -312,7 +336,7 @@ export default function PlatformPage() {
             />
           )}
 
-          {view === "workspace" && (
+          {shown === "workspace" && (
             <WorkspaceView
               project={activeProject}
               jiraKey={displayKey}
@@ -332,11 +356,11 @@ export default function PlatformPage() {
             />
           )}
 
-          {view === "deploy" && <DeployView project={activeProject} />}
+          {shown === "deploy" && <DeployView project={activeProject} member={activeMember} />}
 
-          {view === "spec" && <SpecView project={activeProject} activeMember={activeMember} />}
+          {shown === "spec" && <SpecView project={activeProject} activeMember={activeMember} />}
 
-          {view === "code" && (
+          {shown === "code" && (
             <CodeView
               project={activeProject}
               activeMember={activeMember}
@@ -348,7 +372,7 @@ export default function PlatformPage() {
             />
           )}
 
-          {view === "jira" && (
+          {shown === "jira" && (
             <JiraSettings
               project={activeProject}
               onSaved={() => {
@@ -358,7 +382,7 @@ export default function PlatformPage() {
             />
           )}
 
-          {view === "servers" && (
+          {shown === "servers" && (
             <ServersView
               projectId={activeProject.id}
               ownerId={activeMember.id}
@@ -371,8 +395,9 @@ export default function PlatformPage() {
             />
           )}
 
-          {view === "studio" && (
+          {shown === "studio" && (
             <AgentStudio
+              project={activeProject}
               activeMember={activeMember}
               agentConfig={activeAgent}
               servers={servers}
@@ -381,6 +406,18 @@ export default function PlatformPage() {
           )}
         </main>
       </div>
+
+      {creating && (
+        <NewProjectWizard
+          onClose={() => setCreating(false)}
+          onCreated={async (p) => {
+            setCreating(false);
+            setProjects(await api.listProjects());
+            setProjectId(p.id);
+            setView("home");
+          }}
+        />
+      )}
     </div>
   );
 }

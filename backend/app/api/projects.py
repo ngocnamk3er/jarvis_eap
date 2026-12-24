@@ -6,16 +6,63 @@ from fastapi import APIRouter, HTTPException
 
 from app.config import settings
 from app.db import DEFAULT_MOCK_STATUS_MAP, add_jira_mcp, get_conn, new_id, now_iso
-from app.models import MemberCreate, MemberOut, ProjectCreate, ProjectOut
+from app.models import MemberCreate, MemberOut, ProjectCreate, ProjectFromTemplate, ProjectOut, ToolCredentials
+from app.project_templates import TEMPLATES, public
+from app.services import project_setup
 
 router = APIRouter(prefix="/api/projects", tags=["projects"])
+
+
+def _out(row) -> dict:
+    d = dict(row)
+    d["scope"] = json.loads(d.get("scope_json") or "[]")
+    return d
 
 
 @router.get("", response_model=list[ProjectOut])
 def list_projects():
     with get_conn() as conn:
         rows = conn.execute("SELECT * FROM projects ORDER BY created_at ASC").fetchall()
-        return [dict(r) for r in rows]
+        return [_out(r) for r in rows]
+
+
+@router.get("/templates")
+def list_templates():
+    return [public(t) for t in TEMPLATES.values()]
+
+
+@router.post("/from-template", response_model=ProjectOut)
+async def create_from_template(body: ProjectFromTemplate):
+    try:
+        pid = project_setup.create(body.model_dump())
+    except project_setup.SetupError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    await project_setup.discover_all(pid)
+    with get_conn() as conn:
+        return _out(conn.execute("SELECT * FROM projects WHERE id = ?", (pid,)).fetchone())
+
+
+@router.get("/{project_id}/tools")
+def list_tools(project_id: str):
+    return project_setup.list_tools(project_id)
+
+
+@router.put("/{project_id}/tools/{tool_id}/credentials")
+def set_tool_credentials(project_id: str, tool_id: str, body: ToolCredentials):
+    try:
+        return project_setup.set_credentials(project_id, tool_id, body.values)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except project_setup.SetupError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/{project_id}/tools/{tool_id}/discover")
+async def discover_tool(project_id: str, tool_id: str):
+    try:
+        return await project_setup.discover(project_id, tool_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @router.post("", response_model=ProjectOut)
@@ -50,7 +97,7 @@ def create_project(body: ProjectCreate):
             (pid, ts),
         )
         row = conn.execute("SELECT * FROM projects WHERE id = ?", (pid,)).fetchone()
-        return dict(row)
+        return _out(row)
 
 
 @router.get("/{project_id}/members", response_model=list[MemberOut])

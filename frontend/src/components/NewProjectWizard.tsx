@@ -1,0 +1,445 @@
+"use client";
+
+import { useEffect, useMemo, useState } from "react";
+import { Check, ChevronLeft, ChevronRight, Lock, X } from "lucide-react";
+import {
+  api,
+  type Project,
+  type ProjectTemplate,
+  type RoleType,
+  type TemplateField,
+  type TemplateProvider,
+} from "@/lib/api";
+
+interface Props {
+  onClose: () => void;
+  onCreated: (project: Project) => void;
+}
+
+const STEPS = ["Template", "Project", "Tools", "Agents", "Review"] as const;
+
+const input = "w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-xs";
+
+function fill(text: string, key: string): string {
+  return text.replaceAll("{key}", key.toLowerCase()).replaceAll("{KEY}", key.toUpperCase());
+}
+
+/** Creating a project from a template. The tools picked here are fixed for the project's life. */
+export function NewProjectWizard({ onClose, onCreated }: Props) {
+  const [templates, setTemplates] = useState<ProjectTemplate[]>([]);
+  const [step, setStep] = useState(0);
+  const [templateId, setTemplateId] = useState("");
+  const [name, setName] = useState("");
+  const [key, setKey] = useState("");
+  const [description, setDescription] = useState("");
+  const [workspace, setWorkspace] = useState<"local" | "sandbox">("local");
+  const [fields, setFields] = useState<Record<string, string>>({});
+  const [providers, setProviders] = useState<Record<string, string>>({}); // slot -> provider id ("" = none)
+  const [values, setValues] = useState<Record<string, Record<string, string>>>({}); // slot -> field -> value
+  const [agents, setAgents] = useState<Record<string, { on: boolean; owner: string; email: string }>>({});
+  const [people, setPeople] = useState<Record<string, { name: string; email: string }>>({});
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    api.listTemplates().then(setTemplates).catch((e) => setError(String(e)));
+  }, []);
+
+  const template = templates.find((t) => t.id === templateId);
+
+  function pickTemplate(t: ProjectTemplate) {
+    setTemplateId(t.id);
+    setFields({});
+    setValues({});
+    setProviders(Object.fromEntries(t.slots.map((s) => [s.id, s.required ? s.providers[0].id : ""])));
+    setAgents(Object.fromEntries(t.agents.map((a) => [a.role, { on: a.default || a.required, owner: "", email: "" }])));
+    setPeople(Object.fromEntries(t.people.map((p) => [p.role, { name: "", email: "" }])));
+    // Attack tooling never runs on the platform's own machine.
+    setWorkspace(t.agents.some((a) => a.role === "PENTEST") ? "sandbox" : "local");
+    setError("");
+  }
+
+  const chosen = (slotId: string): TemplateProvider | undefined =>
+    template?.slots.find((s) => s.id === slotId)?.providers.find((p) => p.id === providers[slotId]);
+
+  const pentestOn = !!agents.PENTEST?.on;
+
+  /** What is still missing on a step, in words; "" when the step is complete. */
+  function missing(at: number): string {
+    if (!template) return at === 0 ? "Pick a template" : "";
+    const val = (f: TemplateField, v: string | undefined) => (v ?? fill(f.default, key)).trim();
+    if (at === 1) {
+      if (name.trim().length < 2) return "Project name is required";
+      if (!/^[A-Z][A-Z0-9]{1,15}$/.test(key)) return "Project key: 2-16 letters or digits, starting with a letter";
+      const f = template.fields.find((f) => f.required && !val(f, fields[f.key]));
+      if (f) return `${f.label} is required`;
+      if (pentestOn && workspace !== "sandbox") return "The penetration tester runs only in sandbox workspaces";
+    }
+    if (at === 2) {
+      for (const slot of template.slots) {
+        const p = chosen(slot.id);
+        if (!p) {
+          if (slot.required) return `${slot.label}: pick a tool`;
+          continue;
+        }
+        const f = p.fields.find((f) => f.required && !val(f, values[slot.id]?.[f.key]));
+        if (f) return `${slot.label}: ${f.label} is required`;
+        for (const [needSlot, needProvider] of Object.entries(p.requires ?? {})) {
+          if (providers[needSlot] !== needProvider) return `${p.label} needs ${needProvider} as ${needSlot.toUpperCase()}`;
+        }
+      }
+    }
+    if (at === 3) {
+      const req = template.agents.find((a) => a.required && !agents[a.role]?.on);
+      if (req) return `The ${req.title} agent is required`;
+      if (pentestOn && workspace !== "sandbox") return "The penetration tester runs only in sandbox workspaces";
+    }
+    return "";
+  }
+
+  const blocker = missing(step);
+
+  const body = useMemo(() => {
+    if (!template) return null;
+    const withDefaults = (fs: TemplateField[], vs: Record<string, string> | undefined) =>
+      Object.fromEntries(fs.map((f) => [f.key, (vs?.[f.key] ?? fill(f.default, key)).trim()]));
+    return {
+      template: template.id,
+      name: name.trim(),
+      key,
+      description: description.trim(),
+      workspace,
+      fields: withDefaults(template.fields, fields),
+      slots: Object.fromEntries(
+        template.slots
+          .filter((s) => providers[s.id])
+          .map((s) => [s.id, { provider: providers[s.id], values: withDefaults(chosen(s.id)!.fields, values[s.id]) }]),
+      ),
+      agents: template.agents
+        .filter((a) => agents[a.role]?.on)
+        .map((a) => ({ role: a.role, owner: agents[a.role].owner.trim(), email: agents[a.role].email.trim() })),
+      people: Object.fromEntries(Object.entries(people).map(([r, p]) => [r, { name: p.name.trim(), email: p.email.trim() }])),
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [template, name, key, description, workspace, fields, providers, values, agents, people]);
+
+  async function create() {
+    if (!body) return;
+    setBusy(true);
+    setError("");
+    try {
+      onCreated(await api.createFromTemplate(body));
+    } catch (e) {
+      const text = String(e).replace(/^Error: /, "");
+      try {
+        setError(JSON.parse(text).detail ?? text);
+      } catch {
+        setError(text);
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function fieldInput(f: TemplateField, value: string | undefined, set: (v: string) => void) {
+    return (
+      <div key={f.key} className="space-y-1">
+        <label className="text-[11px] font-semibold text-[var(--text-muted)]">
+          {f.label}
+          {f.required ? " *" : ""}
+        </label>
+        <input
+          type={f.kind === "secret" ? "password" : "text"}
+          value={value ?? fill(f.default, key)}
+          onChange={(e) => set(e.target.value)}
+          placeholder={fill(f.placeholder, key)}
+          autoComplete="off"
+          className={`${input} ${f.kind !== "text" ? "font-mono" : ""}`}
+        />
+        {f.help && <p className="text-[10px] text-[var(--text-muted)]">{f.help}</p>}
+      </div>
+    );
+  }
+
+  const roleTitle = (role: RoleType) => template?.agents.find((a) => a.role === role)?.title ?? role;
+
+  return (
+    <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4" onClick={onClose}>
+      <div
+        className="w-full max-w-3xl max-h-[90vh] flex flex-col rounded-2xl border border-[var(--border)] bg-[var(--surface)] shadow-xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-center justify-between px-5 py-3 border-b border-[var(--border)]">
+          <div className="font-bold text-sm">New project{template ? ` · ${template.name}` : ""}</div>
+          <button onClick={onClose} className="p-1 text-[var(--text-muted)] hover:text-[var(--text)] cursor-pointer">
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="flex gap-1 px-5 pt-3">
+          {STEPS.map((s, i) => (
+            <div
+              key={s}
+              className={`flex-1 text-center text-[11px] font-semibold py-1 rounded-md ${
+                i === step
+                  ? "bg-[var(--accent)] text-white"
+                  : i < step
+                    ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                    : "bg-[var(--surface-subtle)] text-[var(--text-muted)]"
+              }`}
+            >
+              {i + 1}. {s}
+            </div>
+          ))}
+        </div>
+
+        <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
+          {step === 0 && (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {templates.map((t) => (
+                <button
+                  key={t.id}
+                  onClick={() => pickTemplate(t)}
+                  className={`text-left rounded-xl border p-4 space-y-2 cursor-pointer transition ${
+                    t.id === templateId ? "border-[var(--accent)] bg-[var(--accent-soft)]" : "border-[var(--border)] hover:border-[var(--accent)]"
+                  }`}
+                >
+                  <div className="font-bold text-sm">{t.name}</div>
+                  <p className="text-xs text-[var(--text-muted)]">{t.description}</p>
+                  <div className="text-[11px]">
+                    <span className="font-semibold">Tools: </span>
+                    {t.slots.map((s) => s.label + (s.required ? "" : " (optional)")).join(" · ")}
+                  </div>
+                  <div className="text-[11px]">
+                    <span className="font-semibold">Agents: </span>
+                    {t.agents.map((a) => a.role).join(", ")}
+                  </div>
+                </button>
+              ))}
+            </div>
+          )}
+
+          {step === 1 && template && (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <div className="space-y-1">
+                <label className="text-[11px] font-semibold text-[var(--text-muted)]">Project name *</label>
+                <input value={name} onChange={(e) => setName(e.target.value)} className={input} />
+              </div>
+              <div className="space-y-1">
+                <label className="text-[11px] font-semibold text-[var(--text-muted)]">Project key *</label>
+                <input
+                  value={key}
+                  onChange={(e) => setKey(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, ""))}
+                  placeholder="SHOP"
+                  className={`${input} font-mono`}
+                />
+              </div>
+              <div className="md:col-span-2 space-y-1">
+                <label className="text-[11px] font-semibold text-[var(--text-muted)]">Description</label>
+                <input value={description} onChange={(e) => setDescription(e.target.value)} className={input} />
+              </div>
+              {template.fields.map((f) => fieldInput(f, fields[f.key], (v) => setFields((p) => ({ ...p, [f.key]: v }))))}
+              <div className="md:col-span-2 space-y-1">
+                <label className="text-[11px] font-semibold text-[var(--text-muted)]">Agent workspaces</label>
+                <div className="flex gap-2">
+                  {(["sandbox", "local"] as const).map((m) => (
+                    <button
+                      key={m}
+                      onClick={() => setWorkspace(m)}
+                      disabled={m === "local" && pentestOn}
+                      className={`flex-1 rounded-lg border px-3 py-2 text-xs text-left cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                        workspace === m ? "border-[var(--accent)] bg-[var(--accent-soft)]" : "border-[var(--border)]"
+                      }`}
+                    >
+                      <div className="font-semibold">{m === "sandbox" ? "Sandbox (Kata VM per agent)" : "Local folder on this machine"}</div>
+                      <div className="text-[10px] text-[var(--text-muted)]">
+                        {m === "sandbox"
+                          ? "Isolated. Needed for the penetration tester."
+                          : "Quick for a demo; commands run on the platform's machine."}
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {step === 2 && template && (
+            <div className="space-y-3">
+              <p className="text-[11px] text-[var(--text-muted)] flex items-center gap-1.5">
+                <Lock className="w-3 h-3" /> The tools are fixed once the project is created; only their credentials can be renewed.
+              </p>
+              {template.slots.map((slot) => {
+                const p = chosen(slot.id);
+                return (
+                  <div key={slot.id} className="rounded-xl border border-[var(--border)] p-3 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="font-bold text-xs">
+                        {slot.label}
+                        {slot.required ? " *" : " (optional)"}
+                      </div>
+                      <select
+                        value={providers[slot.id] ?? ""}
+                        onChange={(e) => setProviders((prev) => ({ ...prev, [slot.id]: e.target.value }))}
+                        className="rounded-lg border border-[var(--border)] bg-[var(--bg)] px-2 py-1.5 text-xs max-w-[60%]"
+                      >
+                        {!slot.required && <option value="">None</option>}
+                        {slot.providers.map((pr) => (
+                          <option key={pr.id} value={pr.id}>
+                            {pr.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    {p?.help && <p className="text-[10px] text-[var(--text-muted)]">{p.help}</p>}
+                    {p?.roles && (
+                      <p className="text-[10px] text-[var(--text-muted)]">
+                        MCP for: <span className="font-semibold">{p.roles.join(", ")}</span>
+                      </p>
+                    )}
+                    {p && p.fields.length > 0 && (
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                        {p.fields.map((f) =>
+                          fieldInput(f, values[slot.id]?.[f.key], (v) =>
+                            setValues((prev) => ({ ...prev, [slot.id]: { ...(prev[slot.id] || {}), [f.key]: v } })),
+                          ),
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {step === 3 && template && (
+            <div className="space-y-2">
+              {template.agents.map((a) => {
+                const st = agents[a.role];
+                return (
+                  <div key={a.role} className="rounded-xl border border-[var(--border)] p-3 flex flex-wrap items-center gap-2">
+                    <label className="flex items-center gap-2 w-60 text-xs font-semibold cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={st?.on ?? false}
+                        disabled={a.required}
+                        onChange={(e) => {
+                          const on = e.target.checked;
+                          setAgents((p) => ({ ...p, [a.role]: { ...p[a.role], on } }));
+                          if (a.role === "PENTEST" && on) setWorkspace("sandbox");
+                        }}
+                      />
+                      <span className="font-mono text-[var(--accent)]">{a.role}</span> {a.title}
+                    </label>
+                    {st?.on && (
+                      <>
+                        <input
+                          value={st.owner}
+                          onChange={(e) => setAgents((p) => ({ ...p, [a.role]: { ...p[a.role], owner: e.target.value } }))}
+                          placeholder="Person in charge (name)"
+                          className="flex-1 min-w-36 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-xs"
+                        />
+                        <input
+                          value={st.email}
+                          onChange={(e) => setAgents((p) => ({ ...p, [a.role]: { ...p[a.role], email: e.target.value } }))}
+                          placeholder="Email"
+                          className="flex-1 min-w-36 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-xs"
+                        />
+                      </>
+                    )}
+                  </div>
+                );
+              })}
+              {template.people.map((p) => (
+                <div key={p.role} className="rounded-xl border border-dashed border-[var(--border)] p-3 flex flex-wrap items-center gap-2">
+                  <div className="w-60 text-xs font-semibold">
+                    <span className="font-mono text-[var(--accent)]">{p.role}</span> {p.title} · person, no agent
+                  </div>
+                  <input
+                    value={people[p.role]?.name ?? ""}
+                    onChange={(e) => setPeople((prev) => ({ ...prev, [p.role]: { ...prev[p.role], name: e.target.value } }))}
+                    placeholder="Name"
+                    className="flex-1 min-w-36 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-xs"
+                  />
+                  <input
+                    value={people[p.role]?.email ?? ""}
+                    onChange={(e) => setPeople((prev) => ({ ...prev, [p.role]: { ...prev[p.role], email: e.target.value } }))}
+                    placeholder="Email"
+                    className="flex-1 min-w-36 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-xs"
+                  />
+                </div>
+              ))}
+            </div>
+          )}
+
+          {step === 4 && template && body && (
+            <div className="space-y-3 text-xs">
+              <div className="rounded-xl border border-[var(--border)] p-3 space-y-1">
+                <div>
+                  <span className="font-semibold">{body.name}</span> <span className="font-mono">({body.key})</span> · {template.name}
+                </div>
+                {body.fields.target_url && (
+                  <div>
+                    Product: <span className="font-mono">{body.fields.target_url}</span>
+                    {body.fields.extra_scope && <> · also in scope: <span className="font-mono">{body.fields.extra_scope}</span></>}
+                  </div>
+                )}
+                <div>Workspaces: {workspace === "sandbox" ? "sandbox (Kata VM per agent)" : "local folders"}</div>
+              </div>
+              <div className="rounded-xl border border-[var(--border)] p-3 space-y-1">
+                <div className="font-semibold flex items-center gap-1.5">
+                  <Lock className="w-3 h-3" /> Tools (fixed)
+                </div>
+                {template.slots.map((s) => (
+                  <div key={s.id}>
+                    {s.label}: <span className="font-semibold">{chosen(s.id)?.label ?? "none"}</span>
+                    {chosen(s.id)?.roles && <span className="text-[var(--text-muted)]"> → {chosen(s.id)!.roles!.join(", ")}</span>}
+                  </div>
+                ))}
+              </div>
+              <div className="rounded-xl border border-[var(--border)] p-3 space-y-1">
+                <div className="font-semibold">Agents</div>
+                {body.agents.map((a) => (
+                  <div key={a.role}>
+                    <span className="font-mono text-[var(--accent)]">{a.role}</span> {roleTitle(a.role)}
+                    {a.owner && <span className="text-[var(--text-muted)]"> · {a.owner}</span>}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {error && <div className="rounded-lg border border-red-400/60 bg-red-500/10 px-3 py-2 text-xs text-red-600">{error}</div>}
+        </div>
+
+        <div className="flex items-center justify-between gap-3 px-5 py-3 border-t border-[var(--border)]">
+          <button
+            onClick={() => setStep((s) => s - 1)}
+            disabled={step === 0}
+            className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] px-3 py-1.5 text-xs font-semibold disabled:opacity-40 cursor-pointer"
+          >
+            <ChevronLeft className="w-3.5 h-3.5" /> Back
+          </button>
+          <span className="text-[11px] text-[var(--text-muted)] truncate">{blocker}</span>
+          {step < STEPS.length - 1 ? (
+            <button
+              onClick={() => setStep((s) => s + 1)}
+              disabled={!!blocker}
+              className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent)] text-white px-3 py-1.5 text-xs font-semibold disabled:opacity-40 cursor-pointer"
+            >
+              Next <ChevronRight className="w-3.5 h-3.5" />
+            </button>
+          ) : (
+            <button
+              onClick={create}
+              disabled={busy}
+              className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent)] text-white px-3 py-1.5 text-xs font-semibold disabled:opacity-40 cursor-pointer"
+            >
+              <Check className="w-3.5 h-3.5" /> {busy ? "Creating…" : "Create project"}
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

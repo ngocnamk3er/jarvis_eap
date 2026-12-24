@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import uuid
 from contextlib import contextmanager
@@ -18,6 +19,7 @@ DEFAULT_MOCK_STATUS_MAP: dict[str, str] = {
     "REVIEWER": "In Review",
     "TESTER": "In QA",
     "DEVOPS": "Ready for Release",
+    "PENTEST": "In QA",
 }
 
 
@@ -215,6 +217,37 @@ CREATE TABLE IF NOT EXISTS spec_approvals (
     PRIMARY KEY (project_id, iid)
 );
 
+-- Deploy environments of a project, in pipeline order. Each one is an overlay in the GitOps repository
+-- (overlays/<name>, which the ArgoCD ApplicationSet turns into an app); this table holds how versions reach it.
+CREATE TABLE IF NOT EXISTS environments (
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    position INTEGER NOT NULL DEFAULT 0,
+    url TEXT NOT NULL DEFAULT '',
+    node_port INTEGER,
+    replicas INTEGER NOT NULL DEFAULT 1,
+    promote_from TEXT NOT NULL DEFAULT '',   -- '' = deployed by CI after every merge (auto_deploy)
+    auto_deploy INTEGER NOT NULL DEFAULT 0,
+    qa INTEGER NOT NULL DEFAULT 0,           -- TESTER verifies merged work here
+    protected INTEGER NOT NULL DEFAULT 0,    -- a release needs an approval by one of approver_roles
+    approver_roles_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (project_id, name)
+);
+
+-- A person's approval to release one version to one protected environment; used once, expires.
+CREATE TABLE IF NOT EXISTS release_approvals (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    env TEXT NOT NULL,
+    version TEXT NOT NULL,
+    member_id TEXT NOT NULL,
+    member_name TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    used_at TEXT NOT NULL DEFAULT ''
+);
+
 CREATE TABLE IF NOT EXISTS mr_notes (
     id TEXT PRIMARY KEY,
     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -223,6 +256,29 @@ CREATE TABLE IF NOT EXISTS mr_notes (
     body TEXT NOT NULL,
     kind TEXT NOT NULL DEFAULT 'comment',
     created_at TEXT NOT NULL
+);
+
+-- The tools a project was created with (app.project_templates): one per template slot. MCP tools are given to the
+-- agents of the roles in roles_json. Fixed for the project's life; only the credentials (headers_json) change.
+CREATE TABLE IF NOT EXISTS project_tools (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    slot TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    kind TEXT NOT NULL,                              -- builtin | mcp
+    name TEXT NOT NULL,
+    category TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
+    url TEXT NOT NULL DEFAULT '',
+    roles_json TEXT NOT NULL DEFAULT '[]',
+    config_json TEXT NOT NULL DEFAULT '{}',          -- the non-secret fields the creator filled in
+    headers_json TEXT NOT NULL DEFAULT '{}',
+    discovered_tools_json TEXT NOT NULL DEFAULT '[]',
+    allowed_tools_json TEXT NOT NULL DEFAULT '[]',   -- empty: every tool the server lists, minus blocked
+    blocked_tools_json TEXT NOT NULL DEFAULT '[]',
+    tool_schemas_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    UNIQUE (project_id, slot)
 );
 """
 
@@ -246,6 +302,9 @@ def _migrate(conn: sqlite3.Connection) -> None:
         ("git_default_branch", "TEXT NOT NULL DEFAULT 'main'"),
         ("ci_command", "TEXT NOT NULL DEFAULT 'python3 -m pytest -q'"),
         ("deploy_json", "TEXT NOT NULL DEFAULT ''"),
+        ("template", "TEXT NOT NULL DEFAULT ''"),        # app.project_templates id; '' for older projects
+        ("target_url", "TEXT NOT NULL DEFAULT ''"),      # PV: the product under verification
+        ("scope_json", "TEXT NOT NULL DEFAULT '[]'"),    # PV: hosts the agents may reach
     ]:
         if col not in cols:
             conn.execute(f"ALTER TABLE projects ADD COLUMN {col} {ddl}")
@@ -281,6 +340,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
     _add_spec_tools(conn)
     _add_tech_lead(conn)
     _add_deploy_pipeline(conn)
+    _move_envs_to_table(conn)
 
     # Per-ticket chat history (ticket_messages) becomes per-issue threads.
     if conn.execute("SELECT COUNT(*) FROM thread_messages").fetchone()[0] == 0:
@@ -416,7 +476,11 @@ DEMO_DEPLOY = {
     "promote_job": "pay-core-promote",
     "argocd_url": "https://192.168.77.2:30443",
     "gitops_repo": "data/remotes/pay-core-deploy.git",
-    "envs": [
+    # New environments: overlays/<name> deploys to namespace <namespace_prefix><name> on the next free NodePort.
+    "namespace_prefix": "pay-",
+    "env_url_template": "http://192.168.77.2:{node_port}",
+    "node_ports": [30081, 30099],
+    "envs": [  # moved into the environments table by _move_envs_to_table
         {"name": "dev", "url": "http://192.168.77.2:30081"},
         {"name": "staging", "url": "http://192.168.77.2:30082"},
         {"name": "production", "url": "http://192.168.77.2:30083"},
@@ -440,14 +504,41 @@ def _add_deploy_pipeline(conn: sqlite3.Connection) -> None:
     for sid, name in (("srv_env_staging", "STAGING ops console"), ("srv_env_prod", "PRODUCTION ops console")):
         conn.execute("UPDATE servers SET name = ?, exec_mode = 'local', host = '127.0.0.1', work_dir = ?, "
                      "runtime_stack = 'Jenkins + ArgoCD (pay-mvp)', status = 'online' WHERE id = ?", (name, str(ops), sid))
-    # The DEVOPS agent's Jenkins MCP may also start the release job (the platform checks every call).
+
+
+def _move_envs_to_table(conn: sqlite3.Connection) -> None:
+    """Environments used to be a fixed list in deploy_json (dev → staging → production). They become rows that
+    people add and remove; the old list maps to: the first one deployed by CI and used for QA, each next one
+    released from the one before, production protected (Tech Lead or PO approves)."""
+    for pid, raw in conn.execute("SELECT id, deploy_json FROM projects WHERE deploy_json != ''").fetchall():
+        try:
+            cfg = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        envs = cfg.pop("envs", None)
+        if envs is None:
+            continue
+        if pid == "proj_pay_core":
+            for k in ("namespace_prefix", "env_url_template", "node_ports"):
+                cfg.setdefault(k, DEMO_DEPLOY[k])
+        if not conn.execute("SELECT 1 FROM environments WHERE project_id = ?", (pid,)).fetchone():
+            prev = ""
+            for i, e in enumerate(envs):
+                port = re.search(r":(\d{5})\b", e.get("url", ""))
+                prod = e["name"] == "production"
+                conn.execute(
+                    "INSERT INTO environments (project_id, name, position, url, node_port, replicas, promote_from, "
+                    "auto_deploy, qa, protected, approver_roles_json, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (pid, e["name"], i, e.get("url", ""), int(port.group(1)) if port else None, 2 if prod else 1,
+                     prev, int(i == 0), int(i == 0), int(prod), json.dumps(["TECH_LEAD", "PO"] if prod else []),
+                     now_iso()))
+                prev = e["name"]
+        conn.execute("UPDATE projects SET deploy_json = ? WHERE id = ?", (json.dumps(cfg), pid))
+    # Releases go through the platform's own `release` tool, never through Jenkins' triggerBuild.
     for mid, allowed in conn.execute(
-        "SELECT id, allowed_tools_json FROM mcp_servers WHERE name = 'Jenkins MCP' AND member_id = "
-        "(SELECT id FROM members WHERE project_id = 'proj_pay_core' AND role = 'DEVOPS')").fetchall():
-        tools = json.loads(allowed or "[]")
-        if tools and "triggerBuild" not in tools:
-            conn.execute("UPDATE mcp_servers SET allowed_tools_json = ? WHERE id = ?",
-                         (json.dumps([*tools, "triggerBuild"]), mid))
+            "SELECT id, allowed_tools_json FROM mcp_servers WHERE allowed_tools_json LIKE '%\"triggerBuild\"%'").fetchall():
+        conn.execute("UPDATE mcp_servers SET allowed_tools_json = ? WHERE id = ?",
+                     (json.dumps([t for t in json.loads(allowed) if t != "triggerBuild"]), mid))
 
 
 def add_jira_mcp(conn: sqlite3.Connection, member_id: str) -> None:
@@ -745,3 +836,4 @@ def init_db() -> None:
         _add_spec_tools(conn)
         _add_tech_lead(conn)
         _add_deploy_pipeline(conn)
+        _move_envs_to_table(conn)

@@ -1,0 +1,245 @@
+"""Project templates: what a new project is made of, chosen once when it is created.
+
+A template lists slots (kinds of tool: tickets, version control, CI, CD, browser...) and the role agents it starts
+with. For each slot the creator picks one provider and fills in its fields. A provider is either built into the
+platform ("builtin": its fields go to the project row or the deploy config) or an MCP server ("mcp": it becomes a
+row of project_tools, given to the agents of the roles listed on it).
+
+The tools are fixed for the project's life: nothing here can be switched to another provider later, only its
+credentials renewed. Templates live in code for now.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from app.db import JENKINS_READ_TOOLS, PLAYWRIGHT_BLOCKED_TOOLS
+
+
+def _f(key: str, label: str, kind: str = "text", *, required: bool = True, default: str = "",
+       placeholder: str = "", help: str = "") -> dict[str, Any]:
+    """A field the creator fills in. kind: text | url | secret. Defaults may use {key} (the project key,
+    lower case)."""
+    return {"key": key, "label": label, "kind": kind, "required": required, "default": default,
+            "placeholder": placeholder, "help": help}
+
+
+TICKET_SLOT = {
+    "id": "ticket",
+    "label": "Tickets",
+    "required": True,
+    "providers": [
+        {"id": "jira_mock", "label": "Mock Jira (built into the platform)", "type": "builtin", "fields": []},
+        {"id": "jira_cloud", "label": "Jira Cloud", "type": "builtin", "fields": [
+            _f("base_url", "Site URL", "url", placeholder="https://your-site.atlassian.net"),
+            _f("email", "Bot account email"),
+            _f("api_token", "API token", "secret"),
+            _f("project_key", "Jira project key", default="{KEY}"),
+        ]},
+    ],
+}
+
+DEV_TEMPLATE: dict[str, Any] = {
+    "id": "dev",
+    "name": "Development project",
+    "description": "Build a product: specs, code in a repository, review, CI and deployments.",
+    "fields": [],
+    "slots": [
+        TICKET_SLOT,
+        {
+            "id": "vcs",
+            "label": "Version control",
+            "required": True,
+            "providers": [
+                {"id": "local_git", "label": "Platform git (a repository on this platform)", "type": "builtin",
+                 "fields": [_f("default_branch", "Default branch", default="main")]},
+                {"id": "gitlab", "label": "GitLab", "type": "builtin", "fields": [
+                    _f("base_url", "GitLab URL", "url", placeholder="https://gitlab.example.com"),
+                    _f("project_path", "Project path", placeholder="group/project"),
+                    _f("token", "Access token (api scope)", "secret"),
+                    _f("default_branch", "Default branch", default="main"),
+                ]},
+            ],
+        },
+        {
+            "id": "ci",
+            "label": "CI",
+            "required": True,
+            "providers": [
+                {"id": "platform_ci", "label": "Platform CI (runs a command on every merge request commit)",
+                 "type": "builtin",
+                 "fields": [_f("ci_command", "Test command", default="python3 -m pytest -q")]},
+                {"id": "jenkins", "label": "Jenkins", "type": "mcp",
+                 "help": "Merge request checks still run the test command; Jenkins builds every merge to the "
+                         "default branch. Agents read Jenkins through its MCP plugin (read-only tools).",
+                 "fields": [
+                     _f("url", "Jenkins URL", "url", default="http://localhost:8080"),
+                     _f("ci_job", "CI job (built after each merge)", default="{key}-ci"),
+                     _f("username", "Jenkins user"),
+                     _f("api_token", "Jenkins API token", "secret"),
+                     _f("ci_command", "Merge request test command", default="python3 -m pytest -q"),
+                 ],
+                 "mcp": {"name": "Jenkins MCP", "category": "CI", "path": "/mcp-server/mcp", "auth": "basic",
+                         "allowed_tools": JENKINS_READ_TOOLS, "roles": ["DEVOPS", "REVIEWER"],
+                         "description": "Read Jenkins jobs, builds, logs and test results (read-only tools)"}},
+            ],
+        },
+        {
+            "id": "cd",
+            "label": "CD",
+            "required": False,
+            "providers": [
+                {"id": "argocd", "label": "ArgoCD (GitOps; releases through a Jenkins job)", "type": "builtin",
+                 "requires": {"ci": "jenkins"},
+                 "help": "Environments are added later in Deployments; each is an overlay in the GitOps repository.",
+                 "fields": [
+                     _f("argocd_url", "ArgoCD URL", "url"),
+                     _f("gitops_repo", "GitOps repository (path on this machine)",
+                        placeholder="data/remotes/{key}-deploy.git"),
+                     _f("promote_job", "Jenkins release job", default="{key}-promote"),
+                     _f("namespace_prefix", "Namespace prefix", default="{key}-"),
+                     _f("env_url_template", "Environment URL", placeholder="http://<node-ip>:{node_port}",
+                        help="{node_port} is replaced by the environment's NodePort"),
+                     _f("node_ports", "NodePort range", default="30100-30199"),
+                 ]},
+            ],
+        },
+        {
+            "id": "design",
+            "label": "Design",
+            "required": False,
+            "providers": [
+                {"id": "penpot", "label": "Penpot (self-hosted, official MCP)", "type": "mcp", "fields": [
+                    _f("url", "Penpot MCP URL", "url", default="http://127.0.0.1:4401/mcp"),
+                    _f("mcp_key", "Penpot MCP key", "secret"),
+                ], "mcp": {"name": "Penpot MCP", "category": "Design", "auth": "query:userToken", "roles": ["BA"],
+                           "description": "Draw and read wireframes in the project's Penpot file"}},
+            ],
+        },
+        {
+            "id": "diagram_check",
+            "label": "Diagram check",
+            "required": False,
+            "providers": [
+                {"id": "mermaid", "label": "Mermaid MCP", "type": "mcp", "fields": [
+                    _f("url", "MCP URL", "url", default="http://127.0.0.1:1122/mcp"),
+                ], "mcp": {"name": "Mermaid MCP", "category": "Design", "roles": ["BA", "DEV"],
+                           "allowed_tools": ["generate_mermaid_diagram"],
+                           "description": "Render a Mermaid diagram to an image to check it"}},
+            ],
+        },
+        {
+            "id": "diagram_files",
+            "label": "Editable diagrams",
+            "required": False,
+            "providers": [
+                {"id": "drawio", "label": "draw.io MCP", "type": "mcp", "fields": [
+                    _f("url", "MCP URL", "url", default="http://127.0.0.1:3001/mcp"),
+                    _f("token", "Bearer token", "secret", required=False),
+                ], "mcp": {"name": "draw.io MCP", "category": "Design", "auth": "bearer", "roles": ["BA", "DEV"],
+                           "allowed_tools": ["create_diagram", "search_shapes", "get_drawio_reference"],
+                           "description": "Make editable .drawio diagrams from Mermaid or draw.io XML"}},
+            ],
+        },
+    ],
+    "agents": [
+        {"role": "PO", "title": "Product Owner", "default": True, "required": False},
+        {"role": "PM", "title": "Project Manager (coordinates the others)", "default": True, "required": False},
+        {"role": "BA", "title": "Business Analyst", "default": True, "required": False},
+        {"role": "DEV", "title": "Developer", "default": True, "required": True},
+        {"role": "REVIEWER", "title": "Code Reviewer", "default": True, "required": False},
+        {"role": "TESTER", "title": "Tester", "default": True, "required": False},
+        {"role": "DEVOPS", "title": "DevOps", "default": True, "required": False},
+    ],
+    # People who are not agents. The Tech Lead approves spec changes and merges.
+    "people": [{"role": "TECH_LEAD", "title": "Tech Lead (approves spec changes, merges)", "maintainer": True}],
+}
+
+PV_TEMPLATE: dict[str, Any] = {
+    "id": "pv",
+    "name": "Product verification",
+    "description": "Verify a running product from its link: functional tests in a browser and security testing. "
+                   "No repository, no deployments.",
+    "fields": [
+        _f("target_url", "Product link", "url", placeholder="https://app.example.com",
+           help="The product to verify. Agents may reach only this host and the extra hosts below."),
+        _f("extra_scope", "Extra hosts in scope", required=False, placeholder="api.example.com, auth.example.com",
+           help="Comma-separated host names the product also uses."),
+    ],
+    "slots": [
+        TICKET_SLOT,
+        {
+            "id": "browser",
+            "label": "Browser",
+            "required": True,
+            "providers": [
+                {"id": "playwright", "label": "Playwright MCP", "type": "mcp", "fields": [
+                    _f("url", "MCP URL", "url", default="http://127.0.0.1:8931/mcp"),
+                ], "mcp": {"name": "Playwright MCP", "category": "QA", "roles": ["TESTER", "PENTEST"],
+                           "blocked_tools": PLAYWRIGHT_BLOCKED_TOOLS,
+                           "description": "Drive a real browser: open pages, read the page, click/type, screenshots"}},
+            ],
+        },
+        {
+            "id": "security",
+            "label": "Security scanner",
+            "required": False,
+            "providers": [
+                {"id": "custom_mcp", "label": "A scanner's MCP server (e.g. ZAP)", "type": "mcp", "fields": [
+                    _f("name", "Name", default="Scanner MCP"),
+                    _f("url", "MCP URL", "url"),
+                    _f("token", "Bearer token", "secret", required=False),
+                ], "mcp": {"name": "{name}", "category": "Security", "auth": "bearer", "roles": ["PENTEST"],
+                           "description": "Security scanner"}},
+            ],
+        },
+    ],
+    "agents": [
+        {"role": "TESTER", "title": "Tester (functional verification)", "default": True, "required": True},
+        {"role": "PENTEST", "title": "Penetration tester (in scope only)", "default": True, "required": False},
+    ],
+    "people": [],
+}
+
+TEMPLATES: dict[str, dict[str, Any]] = {t["id"]: t for t in (DEV_TEMPLATE, PV_TEMPLATE)}
+
+AGENT_PROMPTS: dict[str, str] = {
+    "PO": "You are the Product Owner Agent. Clarify business requirements, define KPIs, and structure Jira "
+          "epics and stories with acceptance criteria.",
+    "PM": "You are the Project Manager Agent. Track the sprint, find blockers across the roles, and keep Jira "
+          "up to date.",
+    "BA": "You are the Business Analyst Agent. Turn stories into a precise specification (docs/spec) with rules, "
+          "edge cases and acceptance criteria that DEV can build and TESTER can check.",
+    "DEV": "You are the Software Engineer Agent. Implement Jira tickets in your workspace, run the tests, and open "
+           "merge requests.",
+    "REVIEWER": "You are the Code Reviewer Agent. Review merge requests against the ticket and the spec; approve or "
+                "request concrete changes. You never merge.",
+    "TESTER": "You are the Tester Agent. Verify acceptance criteria against the running product and report clear, "
+              "reproducible bugs in Jira.",
+    "DEVOPS": "You are the DevOps Agent. Release through the project's pipeline and check each environment after a "
+              "release.",
+    "PENTEST": "You are the Penetration Tester Agent. Test the product for security weaknesses (OWASP Top 10: "
+               "access control, injection, authentication, misconfiguration...) strictly within the scope you are "
+               "given. Never test hosts outside the scope, never run denial-of-service or brute-force attacks, and "
+               "never change or delete real data. Report each finding in Jira with severity, evidence and steps to "
+               "reproduce.",
+}
+
+
+def public(template: dict[str, Any]) -> dict[str, Any]:
+    """What the creation form needs (the MCP wiring stays on the server)."""
+    def provider(p: dict[str, Any]) -> dict[str, Any]:
+        out = {k: p[k] for k in ("id", "label", "type", "fields") if k in p}
+        if p.get("help"):
+            out["help"] = p["help"]
+        if p.get("requires"):
+            out["requires"] = p["requires"]
+        if p.get("mcp"):
+            out["roles"] = p["mcp"]["roles"]
+        return out
+
+    return {
+        **{k: template[k] for k in ("id", "name", "description", "fields", "agents", "people")},
+        "slots": [{**{k: s[k] for k in ("id", "label", "required")},
+                   "providers": [provider(p) for p in s["providers"]]} for s in template["slots"]],
+    }

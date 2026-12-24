@@ -63,6 +63,18 @@ def update_agent(agent_id: str, body: AgentConfigUpdate):
         return dict(row)
 
 
+def _refuse_if_fixed(conn, *, member_id: str = "", mcp_id: str = "") -> None:
+    """A project made from a template keeps the tools it was created with (Project tools); its members do not add,
+    remove or repoint MCP servers of their own."""
+    row = conn.execute(
+        "SELECT p.template FROM projects p JOIN members m ON m.project_id = p.id "
+        "LEFT JOIN mcp_servers s ON s.member_id = m.id WHERE m.id = ? OR s.id = ? LIMIT 1",
+        (member_id, mcp_id)).fetchone()
+    if row and row[0]:
+        raise HTTPException(status_code=409, detail="The tools were fixed when this project was created from its "
+                                                    "template: MCP servers cannot be added, removed or changed")
+
+
 @router.get("/mcps", response_model=list[McpServerOut])
 def list_mcps(member_id: str):
     with get_conn() as conn:
@@ -74,6 +86,7 @@ def list_mcps(member_id: str):
 def create_mcp(body: McpServerCreate):
     mid = new_id("mcp")
     with get_conn() as conn:
+        _refuse_if_fixed(conn, member_id=body.member_id)
         conn.execute(
             """INSERT INTO mcp_servers (
                 id, member_id, name, category, transport, url, description, enabled, headers_json, discovered_tools_json,
@@ -98,6 +111,8 @@ def create_mcp(body: McpServerCreate):
 
 @router.patch("/mcps/{mcp_id}", response_model=McpServerOut)
 def update_mcp(mcp_id: str, body: McpServerUpdate):
+    with get_conn() as conn:
+        _refuse_if_fixed(conn, mcp_id=mcp_id)
     updates: dict = {}
     if body.name is not None:
         updates["name"] = body.name
@@ -147,6 +162,7 @@ def update_mcp(mcp_id: str, body: McpServerUpdate):
 @router.delete("/mcps/{mcp_id}")
 def delete_mcp(mcp_id: str):
     with get_conn() as conn:
+        _refuse_if_fixed(conn, mcp_id=mcp_id)
         cur = conn.execute("DELETE FROM mcp_servers WHERE id = ?", (mcp_id,))
         if cur.rowcount == 0:
             raise HTTPException(status_code=404, detail="MCP server not found")

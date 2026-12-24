@@ -1,5 +1,5 @@
-export type RoleType = "PO" | "PM" | "BA" | "DEV" | "REVIEWER" | "TESTER" | "DEVOPS" | "TECH_LEAD";
-export type GitMode = "local" | "gitlab";
+export type RoleType = "PO" | "PM" | "BA" | "DEV" | "REVIEWER" | "TESTER" | "DEVOPS" | "PENTEST" | "TECH_LEAD";
+export type GitMode = "local" | "gitlab" | "none";
 export type JiraMode = "mock" | "cloud" | "server";
 export const PROJECT_THREAD = "_project";
 export type ExecMode = "local" | "ssh" | "docker" | "sandbox";
@@ -13,6 +13,75 @@ export interface Project {
   jira_mode: JiraMode;
   jira_project_key: string;
   git_mode: GitMode;
+  template: string; // "" for projects made before templates
+  target_url: string; // product verification: the product under test
+  scope: string[]; // product verification: the hosts agents may reach
+}
+
+export interface TemplateField {
+  key: string;
+  label: string;
+  kind: "text" | "url" | "secret";
+  required: boolean;
+  default: string; // may contain {key} / {KEY}: the project key
+  placeholder: string;
+  help: string;
+}
+
+export interface TemplateProvider {
+  id: string;
+  label: string;
+  type: "builtin" | "mcp";
+  fields: TemplateField[];
+  help?: string;
+  requires?: Record<string, string>; // slot id -> provider id that must be chosen there
+  roles?: RoleType[]; // MCP tools: the agents that get it
+}
+
+export interface TemplateSlot {
+  id: string;
+  label: string;
+  required: boolean;
+  providers: TemplateProvider[];
+}
+
+export interface ProjectTemplate {
+  id: string;
+  name: string;
+  description: string;
+  fields: TemplateField[];
+  slots: TemplateSlot[];
+  agents: { role: RoleType; title: string; default: boolean; required: boolean }[];
+  people: { role: RoleType; title: string; maintainer?: boolean }[];
+}
+
+export interface ProjectFromTemplate {
+  template: string;
+  name: string;
+  key: string;
+  description: string;
+  workspace: "local" | "sandbox";
+  fields: Record<string, string>;
+  slots: Record<string, { provider: string; values: Record<string, string> }>;
+  agents: { role: RoleType; owner: string; email: string }[];
+  people: Record<string, { name: string; email: string }>;
+}
+
+export interface ProjectTool {
+  id: string;
+  slot: string;
+  provider: string;
+  kind: "builtin" | "mcp";
+  name: string;
+  category: string;
+  description: string;
+  url: string;
+  roles: RoleType[];
+  config: Record<string, string>;
+  has_credentials: boolean;
+  discovered_tools: string[];
+  allowed_tools: string[];
+  blocked_tools: string[];
 }
 
 export interface Member {
@@ -94,11 +163,35 @@ export interface SpecTree {
   files: string[];
 }
 
-export interface DeployEnv {
+export interface ReleaseApproval {
+  id: string;
+  env: string;
+  version: string;
+  member_id: string;
+  member_name: string;
+  created_at: string;
+  expires_at: string;
+}
+
+export interface EnvSettings {
+  promote_from: string; // "" = deployed by CI after every merge
+  auto_deploy: boolean;
+  qa: boolean;
+  protected: boolean;
+  approver_roles: RoleType[];
+  replicas: number;
+}
+
+export interface DeployEnv extends EnvSettings {
   name: string;
   url: string;
+  node_port: number | null;
+  position: number;
   ok: boolean;
-  version: string;
+  version: string; // what /health says it runs
+  target_version: string; // what Git asks it to run
+  ready_version: string; // the source's version, when it differs: waiting to be released
+  approval: ReleaseApproval | null;
   detail: string;
 }
 
@@ -118,6 +211,7 @@ export interface DeployStatus {
   argocd_url?: string;
   ci_job?: string;
   promote_job?: string;
+  manager_roles?: RoleType[];
   envs: DeployEnv[];
   builds: DeployBuild[];
 }
@@ -246,6 +340,19 @@ export const api = {
   listProjects: () => req<Project[]>("/api/projects"),
   createProject: (body: { name: string; key: string; description: string }) =>
     req<Project>("/api/projects", { method: "POST", body: JSON.stringify(body) }),
+  listTemplates: () => req<ProjectTemplate[]>("/api/projects/templates"),
+  createFromTemplate: (body: ProjectFromTemplate) =>
+    req<Project>("/api/projects/from-template", { method: "POST", body: JSON.stringify(body) }),
+  listProjectTools: (projectId: string) => req<ProjectTool[]>(`/api/projects/${projectId}/tools`),
+  setToolCredentials: (projectId: string, toolId: string, values: Record<string, string>) =>
+    req<ProjectTool>(`/api/projects/${projectId}/tools/${toolId}/credentials`, {
+      method: "PUT",
+      body: JSON.stringify({ values }),
+    }),
+  discoverTool: (projectId: string, toolId: string) =>
+    req<{ ok: boolean; tools: string[]; detail: string }>(`/api/projects/${projectId}/tools/${toolId}/discover`, {
+      method: "POST",
+    }),
 
   listMembers: (projectId: string) => req<Member[]>(`/api/projects/${projectId}/members`),
   addMember: (projectId: string, body: { name: string; email: string; role: RoleType }) =>
@@ -332,6 +439,25 @@ export const api = {
       `/api/projects/${projectId}/spec/file?path=${encodeURIComponent(path)}&ref=${encodeURIComponent(ref)}`,
     ),
   getDeploy: (projectId: string) => req<DeployStatus>(`/api/projects/${projectId}/deploy`),
+  addEnvironment: (projectId: string, memberId: string, body: Partial<EnvSettings> & { name: string }) =>
+    req<{ environment: DeployEnv; gitops_commit: string; version: string }>(
+      `/api/projects/${projectId}/deploy/environments`,
+      { method: "POST", body: JSON.stringify({ ...body, member_id: memberId }) }),
+  updateEnvironment: (projectId: string, memberId: string, name: string, body: Partial<EnvSettings>) =>
+    req<{ environment: DeployEnv; gitops_commit: string }>(
+      `/api/projects/${projectId}/deploy/environments/${encodeURIComponent(name)}`,
+      { method: "PATCH", body: JSON.stringify({ ...body, member_id: memberId }) }),
+  removeEnvironment: (projectId: string, memberId: string, name: string) =>
+    req<{ removed: string; gitops_commit: string }>(
+      `/api/projects/${projectId}/deploy/environments/${encodeURIComponent(name)}?member_id=${encodeURIComponent(memberId)}`,
+      { method: "DELETE" }),
+  approveRelease: (projectId: string, memberId: string, name: string) =>
+    req<ReleaseApproval>(`/api/projects/${projectId}/deploy/environments/${encodeURIComponent(name)}/approve`,
+      { method: "POST", body: JSON.stringify({ member_id: memberId }) }),
+  revokeApproval: (projectId: string, memberId: string, name: string) =>
+    req<{ revoked: string }>(
+      `/api/projects/${projectId}/deploy/environments/${encodeURIComponent(name)}/approve?member_id=${encodeURIComponent(memberId)}`,
+      { method: "DELETE" }),
   updateCode: (projectId: string, body: Partial<Omit<CodeConfig, "has_token" | "remote_url" | "web_url">> & { git_token?: string }) =>
     req<CodeConfig>(`/api/projects/${projectId}/code`, { method: "PUT", body: JSON.stringify(body) }),
   testCode: (projectId: string) =>

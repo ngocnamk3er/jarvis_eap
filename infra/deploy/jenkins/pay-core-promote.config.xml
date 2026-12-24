@@ -1,13 +1,18 @@
 <?xml version='1.1' encoding='UTF-8'?>
 <flow-definition plugin="workflow-job">
-  <description>jarvis-platform-mvp: release the refunds service dev -&gt; staging or staging -&gt; production via GitOps. Started by the DEVOPS agent after a human approves.</description>
+  <description>jarvis-platform-mvp: release one environment from another (FROM -&gt; TO) via GitOps. Started by the platform when the DEVOPS agent asks for a release the environment's rules allow.</description>
   <keepDependencies>false</keepDependencies>
-  <properties><hudson.model.ParametersDefinitionProperty><parameterDefinitions><hudson.model.ChoiceParameterDefinition><name>TARGET</name><description>Environment to release to</description><choices class="java.util.Arrays$ArrayList"><a class="string-array"><string>staging</string><string>production</string></a></choices></hudson.model.ChoiceParameterDefinition></parameterDefinitions></hudson.model.ParametersDefinitionProperty></properties>
+  <properties><hudson.model.ParametersDefinitionProperty><parameterDefinitions><hudson.model.StringParameterDefinition><name>FROM</name><description>Environment whose version is released</description><defaultValue></defaultValue><trim>true</trim></hudson.model.StringParameterDefinition><hudson.model.StringParameterDefinition><name>TO</name><description>Environment to release to</description><defaultValue></defaultValue><trim>true</trim></hudson.model.StringParameterDefinition><hudson.model.StringParameterDefinition><name>TAG</name><description>Version (image tag) to release; must be what FROM runs in Git (empty: whatever FROM runs)</description><defaultValue></defaultValue><trim>true</trim></hudson.model.StringParameterDefinition></parameterDefinitions></hudson.model.ParametersDefinitionProperty></properties>
   <definition class="org.jenkinsci.plugins.workflow.cps.CpsFlowDefinition" plugin="workflow-cps">
-    <script>// pay-core-promote: dev -&gt; staging, or staging -&gt; production. Started by the DEVOPS agent after a human approves.
+    <script>// pay-core-promote: release one environment from another (FROM -&gt; TO) through GitOps. The platform starts it when the
+// DEVOPS agent asks for a release that the environment&#x27;s rules allow (protected ones need a person&#x27;s approval).
 pipeline {
   agent any
-  parameters { choice(name: &#x27;TARGET&#x27;, choices: [&#x27;staging&#x27;, &#x27;production&#x27;], description: &#x27;Environment to release to&#x27;) }
+  parameters {
+    string(name: &#x27;FROM&#x27;, defaultValue: &#x27;&#x27;, description: &#x27;Environment whose version is released&#x27;)
+    string(name: &#x27;TO&#x27;, defaultValue: &#x27;&#x27;, description: &#x27;Environment to release to&#x27;)
+    string(name: &#x27;TAG&#x27;, defaultValue: &#x27;&#x27;, description: &#x27;Version (image tag) to release; must be what FROM runs in Git (empty: whatever FROM runs)&#x27;)
+  }
   options { disableConcurrentBuilds(); buildDiscarder(logRotator(numToKeepStr: &#x27;30&#x27;)) }
   environment {
     DEPLOY_REPO = &#x27;/home/ngocnamk3er/workspace/jarvis-all/jarvis-platform-mvp/backend/data/remotes/pay-core-deploy.git&#x27;
@@ -17,13 +22,20 @@ pipeline {
   stages {
     stage(&#x27;Promote (GitOps)&#x27;) {
       steps {
-        script { currentBuild.displayName = &quot;#${env.BUILD_NUMBER} -&gt; ${params.TARGET}&quot; }
+        script { currentBuild.displayName = &quot;#${env.BUILD_NUMBER} ${params.FROM} -&gt; ${params.TO}&quot; }
         sh &#x27;&#x27;&#x27;
-          case &quot;$TARGET&quot; in staging) FROM=dev;; production) FROM=staging;; *) echo &quot;bad TARGET&quot;; exit 1;; esac
+          for v in &quot;$FROM&quot; &quot;$TO&quot;; do
+            case &quot;$v&quot; in *[!a-z0-9-]*|&quot;&quot;) echo &quot;bad environment name: &#x27;$v&#x27;&quot;; exit 1;; esac
+          done
+          [ &quot;$FROM&quot; != &quot;$TO&quot; ] || { echo &quot;FROM and TO are the same&quot;; exit 1; }
           RUN=&quot;docker run --rm -v $DEPLOY_REPO:/deploy.git -v $CI_SCRIPTS:/ci:ro --user $(id -u):$(id -g) -e HOME=/tmp $TOOLS&quot;
-          TAG=$($RUN sh /ci/get-tag.sh &quot;$FROM&quot;)
-          echo &quot;Promoting $TAG: $FROM -&gt; $TARGET&quot;
-          $RUN sh /ci/set-tag.sh &quot;$TARGET&quot; &quot;$TAG&quot; &quot;release: promote $TAG from $FROM to $TARGET (build $BUILD_NUMBER)&quot;
+          CURRENT=$($RUN sh /ci/get-tag.sh &quot;$FROM&quot;)
+          [ -n &quot;$CURRENT&quot; ] || { echo &quot;$FROM has no version in Git&quot;; exit 1; }
+          if [ -n &quot;$TAG&quot; ] &amp;&amp; [ &quot;$TAG&quot; != &quot;$CURRENT&quot; ]; then
+            echo &quot;$FROM now runs $CURRENT, not $TAG: refusing (approve the new version first)&quot;; exit 1
+          fi
+          echo &quot;Promoting $CURRENT: $FROM -&gt; $TO&quot;
+          $RUN sh /ci/set-tag.sh &quot;$TO&quot; &quot;$CURRENT&quot; &quot;release: promote $CURRENT from $FROM to $TO (build $BUILD_NUMBER)&quot;
         &#x27;&#x27;&#x27;
       }
     }

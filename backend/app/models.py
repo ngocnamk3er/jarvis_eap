@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any, Literal
 from pydantic import BaseModel, Field
 
-RoleType = Literal["PO", "PM", "BA", "DEV", "REVIEWER", "TESTER", "DEVOPS", "TECH_LEAD"]  # TECH_LEAD: a person, no agent
+RoleType = Literal["PO", "PM", "BA", "DEV", "REVIEWER", "TESTER", "DEVOPS", "PENTEST", "TECH_LEAD"]  # TECH_LEAD: a person, no agent
 ServerScope = Literal["project_env", "personal"]
 EnvTier = Literal["dev", "test", "staging", "production", "personal"]
 ExecMode = Literal["local", "ssh", "docker", "sandbox"]
@@ -24,6 +24,25 @@ class ProjectOut(BaseModel):
     jira_mode: str = "mock"
     jira_project_key: str = ""
     git_mode: str = "local"
+    template: str = ""  # app.project_templates id; '' for projects made before templates
+    target_url: str = ""  # PV: the product under verification
+    scope: list[str] = []  # PV: hosts the agents may reach
+
+
+class ProjectFromTemplate(BaseModel):
+    template: str
+    name: str
+    key: str
+    description: str = ""
+    workspace: Literal["local", "sandbox"] = "local"
+    fields: dict[str, str] = {}
+    slots: dict[str, dict[str, Any]] = {}  # slot id -> {"provider": id, "values": {field: value}}
+    agents: list[dict[str, str]] = []  # [{"role", "owner", "email"}]
+    people: dict[str, dict[str, str]] = {}  # role -> {"name", "email"}
+
+
+class ToolCredentials(BaseModel):
+    values: dict[str, str]
 
 
 class MemberCreate(BaseModel):

@@ -33,8 +33,11 @@ mkdir -p "$WORK/snap/data" "$WORK/push"
 # 1. snapshot
 tar -C "$DATA" --exclude=.venv --exclude=node_modules --exclude=__pycache__ --exclude=.pytest_cache \
     --exclude=./platform.db --exclude=./platform.db-journal --exclude=./platform.db-wal --exclude=./platform.db-shm \
+    --exclude=./checkpoints.sqlite --exclude=./checkpoints.sqlite-wal --exclude=./checkpoints.sqlite-shm \
     -cf - . | tar -C "$WORK/snap/data" -xf -
 sqlite3 "$DATA/platform.db" ".backup '$WORK/snap/data/platform.db'"
+# agent conversations (LangGraph checkpoints), written live in WAL mode
+[ ! -f "$DATA/checkpoints.sqlite" ] || sqlite3 "$DATA/checkpoints.sqlite" ".backup '$WORK/snap/data/checkpoints.sqlite'"
 
 # 2. archive + encrypt
 tar -C "$WORK/snap" -czf "$WORK/data.tar.gz" data

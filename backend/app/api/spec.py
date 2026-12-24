@@ -16,9 +16,16 @@ SPEC_DIR = "docs/spec"
 MAX_FILE = 400_000
 
 
+def _host(project_id: str):
+    try:
+        return code_host_for(_load_project(project_id))
+    except CodeHostError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
 @router.get("")
 async def spec_tree(project_id: str, ref: str = "") -> dict[str, Any]:
-    host = code_host_for(_load_project(project_id))
+    host = _host(project_id)
     ref = ref or host.default_branch
     refs: list[dict[str, Any]] = [{"name": host.default_branch, "label": host.default_branch, "iid": None}]
     try:
@@ -34,7 +41,7 @@ async def spec_tree(project_id: str, ref: str = "") -> dict[str, Any]:
 async def spec_file(project_id: str, path: str, ref: str = "") -> dict[str, Any]:
     if not path.startswith(SPEC_DIR + "/") or ".." in path.split("/"):
         raise HTTPException(status_code=400, detail=f"Only files under {SPEC_DIR}/ are shown here")
-    host = code_host_for(_load_project(project_id))
+    host = _host(project_id)
     try:
         content = await host.read_file(path, ref or host.default_branch, limit=MAX_FILE)
     except CodeHostError as exc:

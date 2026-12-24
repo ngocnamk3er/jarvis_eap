@@ -1,23 +1,33 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { Plus, Plug, Puzzle, Save, Trash2 } from "lucide-react";
+import { Lock, Plus, Plug, Puzzle, Save, Trash2 } from "lucide-react";
 import {
   api,
   type AgentConfig,
   type McpServer,
   type Member,
+  type Project,
+  type ProjectTemplate,
+  type ProjectTool,
   type ServerItem,
 } from "@/lib/api";
 
 interface Props {
+  project: Project;
   activeMember: Member;
   agentConfig: AgentConfig | undefined;
   servers: ServerItem[];
   onAgentSaved: () => Promise<void>;
 }
 
-export function AgentStudio({ activeMember, agentConfig, servers, onAgentSaved }: Props) {
+export function AgentStudio({ project, activeMember, agentConfig, servers, onAgentSaved }: Props) {
+  // A project made from a template keeps the tools it was created with: no MCP is added, removed or repointed.
+  const fixed = !!project.template;
+  const [tools, setTools] = useState<ProjectTool[]>([]);
+  const [template, setTemplate] = useState<ProjectTemplate | undefined>();
+  const [toolSecret, setToolSecret] = useState<Record<string, Record<string, string>>>({});
+  const [toolMsg, setToolMsg] = useState<Record<string, string>>({});
   const [displayName, setDisplayName] = useState(agentConfig?.display_name || "");
   const [model, setModel] = useState(agentConfig?.model || "deepseek/deepseek-v4-flash");
   const [prompt, setPrompt] = useState(agentConfig?.system_prompt || "");
@@ -53,6 +63,41 @@ export function AgentStudio({ activeMember, agentConfig, servers, onAgentSaved }
     loadMcps().catch(console.error);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeMember.id]);
+
+  async function loadTools() {
+    if (!fixed) return;
+    const [ts, tpls] = await Promise.all([api.listProjectTools(project.id), api.listTemplates()]);
+    setTools(ts);
+    setTemplate(tpls.find((t) => t.id === project.template));
+  }
+
+  useEffect(() => {
+    loadTools().catch(console.error);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [project.id, project.template]);
+
+  /** The credential fields of a tool's provider (the rest of the tool is fixed). */
+  function secretFields(t: ProjectTool) {
+    const provider = template?.slots.find((s) => s.id === t.slot)?.providers.find((p) => p.id === t.provider);
+    return provider?.fields.filter((f) => f.kind === "secret") ?? [];
+  }
+
+  async function handleRenew(t: ProjectTool) {
+    try {
+      await api.setToolCredentials(project.id, t.id, toolSecret[t.id] || {});
+      setToolSecret((p) => ({ ...p, [t.id]: {} }));
+      setToolMsg((p) => ({ ...p, [t.id]: "Credentials saved on the server." }));
+      await loadTools();
+    } catch (e) {
+      setToolMsg((p) => ({ ...p, [t.id]: String(e).replace(/^Error: /, "") }));
+    }
+  }
+
+  async function handleDiscoverTool(t: ProjectTool) {
+    const res = await api.discoverTool(project.id, t.id);
+    setToolMsg((p) => ({ ...p, [t.id]: res.detail }));
+    await loadTools();
+  }
 
   async function handleSaveAgent() {
     if (!agentConfig) return;
@@ -204,15 +249,80 @@ export function AgentStudio({ activeMember, agentConfig, servers, onAgentSaved }
             <h3 className="font-bold text-sm">
               Configured MCP Tools ({mcps.filter((m) => m.enabled).length}/{mcps.length} enabled)
             </h3>
-            <button
+            {!fixed && <button
               onClick={() => setShowAddMcp((v) => !v)}
               className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-semibold hover:border-[var(--accent)] cursor-pointer"
             >
               <Plus className="w-3.5 h-3.5" /> Add Custom MCP
-            </button>
+            </button>}
           </div>
 
-          {showAddMcp && (
+          {fixed && (
+            <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4 space-y-3">
+              <div className="flex items-center gap-1.5 font-bold text-xs">
+                <Lock className="w-3.5 h-3.5" /> Project tools (fixed when the project was created)
+              </div>
+              {tools.map((t) => {
+                const mine = t.kind === "mcp" && t.roles.includes(activeMember.role);
+                const secrets = secretFields(t);
+                return (
+                  <div key={t.id} className={`rounded-lg border p-3 space-y-1.5 ${mine ? "border-blue-400/60" : "border-[var(--border)] opacity-80"}`}>
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="text-xs">
+                        <span className="text-[var(--text-muted)] uppercase text-[10px] font-bold mr-1.5">{t.slot}</span>
+                        <span className="font-semibold">{t.name}</span>
+                        {t.kind === "mcp" && (
+                          <span className="text-[var(--text-muted)]"> · MCP for {t.roles.join(", ")}{mine ? " (this agent)" : ""}</span>
+                        )}
+                      </div>
+                      {t.kind === "mcp" && (
+                        <button
+                          onClick={() => handleDiscoverTool(t)}
+                          className="inline-flex items-center gap-1 rounded-md border border-[var(--border)] bg-[var(--bg)] px-2 py-1 text-[11px] font-semibold hover:border-[var(--accent)] cursor-pointer"
+                        >
+                          <Plug className="w-3 h-3" /> Ping
+                        </button>
+                      )}
+                    </div>
+                    {t.url && <div className="text-[11px] font-mono text-[var(--text-muted)] break-all">{t.url}</div>}
+                    {t.kind === "mcp" && (
+                      <div className="text-[11px] text-[var(--text-muted)]">
+                        {t.discovered_tools.length
+                          ? `${t.discovered_tools.filter((n) => !t.blocked_tools.includes(n) && (!t.allowed_tools.length || t.allowed_tools.includes(n))).length} tools available`
+                          : "Tools not listed yet: Ping it once the server is up."}
+                        {t.blocked_tools.length > 0 && ` · blocked: ${t.blocked_tools.join(", ")}`}
+                      </div>
+                    )}
+                    {t.kind === "mcp" && secrets.length > 0 && (
+                      <div className="flex gap-1.5 items-center">
+                        {secrets.map((f) => (
+                          <input
+                            key={f.key}
+                            type="password"
+                            autoComplete="off"
+                            value={toolSecret[t.id]?.[f.key] ?? ""}
+                            onChange={(e) => setToolSecret((p) => ({ ...p, [t.id]: { ...(p[t.id] || {}), [f.key]: e.target.value } }))}
+                            placeholder={`${f.label}${t.has_credentials ? " (saved; type to replace)" : ""}`}
+                            className="flex-1 rounded-md border border-[var(--border)] bg-[var(--bg)] px-2 py-1 text-[11px] font-mono"
+                          />
+                        ))}
+                        <button
+                          onClick={() => handleRenew(t)}
+                          className="rounded-md border border-[var(--border)] bg-[var(--bg)] px-2 py-1 text-[11px] font-semibold hover:border-[var(--accent)] cursor-pointer"
+                        >
+                          Save
+                        </button>
+                      </div>
+                    )}
+                    {toolMsg[t.id] && <div className="text-[11px] text-[var(--text-muted)]">{toolMsg[t.id]}</div>}
+                  </div>
+                );
+              })}
+              {tools.length === 0 && <div className="text-xs text-[var(--text-muted)]">No tools.</div>}
+            </div>
+          )}
+
+          {!fixed && showAddMcp && (
             <form
               onSubmit={handleAddMcp}
               className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4 grid grid-cols-1 md:grid-cols-2 gap-3"
@@ -271,7 +381,7 @@ export function AgentStudio({ activeMember, agentConfig, servers, onAgentSaved }
                     </div>
                     <p className="text-xs text-[var(--text-muted)] mt-0.5">{m.description}</p>
                   </div>
-                  <div className="flex items-center gap-1.5">
+                  {!fixed && <div className="flex items-center gap-1.5">
                     <button
                       onClick={() => handleToggleMcp(m)}
                       className={`px-2.5 py-1 rounded-full text-[11px] font-bold cursor-pointer ${
@@ -289,13 +399,14 @@ export function AgentStudio({ activeMember, agentConfig, servers, onAgentSaved }
                     >
                       <Trash2 className="w-3.5 h-3.5" />
                     </button>
-                  </div>
+                  </div>}
                 </div>
 
                 <div className="flex gap-1.5">
                   <input
                     defaultValue={m.url}
-                    onBlur={(e) => e.target.value !== m.url && handleUpdateMcpUrl(m, e.target.value)}
+                    readOnly={fixed}
+                    onBlur={(e) => !fixed && e.target.value !== m.url && handleUpdateMcpUrl(m, e.target.value)}
                     placeholder="Optional live MCP URL (http://.../mcp)"
                     className="flex-1 rounded-md border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1 text-[11px] font-mono"
                   />
@@ -308,7 +419,7 @@ export function AgentStudio({ activeMember, agentConfig, servers, onAgentSaved }
                   </button>
                 </div>
 
-                {m.url && (
+                {m.url && !fixed && (
                   <div className="flex gap-1.5 items-center">
                     <select
                       value={authDraft[m.id]?.mode ?? "bearer"}

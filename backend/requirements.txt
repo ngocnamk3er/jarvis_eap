@@ -6,3 +6,11 @@ httpx>=0.28.1
 python-dotenv>=1.0.1
 pytest>=8.3.4
 websockets>=13.0
+# Agent loop: LangChain create_agent on LangGraph, with deepagents middleware (same versions as jarvis-backend)
+langchain==1.4.0
+langchain-core==1.6.2
+langchain-openai==1.6.0
+langgraph==1.2.11
+langgraph-checkpoint==4.2.0
+langgraph-checkpoint-sqlite==3.1.1
+deepagents==0.7.13

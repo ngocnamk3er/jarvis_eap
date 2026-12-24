@@ -51,7 +51,12 @@ def get_code_config(project_id: str):
 @router.put("", response_model=CodeConfigOut)
 def update_code_config(project_id: str, body: CodeConfigUpdate):
     with get_conn() as conn:
-        _project(conn, project_id)
+        current = _project(conn, project_id)
+        if current.get("template") and any(
+                v is not None and str(v).strip().strip("/").rstrip("/") != str(current[k])
+                for k, v in (("git_mode", body.git_mode), ("git_base_url", body.git_base_url),
+                             ("git_project_path", body.git_project_path))):
+            raise HTTPException(status_code=409, detail="The tools were fixed when this project was created from its template: version control cannot be changed")
         updates: dict[str, Any] = {}
         if body.git_mode is not None:
             updates["git_mode"] = body.git_mode

@@ -1,7 +1,10 @@
 // pay-core-ci: after every merge to main (the platform starts it), or by hand.
 pipeline {
   agent any
-  parameters { string(name: 'GIT_SHA', defaultValue: '', description: 'Commit to build (empty: tip of main)') }
+  parameters {
+    string(name: 'GIT_SHA', defaultValue: '', description: 'Commit to build (empty: tip of main)')
+    string(name: 'DEPLOY_ENVS', defaultValue: 'dev', description: 'Comma-separated environments to deploy the build to (the platform passes the ones marked "deployed by CI")')
+  }
   options { disableConcurrentBuilds(); buildDiscarder(logRotator(numToKeepStr: '30')) }
   environment {
     APP_REPO = '/home/ngocnamk3er/workspace/jarvis-all/jarvis-platform-mvp/backend/data/remotes/proj_pay_core.git'
@@ -42,12 +45,15 @@ pipeline {
         '''
       }
     }
-    stage('Deploy to DEV (GitOps)') {
+    stage('Deploy (GitOps)') {
       steps {
         sh '''
           TAG=$(cat TAG)
-          docker run --rm -v "$DEPLOY_REPO:/deploy.git" -v "$CI_SCRIPTS:/ci:ro" --user "$(id -u):$(id -g)" -e HOME=/tmp $TOOLS \
-            sh /ci/set-tag.sh dev "$TAG" "ci: deploy $TAG to dev"
+          for ENV_NAME in $(echo "$DEPLOY_ENVS" | tr ',' ' '); do
+            case "$ENV_NAME" in *[!a-z0-9-]*|"") echo "bad environment name: $ENV_NAME"; exit 1;; esac
+            docker run --rm -v "$DEPLOY_REPO:/deploy.git" -v "$CI_SCRIPTS:/ci:ro" --user "$(id -u):$(id -g)" -e HOME=/tmp $TOOLS \\
+              sh /ci/set-tag.sh "$ENV_NAME" "$TAG" "ci: deploy $TAG to $ENV_NAME"
+          done
         '''
       }
     }

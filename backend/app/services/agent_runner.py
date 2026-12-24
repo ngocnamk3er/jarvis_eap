@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
 
 import httpx
+from langchain_core.messages import BaseMessage, HumanMessage
 
 from app.config import settings
 from app.models import RoleType, ToolCallRecord
@@ -16,8 +17,11 @@ from app.services.code_host import CodeHostError, LocalGit, RestGitLab
 from app.services.executor import run_command_on_server
 from app.services.jira_client import Issue, JiraError, MockJira, RestJira
 from app.services import spec_review, spec_tools
-from app.services.deploy import check_promotion, env_url
+from app.services import deploy as deploy_svc
+from app.services.deploy import describe_pipeline, qa_env
 from app.services.mcp_client import call_mcp_tool, call_mcp_tool_full, mcp_session_scope
+from app.services.project_setup import in_scope
+from app.services.agent_graph import run_graph_turn, thread_id_for
 
 ROLE_MENTION_MAP: dict[str, RoleType] = {
     "@po": "PO",
@@ -30,6 +34,8 @@ ROLE_MENTION_MAP: dict[str, RoleType] = {
     "@qa": "TESTER",
     "@devops": "DEVOPS",
     "@ops": "DEVOPS",
+    "@pentest": "PENTEST",
+    "@security": "PENTEST",
 }
 
 
@@ -72,7 +78,7 @@ def needs_approval(role: str, server: dict[str, Any] | None) -> bool:
     return role == "DEVOPS" or bool(server and server.get("env_tier") in ("staging", "production"))
 
 
-ROLES: tuple[str, ...] = ("PO", "PM", "BA", "DEV", "REVIEWER", "TESTER", "DEVOPS")
+ROLES: tuple[str, ...] = ("PO", "PM", "BA", "DEV", "REVIEWER", "TESTER", "DEVOPS", "PENTEST")
 NO_SHELL_ROLES = {"REVIEWER"}  # reviews through the code host's diff and file APIs, never touches a server
 CODE_TOOLS_BY_ROLE: dict[str, list[str]] = {
     "DEV": ["mr_create", "mr_list", "mr_get", "mr_comment"],
@@ -119,6 +125,24 @@ class TurnContext:
     events: list[dict[str, Any]] = field(default_factory=list)  # e.g. MR reviews, reported in the thread after the turn
     images: list[dict[str, str]] = field(default_factory=list)  # screenshots waiting to be shown to the model
     last_images: list[str] = field(default_factory=list)  # URLs of the last tool call's screenshots, for the UI
+    project_id: str = ""
+    thread_key: str = ""  # with project_id and role, names this role's checkpointed conversation in the thread
+    asked_msg_id: str | None = None  # the thread message this turn answers (given as user_message, not history)
+    target_url: str = ""  # product verification: the product under test
+    scope: list[str] = field(default_factory=list)  # product verification: the only hosts agents may reach
+
+
+URL_RE = re.compile(r"\b(?:https?|wss?|ftp)://[^\s'\"<>()]+", re.I)
+
+
+def out_of_scope(ctx: TurnContext, *texts: str) -> list[str]:
+    """URLs in a command or tool arguments that point outside the project's scope (product verification only).
+
+    A guard for honest mistakes, not a boundary: a command can reach a host without writing its URL. The boundary
+    is the sandbox's egress policy."""
+    if not ctx.scope:
+        return []
+    return [u for t in texts for u in URL_RE.findall(t) if not in_scope(u, ctx.scope)]
 
 
 def _issue_text(issue: Issue) -> str:
@@ -134,7 +158,8 @@ def _issue_text(issue: Issue) -> str:
 
 
 def _openai_tool_specs(enabled_mcps: list[dict[str, Any]], jira_key: str = "", mode: str = "ticket",
-                       role: str = "", has_code: bool = True) -> list[dict[str, Any]]:
+                       role: str = "", has_code: bool = True,
+                       deploy: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     unlisted = [m for m in enabled_mcps if not m.get("tool_schemas")]
     mcp_names = ", ".join(m["name"] for m in unlisted) or "none"
 
@@ -226,11 +251,21 @@ def _openai_tool_specs(enabled_mcps: list[dict[str, Any]], jira_key: str = "", m
     names = ["mr_list", "mr_get"] if mode == "orchestrator" else code_tools_for(role)
     code = [code_specs[n] for n in names] if has_code else []
     shell = [] if role in NO_SHELL_ROLES else [bash]
+    ops: list[dict[str, Any]] = []
+    if role == "DEVOPS" and deploy:
+        ops = [
+            fn("deploy_status", "What each environment runs (from its /health), what Git asks it to run, which "
+               "version waits to be released to it, and whether a protected one has an approval.", {}, []),
+            fn("release", "Release one environment: the version of the environment it is released from goes to it "
+               "through the project's Jenkins release job (a commit to the GitOps repository; ArgoCD rolls it out). "
+               "One release per turn. A protected environment needs a person's approval for that exact version.",
+               {"environment": {"type": "string", "enum": deploy_svc.releasable(deploy) or [""]}}, ["environment"]),
+        ]
     if mode == "orchestrator":
         return [*code, delegate, *mcp]
     if mode == "project":
-        return [*shell, *code, *mcp]
-    return [*shell, *code, handoff, *mcp]
+        return [*shell, *code, *ops, *mcp]
+    return [*shell, *code, *ops, handoff, *mcp]
 
 
 def spec_flow(role: str, branch_hint: str, ctx: TurnContext) -> str:
@@ -283,7 +318,9 @@ def mcp_slug(mcp: dict[str, Any]) -> str:
 
 def _mcp_tools(mcp: dict[str, Any]) -> list[dict[str, Any]]:
     allowed = mcp.get("allowed_tools") or []
-    return [t for t in mcp.get("tool_schemas") or [] if not allowed or t["name"] in allowed]
+    blocked = set(mcp.get("blocked_tools") or [])
+    return [t for t in mcp.get("tool_schemas") or []
+            if (not allowed or t["name"] in allowed) and t["name"] not in blocked]
 
 
 def mcp_function_specs(enabled_mcps: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -308,6 +345,10 @@ async def _execute_tool(name: str, args: dict[str, Any], ctx: TurnContext) -> tu
         if not server:
             return False, "No server attached", "No server available."
         cmd = str(args.get("command", ""))
+        outside = out_of_scope(ctx, cmd)
+        if outside:
+            return False, "Out of scope", (f"Refused: {', '.join(outside[:3])} is outside this project's scope "
+                                           f"({', '.join(ctx.scope)}). Only those hosts may be tested.")
         res = await run_command_on_server(server, cmd, extra_env=ctx.git_env)
         out = (res.stdout + ("\n" + res.stderr if res.stderr else "")).strip() or f"(exit {res.exit_code})"
         return res.exit_code == 0, f"{server['name']}: $ {cmd}", out
@@ -358,6 +399,33 @@ async def _execute_tool(name: str, args: dict[str, Any], ctx: TurnContext) -> tu
         ctx.handoff = {"role": role, "summary": summary}
         return True, f"Handoff → {role}", f"Recorded. {role} takes over after this turn (or after a human approves). Finish your reply now."
 
+    if name == "deploy_status":
+        if not ctx.deploy:
+            return False, "No deploy pipeline", "This project has no deploy pipeline."
+        st = await deploy_svc.status({"id": ctx.deploy["project_id"], "deploy_json": json.dumps(
+            {k: v for k, v in ctx.deploy.items() if k not in ("envs", "project_id")})})
+        lines = []
+        for e in st.get("envs", []):
+            line = (f"{e['name']} ({e['url']}): runs {e['version'] or '?'} ({'healthy' if e['ok'] else 'DOWN'}), "
+                    f"Git asks for {e['target_version'] or '?'}; "
+                    + ("deployed by CI after every merge" if e["auto_deploy"] else f"released from {e['promote_from']}"))
+            if e.get("ready_version"):
+                line += f"; {e['ready_version']} is ready to release"
+            if e["protected"]:
+                a = e.get("approval")
+                line += (f"; protected, approved for {a['version']} by {a['member_name']}" if a
+                         else f"; protected, no approval (needs {' or '.join(e['approver_roles'])})")
+            lines.append(line)
+        return True, "Deploy status", "\n".join(lines) or "(no environments)"
+
+    if name == "release":
+        done = sum(1 for e in ctx.events if e.get("type") == "release")
+        env = str(args.get("environment", "")).strip().lower()
+        ok, title, out = await deploy_svc.release(ctx.deploy, env, ctx.role, done)
+        if ok:
+            ctx.events.append({"type": "release", "target": env})
+        return ok, title, out
+
     if name == "delegate":
         if ctx.mode != "orchestrator" or not ctx.delegate:
             return False, "delegate not available", "Only the coordinator in the project thread can delegate."
@@ -385,14 +453,14 @@ async def _execute_tool(name: str, args: dict[str, Any], ctx: TurnContext) -> tu
             return False, f"MCP {match['name']} -> {tool_name} not allowed", (
                 f"{tool_name} is not allowed on {match['name']}. Allowed: {allowed}."
             )
-        if tool_name == "triggerBuild":
-            done = sum(1 for e in ctx.events if e.get("type") == "release")
-            why = check_promotion(ctx.deploy, ctx.role, args, ctx.human_request, done)
-            if why:
-                return False, f"{match['name']} → triggerBuild refused", why
-            target = str(args["parameters"]["TARGET"]).lower()
-            args = {"jobFullName": ctx.deploy["promote_job"], "parameters": {"TARGET": target}}
-            ctx.events.append({"type": "release", "target": target})
+        outside = out_of_scope(ctx, json.dumps(args))
+        if outside:
+            return False, f"{match['name']} → {tool_name}: out of scope", (
+                f"Refused: {', '.join(outside[:3])} is outside this project's scope ({', '.join(ctx.scope)}).")
+        if tool_name == "triggerBuild":  # never on an allowlist the platform writes; refused if someone adds it
+            return False, f"{match['name']} → triggerBuild refused", (
+                "Jenkins jobs are not started from here. CI runs by itself after a merge; releases go through the "
+                "`release` tool.")
         if tool_name == "browser_take_screenshot" and "filename" in args:
             # With a filename Playwright only writes a file on its own side and returns no image, so neither the
             # thread nor the model would see it. The platform saves every returned image itself.
@@ -417,10 +485,14 @@ async def _execute_tool(name: str, args: dict[str, Any], ctx: TurnContext) -> tu
         if not match:
             return False, f"MCP '{mcp_name}' not enabled", "Enable this MCP server in Agent Studio first."
         allowed = match.get("allowed_tools") or []
-        if allowed and tool_name not in allowed:
+        if (allowed and tool_name not in allowed) or tool_name in (match.get("blocked_tools") or []):
             return False, f"MCP {match['name']} -> {tool_name} not allowed", (
                 f"{tool_name} is not allowed on {match['name']}. Allowed: {', '.join(allowed)}."
             )
+        outside = out_of_scope(ctx, json.dumps(args.get("arguments") or {}))
+        if outside:
+            return False, f"MCP {match['name']} -> {tool_name}: out of scope", (
+                f"Refused: {', '.join(outside[:3])} is outside this project's scope ({', '.join(ctx.scope)}).")
         ok, out = await call_mcp_tool(match, tool_name, args.get("arguments") or {})
         return ok, f"MCP {match['name']} -> {tool_name}", out
 
@@ -672,30 +744,39 @@ async def _run_llm_agent(
                 "the ref from the snapshot), and look at it with playwright__browser_take_screenshot. Report what you "
                 "saw against the acceptance criteria, and close the browser (browser_close) when done.\n"
             )
-        if ctx.deploy:
-            envs = ", ".join(f"{e['name']} {e['url']}" for e in ctx.deploy.get("envs", []))
+        if ctx.target_url:
             code_flow += (
-                f"Deployments (Jenkins builds, ArgoCD deploys from Git): {envs}. GET <url>/health shows the version "
-                "(the 7-letter commit) an environment runs. Every merge to main is tested, built and deployed to "
-                "dev automatically by Jenkins job " + ctx.deploy["ci_job"] + "; nobody deploys with bash.\n"
+                f"Product verification: the product under test is {ctx.target_url}. This project has no "
+                "repository and no deployments: you test the running product only. Scope: "
+                f"{', '.join(ctx.scope)} (and their subdomains). Never send a request to any other host; the "
+                "platform refuses tool calls and commands that name one. Report each result in Jira: what you "
+                "checked, what you saw (with the screenshot or response), and steps to reproduce a failure.\n"
             )
-            if agent_cfg["role"] == "TESTER":
+        if ctx.deploy and ctx.deploy.get("envs"):
+            code_flow += (
+                "Deployments (Jenkins builds, ArgoCD deploys from Git). Environments, in pipeline order:\n"
+                + describe_pipeline(ctx.deploy) + "\n"
+                "GET <url>/health shows the version (the 7-letter commit) an environment runs. Every merge to main is "
+                "tested and built by Jenkins job " + ctx.deploy["ci_job"] + ", which deploys it to the environments "
+                "deployed by CI; nobody deploys with bash.\n"
+            )
+            qa = qa_env(ctx.deploy)
+            if agent_cfg["role"] == "TESTER" and qa:
                 code_flow += (
-                    f"QA happens on dev ({env_url(ctx.deploy, 'dev')}): first wait until its /health shows the merged "
+                    f"QA happens on {qa['name']} ({qa['url']}): first wait until its /health shows the merged "
                     "version (poll with curl for up to ~3 minutes), then check the acceptance criteria against the "
                     "running service (its API, and its page in the browser if you have one). When QA passes, hand "
                     "off to DEVOPS for the release; when it fails, hand back to DEV.\n"
                 )
             if agent_cfg["role"] == "DEVOPS":
                 code_flow += (
-                    "Release flow: you release only through Jenkins job " + ctx.deploy["promote_job"] + " with "
-                    "jenkins__triggerBuild (jobFullName as given, parameters {\"TARGET\": \"staging\"} or "
-                    "{\"TARGET\": \"production\"}); it copies dev's version to staging, or staging's to "
-                    "production, in Git, and ArgoCD rolls it out. One release per turn. Staging: release, check the "
-                    "build with jenkins__getBuild, wait until staging /health shows the new version, smoke-test it "
-                    "(health + one API call), report, and stop: a human must ask for production in their own message. "
-                    "Production: only when the human asked for it; then the same checks on production. If a check "
-                    "fails, say so plainly and do not continue.\n"
+                    "Release flow: deploy_status shows what runs where and what is ready. Release with the `release` "
+                    "tool, one environment per turn, the one the human asked for (or the next one after QA when "
+                    "work was handed to you). Then check the build with jenkins__getBuild, wait until that "
+                    "environment's /health shows the new version, smoke-test it (health + one API call), report, and "
+                    "stop: the next environment needs a human to ask again. If release says the environment needs an "
+                    "approval, tell the human who must approve it in Deployments and stop. If a check fails, say so "
+                    "plainly and do not continue.\n"
                 )
         if any(mcp_slug(m) == "penpot" for m in ctx.enabled_mcps):
             code_flow += (
@@ -728,84 +809,57 @@ async def _run_llm_agent(
             "Respond concisely with clear next steps."
         )
 
-    messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
-    messages += history_messages(history[-10:], agent_cfg["role"])
-    messages.append({"role": "user", "content": user_message})
-
-    tools = _openai_tool_specs(ctx.enabled_mcps, ctx.jira_key, ctx.mode, ctx.role, has_code=ctx.code is not None)
+    tools = _openai_tool_specs(ctx.enabled_mcps, ctx.jira_key, ctx.mode, ctx.role, has_code=ctx.code is not None,
+                               deploy=ctx.deploy)
+    model = agent_cfg["model"] or settings.llm_default_model
     recorded_calls: list[ToolCallRecord] = []
-    endpoint = settings.llm_base_url.rstrip("/") + "/chat/completions"
-    headers = {
-        "Authorization": f"Bearer {settings.llm_api_key}",
-        "Content-Type": "application/json",
-    }
 
-    async with httpx.AsyncClient(timeout=60.0) as client:
-        for rnd in range(MAX_TOOL_ROUNDS):
-            resp = await client.post(
-                endpoint,
-                headers=headers,
-                json={
-                    "model": agent_cfg["model"] or settings.llm_default_model,
-                    "messages": messages,
-                    "tools": tools,
-                    "tool_choice": "auto",
-                },
-            )
-            resp.raise_for_status()
-            msg = resp.json()["choices"][0]["message"]
-            tool_calls = msg.get("tool_calls") or []
-            if not tool_calls:
-                return strip_tool_markup(msg.get("content") or "") or "(No response)", recorded_calls, "live_llm"
+    async def execute(name: str, args: dict[str, Any]) -> tuple[bool, str, str]:
+        ctx.last_images = []
+        try:
+            ok, summary, output = await _execute_tool(name, args, ctx)
+        except Exception as exc:  # a tool failing is something the model should see, not a crashed turn
+            ok, summary, output = False, f"{name} failed", f"{type(exc).__name__}: {exc}"
+        recorded_calls.append(ToolCallRecord(tool=name, summary=summary, output=output[:2500], ok=ok,
+                                             images=ctx.last_images))
+        return ok, summary, output
 
-            messages.append(msg)
-            for tc in tool_calls:
-                fn_name = tc["function"]["name"]
-                try:
-                    fn_args = json.loads(tc["function"].get("arguments") or "{}")
-                except json.JSONDecodeError:
-                    fn_args = {}
-                ctx.last_images = []
-                ok, summary, output = await _execute_tool(fn_name, fn_args, ctx)
-                recorded_calls.append(ToolCallRecord(tool=fn_name, summary=summary, output=output[:2500], ok=ok,
-                                                     images=ctx.last_images))
-                messages.append({"role": "tool", "tool_call_id": tc["id"], "content": output[:4000]})
-            if ctx.images:
-                # Tool messages carry text only, so screenshots reach the model as a user message right after them.
-                model = agent_cfg["model"] or settings.llm_default_model
-                if await model_accepts_images(model):
-                    messages.append({"role": "user", "content": [
-                        {"type": "text", "text": "[platform note]: the screenshot(s) the tools above returned."},
-                        *({"type": "image_url", "image_url": {"url": f"data:{i['mimeType']};base64,{i['data']}"}}
-                          for i in ctx.images[-2:]),
-                    ]})
-                else:
-                    messages.append({"role": "user", "content": f"[platform note]: your model ({model}) cannot view "
-                                     "images; the screenshot was saved for humans. Use the page snapshot instead."})
-                ctx.images = []
-            if rnd == MAX_TOOL_ROUNDS - LAST_ROUNDS_WARNING - 1:
-                messages.append({"role": "user", "content": (
-                    f"[platform note]: only {LAST_ROUNDS_WARNING} tool rounds are left in this turn. Stop exploring "
-                    "and finish your part now: record the result where it belongs (Jira comment, MR, transition) and "
-                    "hand off, or say what is left.")})
+    async def pending_images() -> list[BaseMessage]:
+        # Tool results carry text only, so screenshots reach the model as a user message right after them.
+        if not ctx.images:
+            return []
+        images, ctx.images = ctx.images[-2:], []
+        if await model_accepts_images(model):
+            return [HumanMessage(content=[
+                {"type": "text", "text": "[platform note]: the screenshot(s) the tools above returned."},
+                *({"type": "image_url", "image_url": {"url": f"data:{i['mimeType']};base64,{i['data']}"}}
+                  for i in images),
+            ])]
+        return [HumanMessage(f"[platform note]: your model ({model}) cannot view images; the screenshot was saved "
+                             "for humans. Use the page snapshot instead.")]
 
-        # Out of tool rounds: ask for a plain answer instead of returning a placeholder.
-        messages.append({
-            "role": "user",
-            "content": "[platform note]: You have used all tool calls for this turn. Without calling tools, report "
-            "what you did, what is left, and whether your part is done.",
-        })
-        # No tools offered at all: with tool_choice "none" some models still write tool calls out as text.
-        resp = await client.post(
-            endpoint,
-            headers=headers,
-            json={"model": agent_cfg["model"] or settings.llm_default_model, "messages": messages},
-        )
-        resp.raise_for_status()
-        text = strip_tool_markup(resp.json()["choices"][0]["message"].get("content") or "")
+    turn = await run_graph_turn(
+        thread_id=thread_id_for(ctx.project_id or project["id"], ctx.thread_key or (issue.key if issue else "_project"),
+                                agent_cfg["role"]),
+        role=agent_cfg["role"],
+        model=model,
+        system_prompt=system_prompt,
+        tool_specs=tools,
+        execute=execute,
+        history=history,
+        user_message=user_message,
+        asked_msg_id=ctx.asked_msg_id,
+        to_chat=history_messages,
+        max_rounds=MAX_TOOL_ROUNDS,
+        warn_before=LAST_ROUNDS_WARNING,
+        pending_images=pending_images,
+    )
+    text = strip_tool_markup(turn.text)
+    if turn.limit_hit:
         note = (f"⚠️ Stopped at the tool-call limit ({MAX_TOOL_ROUNDS} rounds) before finishing; "
                 f"ask the agent to continue.\n\n")
         return note + (text or "(No summary.)"), recorded_calls, "live_llm"
+    return text or "(No response)", recorded_calls, "live_llm"
 
 
 async def _run_builtin_tool_agent(
