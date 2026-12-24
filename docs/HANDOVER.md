@@ -191,7 +191,7 @@ mkdir -p ~/.config/jarvis-mvp && chmod 700 ~/.config/jarvis-mvp
 # 1. code
 mkdir -p ~/workspace/jarvis-all && cd ~/workspace/jarvis-all
 git clone --single-branch -b project-templates git@github.com:ngocnamk3er/jarvis_eap.git jarvis-platform-mvp
-git clone git@github.com:ngocnamk3er/jarvis.git ~/workspace/jarvis    # compose của GitLab + Jenkins
+git clone -b jenkins-buildx git@github.com:ngocnamk3er/jarvis.git ~/workspace/jarvis   # compose GitLab + Jenkins
 
 # 2. giải mã backup
 git clone --single-branch -b backup-data git@github.com:ngocnamk3er/jarvis_eap.git ~/jarvis-backup && cd ~/jarvis-backup
