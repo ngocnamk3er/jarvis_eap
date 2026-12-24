@@ -169,10 +169,9 @@ router), `infra/penpot/.env`, `infra/spec-mcp/.env`. Token Jenkins nằm trong D
 - Code: GitHub `jarvis_eap`, nhánh `main`.
 - **Dữ liệu**: bản mã hoá gpg AES-256 ở nhánh **`backup-data`** của `jarvis_eap`; chỉ giữ bản mới nhất. Hai file:
   - `jarvis-mvp-data-*.tar.gz.gpg`: `backend/data/` (DB, repo Pay-Core, workspace, ảnh), trừ `.venv`/`node_modules`;
-  - `jarvis-mvp-extras-*.tar.gz.gpg`: mọi file `.env` của repo, Penpot (pg_dump + volume assets), Jenkins (cấu hình,
-    user + API token, credential, config các job, danh sách plugin), bundle git của repo GitLab mà các dự án dùng
-    (`shop/shop-demo`, `shop/shop-deploy`). Bản thân GitLab (13 GB) không sao lưu: dựng mới rồi đẩy bundle vào.
-  - Chạy lại (nên chạy sau mỗi buổi làm, khi Penpot/Jenkins/GitLab đang chạy): `infra/backup/backup-data.sh`.
+  - `jarvis-mvp-extras-*.tar.gz.gpg`: mọi file `.env` của repo, Penpot (pg_dump + volume assets).
+  - GitLab, Jenkins, ArgoCD và plugin **không** sao lưu: dựng lại trên máy mới.
+  - Chạy lại (nên chạy sau mỗi buổi làm, khi Penpot đang chạy): `infra/backup/backup-data.sh`.
   - Mật khẩu: `~/.config/jarvis-mvp/backup-passphrase` (mode 600). **Phải chép sang trình quản lý mật khẩu**, nếu
     không thì mất máy là mất luôn chìa để mở backup.
   - Khi clone code, dùng `git clone --single-branch -b <nhánh> …` để không tải nhánh backup.
@@ -212,33 +211,24 @@ docker volume create penpot_penpot_assets
 docker run --rm -i -v penpot_penpot_assets:/a alpine tar -C /a -xf - < "$B/penpot/assets.tar"
 docker compose up -d
 
-# 5. Jenkins: dựng image, đổ cấu hình cũ vào, cài lại plugin (user jarvis-agent + API token giữ nguyên)
-docker network create citools 2>/dev/null || true
-cd ~/workspace/jarvis/jenkins && docker compose up -d --build && docker compose stop
-docker run --rm -i -v jenkins_jenkins_home:/h alpine tar -C /h -xf - < "$B/jenkins/home.tar"
-docker compose start && docker cp "$B/jenkins/plugins.txt" jenkins-jenkins-1:/tmp/plugins.txt
-docker exec jenkins-jenkins-1 jenkins-plugin-cli -d /var/jenkins_home/plugins -f /tmp/plugins.txt
-docker compose restart
+# 5. tự dựng: Jenkins (~/workspace/jarvis/jenkins, cần mạng citools), GitLab (~/workspace/jarvis/gitlab),
+#    cluster pay-mvp + registry + pay-gitops + ArgoCD (infra/deploy/README.md, "Re-creating from scratch"),
+#    phần SHOP (infra/shop/README.md, setup-gitlab.sh)
 
-# 6. cluster pay-mvp, registry, pay-gitops, ArgoCD: infra/deploy/README.md, mục "Re-creating from scratch"
-
-# 7. GitLab: dựng mới, rồi đẩy repo SHOP từ backup
-cd ~/workspace/jarvis/gitlab && docker compose up -d       # chờ ~3 phút tới khi "healthy"
-docker exec gitlab-gitlab-1 cat /etc/gitlab/initial_root_password   # đăng nhập root ở http://localhost:8929
-#    tạo Personal access token cho root (scope api + write_repository), lưu vào ~/.config/jarvis-mvp/root.token
-cd "$M/infra/shop" && ADMIN_TOKEN_FILE=~/.config/jarvis-mvp/root.token OUT_DIR=~/.config/jarvis-mvp \
-  RESTORE_DIR="$B/gitlab" JENKINS_AUTH=jarvis-agent:<API token của jarvis-agent> ./setup-gitlab.sh
-#    token mới của nhóm shop thay token cũ trong DB; xong thì thu hồi root token trong GitLab
+# 6. token mới vào DB: dự án SHOP dùng token GitLab của nhóm shop; token Jenkins thì đổi ở
+#    "Project tools (fixed)" → Jenkins → renew credentials trên giao diện
 sqlite3 "$M/backend/data/platform.db" \
-  "UPDATE projects SET git_token = '$(cat ~/.config/jarvis-mvp/shop-gitlab-developer.token)' WHERE key = 'SHOP'"
+  "UPDATE projects SET git_token = '$(cat <file token nhóm shop>)' WHERE key = 'SHOP'"
 
-# 8. chạy: mục 3 ở trên (backend, frontend, bridge Penpot, ...). Registry mới thì trống: chạy lại CI để có image
-curl -u jarvis-agent:<API token> -X POST "http://localhost:8080/job/shop-ci/buildWithParameters?DEPLOY_ENVS=dev"
-curl -u jarvis-agent:<API token> -X POST "http://localhost:8080/job/pay-core-ci/buildWithParameters?DEPLOY_ENVS=dev"
+# 7. chạy: mục 3 ở trên (backend, frontend, bridge Penpot, ...)
 ```
 
+Lưu ý với SHOP: repo `shop/shop-deploy` mới chỉ có `base/`, còn DB vẫn ghi 4 môi trường dev/test/staging/production.
+Overlay của chúng phải có trong repo thì ArgoCD mới tạo app: chép `overlays/` từ máy cũ trước khi đi, hoặc xoá dự
+án SHOP và tạo lại bằng form (form commit lại cả 4 overlay).
+
 Không có trong backup: cluster `kata-poc` (sandbox; chỉ cần khi dùng chế độ sandbox, xem `infra/sandbox/`),
-image trong registry (CI build lại), lịch sử build Jenkins, Langfuse.
+GitLab, Jenkins, ArgoCD, image trong registry (CI build lại), Langfuse.
 
 ## 8. Dọn dẹp (tuỳ chọn, chưa làm)
 

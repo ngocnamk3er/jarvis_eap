@@ -3,10 +3,7 @@
 # second file of what lives elsewhere and cannot be rebuilt from git ("extras"):
 #   - every .env of the repo (secrets: model keys, Penpot MCP key, ...), at its path in the repo;
 #   - Penpot: a pg_dump of its database and a tar of its assets volume (the designs);
-#   - Jenkins: configuration, users, credentials (+ the secrets that decrypt them), job configs, plugin list;
-#   - GitLab: a git bundle (all branches) of each GitLab project's repository and of its GitOps repository, read
-#     with the token the project has in the database. GitLab itself (13 GB) is not copied: it is rebuilt by
-#     infra/shop/setup-gitlab.sh, which pushes these bundles back (RESTORE_DIR).
+#   GitLab, Jenkins, ArgoCD and their plugins are not copied: they are set up again on the new machine.
 #
 # 1. snapshot: the live SQLite database through its backup API (consistent while the backend runs), the rest copied
 #    as is, minus what can be reinstalled (.venv, node_modules, caches);
@@ -49,7 +46,7 @@ sqlite3 "$DATA/platform.db" ".backup '$WORK/snap/data/platform.db'"
 
 # 1b. extras
 X="$WORK/xsnap/extras"
-mkdir -p "$X/env" "$X/penpot" "$X/gitlab"
+mkdir -p "$X/env" "$X/penpot"
 (cd "$ROOT" && find . -name .env -not -path '*/node_modules/*' -not -path './backend/data/*' -not -path '*/.venv/*' \
    -exec cp --parents {} "$X/env/" \;)
 echo "extras: .env files: $(cd "$X/env" && find . -type f | sed 's|^\./||' | tr '\n' ' ')"
@@ -60,47 +57,6 @@ if docker ps --format '{{.Names}}' | grep -qx penpot-penpot-postgres-1; then
 else
   echo "extras: Penpot is not running, its designs are NOT in this backup" >&2
 fi
-# Jenkins: its configuration, users (API tokens), credentials with the keys that decrypt them, and each job's
-# config.xml; no build history, plugins or caches. plugins.txt (name:version) reinstalls the plugins.
-mkdir -p "$X/jenkins"
-if docker ps --format '{{.Names}}' | grep -qx jenkins-jenkins-1; then
-  docker exec jenkins-jenkins-1 sh -c 'cd /var/jenkins_home && tar -cf - --exclude="jobs/*/builds" \
-      --exclude="jobs/*/workspace*" --exclude="jobs/*/lastStable" --exclude="jobs/*/lastSuccessful" \
-      --exclude="jobs/*/nextBuildNumber" --exclude="jobs/*/scm-polling.log" \
-      *.xml users secrets jobs' > "$X/jenkins/home.tar"
-  docker exec jenkins-jenkins-1 sh -c 'cd /var/jenkins_home/plugins && for m in */META-INF/MANIFEST.MF; do
-      n=${m%%/*}; v=$(sed -n "s/^Plugin-Version: //p" "$m" | tr -d "\r"); echo "$n:$v"; done' > "$X/jenkins/plugins.txt"
-  echo "extras: jenkins ($(wc -l < "$X/jenkins/plugins.txt") plugins listed)"
-else
-  echo "extras: Jenkins is not running, it is NOT in this backup" >&2
-fi
-# GitLab repositories of the projects that use GitLab; the token goes through git's environment, not argv or URLs
-python3 - "$WORK/snap/data/platform.db" <<'PY' > "$WORK/gitlab-repos"
-import json, sqlite3, sys
-from urllib.parse import urlparse
-db = sqlite3.connect(sys.argv[1])
-for base, path, token, deploy in db.execute(
-        "SELECT git_base_url, git_project_path, git_token, deploy_json FROM projects WHERE git_mode = 'gitlab'"):
-    repos = [path]
-    gitops = (json.loads(deploy or "{}") or {}).get("gitops_repo", "")
-    if gitops.startswith(base.rstrip("/") + "/"):
-        repos.append(urlparse(gitops).path.strip("/").removesuffix(".git"))
-    for r in repos:
-        print(base.rstrip("/"), r, token)
-PY
-while read -r base repo token; do
-  auth=$(printf 'oauth2:%s' "$token" | base64 -w0)
-  out="$X/gitlab/$(echo "$repo" | tr / _).bundle"
-  if GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0="Authorization: Basic $auth" \
-       git clone -q --mirror "$base/$repo.git" "$WORK/mirror" && git -C "$WORK/mirror" bundle create -q "$out" --all; then
-    echo "extras: gitlab $repo"
-  else
-    echo "extras: could not read $base/$repo, it is NOT in this backup" >&2
-  fi
-  rm -rf "$WORK/mirror"
-done < "$WORK/gitlab-repos"
-rm -f "$WORK/gitlab-repos"
-
 # 2. archive + encrypt (two files: each must stay under GitHub's 100 MB limit)
 seal() {  # seal <dir> <member> <out>
   tar -C "$1" -czf "$WORK/$2.tar.gz" "$2"
@@ -121,7 +77,7 @@ cat > "$WORK/push/README.md" <<EOF
 Encrypted backup (gpg AES-256), made $STAMP. Only the latest backup is kept on this branch.
 
 - \`$NAME\`: \`backend/data\`.
-- \`$EXTRAS\`: .env files, Penpot database + assets, GitLab repository bundles.
+- \`$EXTRAS\`: .env files, Penpot database + assets.
 
     git clone --single-branch -b $BRANCH $REMOTE backup && cd backup
     for f in *.gpg; do gpg --batch --pinentry-mode loopback --passphrase-file ~/.config/jarvis-mvp/backup-passphrase -d "\$f" | tar -xzf -; done
@@ -139,7 +95,6 @@ mkdir "$WORK/restored"
 for f in "$NAME" "$EXTRAS"; do
   gpg --batch --quiet --pinentry-mode loopback --passphrase-file "$PASS_FILE" -d "$WORK/check/$f" | tar -C "$WORK/restored" -xzf -
 done
-for b in "$WORK/restored/extras/gitlab/"*.bundle; do [ -e "$b" ] && git bundle verify -q "$b" >/dev/null; done
 FILES=$(find "$WORK/restored" -type f | wc -l)
 OK=$(sqlite3 "$WORK/restored/data/platform.db" "PRAGMA integrity_check")
 PROJECT=$(sqlite3 "$WORK/restored/data/platform.db" "SELECT id FROM projects LIMIT 1")
