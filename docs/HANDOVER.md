@@ -169,9 +169,9 @@ router), `infra/penpot/.env`, `infra/spec-mcp/.env`. Token Jenkins nằm trong D
 - Code: GitHub `jarvis_eap`, nhánh `main`.
 - **Dữ liệu**: bản mã hoá gpg AES-256 ở nhánh **`backup-data`** của `jarvis_eap`; chỉ giữ bản mới nhất. Hai file:
   - `jarvis-mvp-data-*.tar.gz.gpg`: `backend/data/` (DB, repo Pay-Core, workspace, ảnh), trừ `.venv`/`node_modules`;
-  - `jarvis-mvp-extras-*.tar.gz.gpg`: mọi file `.env` của repo, Penpot (pg_dump + volume assets).
-  - GitLab, Jenkins, ArgoCD và plugin **không** sao lưu: dựng lại trên máy mới.
-  - Chạy lại (nên chạy sau mỗi buổi làm, khi Penpot đang chạy): `infra/backup/backup-data.sh`.
+  - `jarvis-mvp-extras-*.tar.gz.gpg`: mọi file `.env` của repo.
+  - GitLab, Jenkins, ArgoCD, Penpot và plugin **không** sao lưu: dựng lại trên máy mới.
+  - Chạy lại (nên chạy sau mỗi buổi làm): `infra/backup/backup-data.sh`.
   - Mật khẩu: `~/.config/jarvis-mvp/backup-passphrase` (mode 600). **Phải chép sang trình quản lý mật khẩu**, nếu
     không thì mất máy là mất luôn chìa để mở backup.
   - Khi clone code, dùng `git clone --single-branch -b <nhánh> …` để không tải nhánh backup.
@@ -204,23 +204,16 @@ cp -a "$B/env/." "$M/"                                           # các file .en
 cd "$M/backend" && python3.14 -m venv .venv && .venv/bin/pip install -r requirements.txt
 cd "$M/frontend" && npm ci
 
-# 4. Penpot: khôi phục DB và assets TRƯỚC khi chạy backend của nó
-cd "$M/infra/penpot" && docker compose up -d penpot-postgres && sleep 10
-docker exec -i penpot-penpot-postgres-1 pg_restore -U penpot -d penpot --clean --if-exists < "$B/penpot/penpot.dump"
-docker volume create penpot_penpot_assets
-docker run --rm -i -v penpot_penpot_assets:/a alpine tar -C /a -xf - < "$B/penpot/assets.tar"
-docker compose up -d
-
-# 5. tự dựng: Jenkins (~/workspace/jarvis/jenkins, cần mạng citools), GitLab (~/workspace/jarvis/gitlab),
+# 4. tự dựng: Jenkins (~/workspace/jarvis/jenkins, cần mạng citools), GitLab (~/workspace/jarvis/gitlab),
 #    cluster pay-mvp + registry + pay-gitops + ArgoCD (infra/deploy/README.md, "Re-creating from scratch"),
-#    phần SHOP (infra/shop/README.md, setup-gitlab.sh)
+#    phần SHOP (infra/shop/README.md, setup-gitlab.sh), Penpot (infra/penpot/README.md)
 
-# 6. token mới vào DB: dự án SHOP dùng token GitLab của nhóm shop; token Jenkins thì đổi ở
-#    "Project tools (fixed)" → Jenkins → renew credentials trên giao diện
+# 5. token mới vào DB: dự án SHOP dùng token GitLab của nhóm shop; token Jenkins và key Penpot MCP thì đổi ở
+#    "Project tools (fixed)" → Jenkins / Penpot → renew credentials trên giao diện
 sqlite3 "$M/backend/data/platform.db" \
   "UPDATE projects SET git_token = '$(cat <file token nhóm shop>)' WHERE key = 'SHOP'"
 
-# 7. chạy: mục 3 ở trên (backend, frontend, bridge Penpot, ...)
+# 6. chạy: mục 3 ở trên (backend, frontend, bridge Penpot, ...)
 ```
 
 Lưu ý với SHOP: repo `shop/shop-deploy` mới chỉ có `base/`, còn DB vẫn ghi 4 môi trường dev/test/staging/production.
@@ -228,7 +221,7 @@ Overlay của chúng phải có trong repo thì ArgoCD mới tạo app: chép `o
 án SHOP và tạo lại bằng form (form commit lại cả 4 overlay).
 
 Không có trong backup: cluster `kata-poc` (sandbox; chỉ cần khi dùng chế độ sandbox, xem `infra/sandbox/`),
-GitLab, Jenkins, ArgoCD, image trong registry (CI build lại), Langfuse.
+GitLab, Jenkins, ArgoCD, Penpot (bản vẽ trong đó), image trong registry (CI build lại), Langfuse.
 
 ## 8. Dọn dẹp (tuỳ chọn, chưa làm)
 

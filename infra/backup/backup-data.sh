@@ -2,8 +2,7 @@
 # Off-machine backup of backend/data (database, bare repos, workspaces, screenshots, earlier DB backups), plus a
 # second file of what lives elsewhere and cannot be rebuilt from git ("extras"):
 #   - every .env of the repo (secrets: model keys, Penpot MCP key, ...), at its path in the repo;
-#   - Penpot: a pg_dump of its database and a tar of its assets volume (the designs);
-#   GitLab, Jenkins, ArgoCD and their plugins are not copied: they are set up again on the new machine.
+#   GitLab, Jenkins, ArgoCD, Penpot and their plugins are not copied: they are set up again on the new machine.
 #
 # 1. snapshot: the live SQLite database through its backup API (consistent while the backend runs), the rest copied
 #    as is, minus what can be reinstalled (.venv, node_modules, caches);
@@ -46,17 +45,10 @@ sqlite3 "$DATA/platform.db" ".backup '$WORK/snap/data/platform.db'"
 
 # 1b. extras
 X="$WORK/xsnap/extras"
-mkdir -p "$X/env" "$X/penpot"
+mkdir -p "$X/env"
 (cd "$ROOT" && find . -name .env -not -path '*/node_modules/*' -not -path './backend/data/*' -not -path '*/.venv/*' \
    -exec cp --parents {} "$X/env/" \;)
 echo "extras: .env files: $(cd "$X/env" && find . -type f | sed 's|^\./||' | tr '\n' ' ')"
-if docker ps --format '{{.Names}}' | grep -qx penpot-penpot-postgres-1; then
-  docker exec penpot-penpot-postgres-1 pg_dump -U penpot -Fc penpot > "$X/penpot/penpot.dump"
-  docker run --rm -v penpot_penpot_assets:/a:ro alpine tar -C /a -cf - . > "$X/penpot/assets.tar"
-  echo "extras: penpot database + assets"
-else
-  echo "extras: Penpot is not running, its designs are NOT in this backup" >&2
-fi
 # 2. archive + encrypt (two files: each must stay under GitHub's 100 MB limit)
 seal() {  # seal <dir> <member> <out>
   tar -C "$1" -czf "$WORK/$2.tar.gz" "$2"
@@ -77,7 +69,7 @@ cat > "$WORK/push/README.md" <<EOF
 Encrypted backup (gpg AES-256), made $STAMP. Only the latest backup is kept on this branch.
 
 - \`$NAME\`: \`backend/data\`.
-- \`$EXTRAS\`: .env files, Penpot database + assets.
+- \`$EXTRAS\`: the .env files.
 
     git clone --single-branch -b $BRANCH $REMOTE backup && cd backup
     for f in *.gpg; do gpg --batch --pinentry-mode loopback --passphrase-file ~/.config/jarvis-mvp/backup-passphrase -d "\$f" | tar -xzf -; done
