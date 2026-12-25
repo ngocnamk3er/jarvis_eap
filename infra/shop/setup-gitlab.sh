@@ -1,20 +1,19 @@
 #!/usr/bin/env bash
-# Set up GitLab for SHOP and connect it to Jenkins and ArgoCD. Run once, from this directory:
-#   ADMIN_TOKEN_FILE=<file with a GitLab root token, scope api> JENKINS_AUTH=<user:api-token> ./setup-gitlab.sh
+# Set up GitLab for SHOP and connect it to ArgoCD. Run once, from this directory:
+#   ADMIN_TOKEN_FILE=<file with a GitLab root token, scope api> ./setup-gitlab.sh
 # Makes group `shop` with projects shop-demo (code, starter app on main) and shop-deploy (GitOps, base on main),
-# protects main, adds a group access token (Developer) for Jarvis/Jenkins/ArgoCD, the Jenkins credential
-# `shop-gitlab-token`, the GitLab -> Jenkins push webhook of shop-mr-ci and ArgoCD's repository secret.
+# protects main, adds a group access token (Developer) for Jarvis/Jenkins/ArgoCD and ArgoCD's repository secret.
+# Jenkins needs nothing from here: the platform makes the jobs, their credential and the "Add CI pipeline" merge
+# request when the project is created on the form (or given the pipeline later: POST /api/projects/<id>/pipeline).
 # The Developer token is written to $OUT_DIR/shop-gitlab-developer.token (mode 600), never printed.
 # On a new machine, RESTORE_DIR=<backup>/extras/gitlab pushes the backed-up repositories (all branches) instead of
 # the starter code.
 set -euo pipefail
 cd "$(dirname "$0")"
 GITLAB=${GITLAB:-http://localhost:8929}
-JENKINS=${JENKINS:-http://localhost:8080}
 OUT_DIR=${OUT_DIR:-.}
 RESTORE_DIR=${RESTORE_DIR:-}
 ADMIN=$(cat "${ADMIN_TOKEN_FILE:?file with a GitLab root token}")
-: "${JENKINS_AUTH:?user:api-token of a Jenkins admin}"
 umask 077
 
 api() {  # api METHOD PATH [curl args...] -> JSON body; fails on HTTP errors
@@ -90,31 +89,7 @@ if [ ! -s "$TOKEN_FILE" ]; then
 fi
 DEV=$(cat "$TOKEN_FILE")
 
-# 5. Jenkins: credential shop-gitlab-token, and an API token for GitLab's webhook
-python3 - "$DEV" > /tmp/shop-cred.json <<'EOF'
-import json, sys
-print(json.dumps({"": "0", "credentials": {"scope": "GLOBAL", "id": "shop-gitlab-token", "secret": sys.argv[1],
-      "description": "GitLab group shop, Developer token (jarvis-shop)",
-      "$class": "org.jenkinsci.plugins.plaincredentials.impl.StringCredentialsImpl"}}))
-EOF
-curl -sS -f -o /dev/null -u "$JENKINS_AUTH" -X POST "$JENKINS/credentials/store/system/domain/_/createCredentials" \
-  --data-urlencode "json@/tmp/shop-cred.json" \
-  || curl -sS -f -o /dev/null -u "$JENKINS_AUTH" -X POST \
-       "$JENKINS/credentials/store/system/domain/_/credential/shop-gitlab-token/updateSubmit" \
-       --data-urlencode "json@/tmp/shop-cred.json" \
-  && echo "Jenkins credential shop-gitlab-token set"
-rm -f /tmp/shop-cred.json
-hook_token=$(curl -sS -f -u "$JENKINS_AUTH" -X POST \
-  "$JENKINS/me/descriptorByName/jenkins.security.ApiTokenProperty/generateNewToken" --data-urlencode newTokenName=shop-gitlab-webhook \
-  | json "d['data']['tokenValue']")
-jenkins_user=${JENKINS_AUTH%%:*}
-if ! api GET "/projects/$app_id/hooks" | json "any('/project/shop-mr-ci' in h['url'] for h in d)" | grep -q True; then
-  api POST "/projects/$app_id/hooks" --data-urlencode "url=http://$jenkins_user:$hook_token@jenkins:8080/project/shop-mr-ci" \
-    -d push_events=true -d enable_ssl_verification=false >/dev/null
-fi
-echo "webhook shop-demo -> Jenkins shop-mr-ci"
-
-# 6. ArgoCD reads shop-deploy with the Developer token
+# 5. ArgoCD reads shop-deploy with the Developer token
 kubectl --context pay-mvp -n argocd apply -f - <<EOF
 apiVersion: v1
 kind: Secret
@@ -130,6 +105,3 @@ stringData:
 EOF
 kubectl --context pay-mvp apply -f argocd/appset.yaml
 
-# 7. First build (image only; no environment yet)
-curl -sS -f -o /dev/null -u "$JENKINS_AUTH" -X POST "$JENKINS/job/shop-ci/buildWithParameters" -d DEPLOY_ENVS=
-echo "shop-ci started: $JENKINS/job/shop-ci/"

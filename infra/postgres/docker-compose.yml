@@ -1,0 +1,26 @@
+# The platform's database (backend/app/db.py) and the agents' LangGraph checkpoints, in one Postgres.
+# Up:   cd infra/postgres && docker compose up -d
+# The password is in .env (POSTGRES_PASSWORD, mode 600, not in git); backend/.env has DATABASE_URL with it.
+# Data lives in the docker volume jarvis-pgdata; back it up with infra/backup/backup-data.sh (pg_dump).
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: jarvis-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: jarvis
+      POSTGRES_DB: jarvis
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in infra/postgres/.env}
+    ports:
+      - "127.0.0.1:5433:5432"   # this machine only
+    volumes:
+      - jarvis-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U jarvis -d jarvis"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  jarvis-pgdata:
+    name: jarvis-pgdata

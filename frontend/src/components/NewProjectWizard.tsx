@@ -1,15 +1,18 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import { Check, ChevronLeft, ChevronRight, Lock, Plug, Plus, Trash2, X } from "lucide-react";
+import { Check, CheckCircle2, ChevronLeft, ChevronRight, Loader2, Lock, Plug, PlugZap, Plus, Trash2, X, XCircle } from "lucide-react";
+import { SetupSteps, useSetupStatus } from "@/components/SetupSteps";
 import {
   api,
   type EnvDraft,
+  type PipelinePreview,
   type Project,
   type ProjectTemplate,
   type RoleType,
   type TemplateField,
   type TemplateProvider,
+  type ToolCheck,
 } from "@/lib/api";
 
 interface Props {
@@ -17,7 +20,10 @@ interface Props {
   onCreated: (project: Project) => void;
 }
 
-const STEPS = ["Template", "Project", "Tools", "Agents", "Review"] as const;
+type StepId = "template" | "project" | "tools" | "pipeline" | "agents" | "review";
+const STEP_LABELS: Record<StepId, string> = {
+  template: "Template", project: "Project", tools: "Tools", pipeline: "Pipeline", agents: "Agents", review: "Review",
+};
 
 const input = "w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-xs";
 
@@ -55,6 +61,15 @@ export function NewProjectWizard({ onClose, onCreated }: Props) {
   const [agents, setAgents] = useState<Record<string, { on: boolean; owner: string; email: string }>>({});
   const [people, setPeople] = useState<Record<string, { name: string; email: string }>>({});
   const [envDrafts, setEnvDrafts] = useState<Record<string, EnvDraft[]>>({}); // slot -> edited pipeline
+  const [pipeValues, setPipeValues] = useState<Record<string, string>>({}); // pipeline field -> value
+  const [pipeEdit, setPipeEdit] = useState(false); // the Jenkinsfiles are edited by hand
+  const [pipeFiles, setPipeFiles] = useState<Record<string, string>>({}); // path -> edited Jenkinsfile
+  const [preview, setPreview] = useState<PipelinePreview | null>(null);
+  const [fileTab, setFileTab] = useState("Jenkinsfile");
+  const [checks, setChecks] = useState<ToolCheck[] | null>(null);
+  const [checking, setChecking] = useState(false);
+  const [created, setCreated] = useState<Project | null>(null);
+  const { status: setup, retry } = useSetupStatus(created?.id ?? null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
 
@@ -69,6 +84,10 @@ export function NewProjectWizard({ onClose, onCreated }: Props) {
     setFields({});
     setValues({});
     setEnvDrafts({});
+    setPipeValues({});
+    setPipeEdit(false);
+    setPipeFiles({});
+    setChecks(null);
     setProviders(Object.fromEntries(t.slots.map((s) => [s.id, s.required ? s.providers[0].id : ""])));
     setAgents(Object.fromEntries(t.agents.map((a) => [a.role, { on: a.default || a.required, owner: "", email: "" }])));
     setPeople(Object.fromEntries(t.people.map((p) => [p.role, { name: "", email: "" }])));
@@ -77,6 +96,13 @@ export function NewProjectWizard({ onClose, onCreated }: Props) {
 
   const chosen = (slotId: string): TemplateProvider | undefined =>
     template?.slots.find((s) => s.id === slotId)?.providers.find((p) => p.id === providers[slotId]);
+
+  /** The generated pipeline applies once its tools are picked (Dev: Jenkins as CI). */
+  const hasPipeline =
+    !!template?.pipeline && Object.entries(template.pipeline.requires).every(([slot, pid]) => providers[slot] === pid);
+  const steps: StepId[] = ["template", "project", "tools", ...(hasPipeline ? (["pipeline"] as StepId[]) : []), "agents", "review"];
+  const cur: StepId = steps[Math.min(step, steps.length - 1)];
+  const pipeFields = (template?.pipeline?.fields ?? []).filter((f) => !f.cd_only || !!providers.cd);
 
   /** The MCP servers an agent of this role gets from the tools picked so far. */
   function mcpsFor(role: string): AgentMcp[] {
@@ -103,16 +129,16 @@ export function NewProjectWizard({ onClose, onCreated }: Props) {
     template ? [...template.agents.filter((a) => agents[a.role]?.on).map((a) => a.role), ...template.people.map((p) => p.role)] : [];
 
   /** What is still missing on a step, in words; "" when the step is complete. */
-  function missing(at: number): string {
-    if (!template) return at === 0 ? "Pick a template" : "";
+  function missing(at: StepId): string {
+    if (!template) return at === "template" ? "Pick a template" : "";
     const val = (f: TemplateField, v: string | undefined) => (v ?? fill(f.default, key)).trim();
-    if (at === 1) {
+    if (at === "project") {
       if (name.trim().length < 2) return "Project name is required";
       if (!/^[A-Z][A-Z0-9]{1,15}$/.test(key)) return "Project key: 2-16 letters or digits, starting with a letter";
       const f = template.fields.find((f) => f.required && !val(f, fields[f.key]));
       if (f) return `${f.label} is required`;
     }
-    if (at === 2) {
+    if (at === "tools") {
       for (const slot of template.slots) {
         const p = chosen(slot.id);
         if (!p) {
@@ -131,7 +157,7 @@ export function NewProjectWizard({ onClose, onCreated }: Props) {
         }
       }
     }
-    if (at === 3) {
+    if (at === "agents") {
       const req = template.agents.find((a) => a.required && !agents[a.role]?.on);
       if (req) return `The ${req.title} agent is required`;
       const roles = projectRoles();
@@ -143,7 +169,7 @@ export function NewProjectWizard({ onClose, onCreated }: Props) {
     return "";
   }
 
-  const blocker = missing(step);
+  const blocker = missing(cur) || (cur === "pipeline" && preview?.error ? preview.error : "");
 
   const body = useMemo(() => {
     if (!template) return null;
@@ -171,16 +197,39 @@ export function NewProjectWizard({ onClose, onCreated }: Props) {
         .filter((a) => agents[a.role]?.on)
         .map((a) => ({ role: a.role, owner: agents[a.role].owner.trim(), email: agents[a.role].email.trim() })),
       people: Object.fromEntries(Object.entries(people).map(([r, p]) => [r, { name: p.name.trim(), email: p.email.trim() }])),
+      ...(hasPipeline
+        ? { pipeline: { values: withDefaults(pipeFields, pipeValues), files: pipeEdit ? pipeFiles : {} } }
+        : {}),
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [template, name, key, description, fields, providers, values, agents, people, envDrafts]);
+  }, [template, name, key, description, fields, providers, values, agents, people, envDrafts, pipeValues, pipeEdit, pipeFiles]);
+
+  // The files and jobs the pipeline step shows, made by the server from the form as it is.
+  useEffect(() => {
+    if (!body || !hasPipeline || (cur !== "pipeline" && cur !== "review")) return;
+    const t = setTimeout(() => api.previewPipeline(body).then(setPreview).catch((e) => setError(String(e))), 250);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [body, cur]);
+
+  async function runChecks() {
+    if (!body) return;
+    setChecking(true);
+    try {
+      setChecks((await api.checkTools(body)).checks);
+    } catch (e) {
+      setChecks([{ name: "Check", ok: false, detail: String(e) }]);
+    } finally {
+      setChecking(false);
+    }
+  }
 
   async function create() {
     if (!body) return;
     setBusy(true);
     setError("");
     try {
-      onCreated(await api.createFromTemplate(body));
+      setCreated(await api.createFromTemplate(body)); // the form now shows the setup, step by step
     } catch (e) {
       const text = String(e).replace(/^Error: /, "");
       try {
@@ -341,14 +390,16 @@ export function NewProjectWizard({ onClose, onCreated }: Props) {
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between px-5 py-3 border-b border-[var(--border)]">
-          <div className="font-bold text-sm">New project{template ? ` · ${template.name}` : ""}</div>
+          <div className="font-bold text-sm">
+            {created ? `Setting up ${created.name}` : `New project${template ? ` · ${template.name}` : ""}`}
+          </div>
           <button onClick={onClose} className="p-1 text-[var(--text-muted)] hover:text-[var(--text)] cursor-pointer">
             <X className="w-4 h-4" />
           </button>
         </div>
 
         <div className="flex gap-1 px-5 pt-3">
-          {STEPS.map((s, i) => (
+          {(created ? [] : steps).map((s, i) => (
             <div
               key={s}
               className={`flex-1 text-center text-[11px] font-semibold py-1 rounded-md ${
@@ -359,13 +410,13 @@ export function NewProjectWizard({ onClose, onCreated }: Props) {
                     : "bg-[var(--surface-subtle)] text-[var(--text-muted)]"
               }`}
             >
-              {i + 1}. {s}
+              {i + 1}. {STEP_LABELS[s]}
             </div>
           ))}
         </div>
 
         <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
-          {step === 0 && (
+          {!created && cur === "template" && (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               {templates.map((t) => (
                 <button
@@ -390,7 +441,7 @@ export function NewProjectWizard({ onClose, onCreated }: Props) {
             </div>
           )}
 
-          {step === 1 && template && (
+          {!created && cur === "project" && template && (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               <div className="space-y-1">
                 <label className="text-[11px] font-semibold text-[var(--text-muted)]">Project name *</label>
@@ -416,7 +467,7 @@ export function NewProjectWizard({ onClose, onCreated }: Props) {
             </div>
           )}
 
-          {step === 2 && template && (
+          {!created && cur === "tools" && template && (
             <div className="space-y-3">
               <p className="text-[11px] text-[var(--text-muted)] flex items-center gap-1.5">
                 <Lock className="w-3 h-3" /> The tools are fixed once the project is created; only their credentials can be renewed.
@@ -465,7 +516,128 @@ export function NewProjectWizard({ onClose, onCreated }: Props) {
             </div>
           )}
 
-          {step === 3 && template && (
+          {!created && cur === "pipeline" && template?.pipeline && (
+            <div className="space-y-3">
+              <p className="text-[11px] text-[var(--text-muted)]">
+                Jarvis writes the Jenkinsfiles into the repository (through a merge request a maintainer merges) and makes
+                the Jenkins jobs that read them from <span className="font-mono">{values.vcs?.default_branch || "main"}</span>.
+                The platform starts the merge request test job itself: no GitLab webhook is needed.
+              </p>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                {pipeFields.map((f) => fieldInput(f, pipeValues[f.key], (v) => setPipeValues((p) => ({ ...p, [f.key]: v }))))}
+              </div>
+
+              <div className="rounded-xl border border-[var(--border)] p-3 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="text-xs font-semibold">Connections</div>
+                  <button
+                    onClick={runChecks}
+                    disabled={checking}
+                    className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] px-2.5 py-1 text-[11px] font-semibold cursor-pointer hover:border-[var(--accent)] disabled:opacity-50"
+                  >
+                    {checking ? <Loader2 className="w-3 h-3 animate-spin" /> : <PlugZap className="w-3 h-3" />} Check GitLab &amp; Jenkins
+                  </button>
+                </div>
+                {!checks && <div className="text-[11px] text-[var(--text-muted)]">Tries the tokens from the Tools step before anything is made.</div>}
+                {checks?.map((c) => (
+                  <div key={c.name} className="flex items-start gap-2 text-[11px]">
+                    {c.ok ? <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" /> : <XCircle className="w-3.5 h-3.5 text-red-600 shrink-0" />}
+                    <span className="font-semibold">{c.name}</span>
+                    <span className={c.ok ? "text-[var(--text-muted)]" : "text-red-600 dark:text-red-400"}>{c.detail}</span>
+                  </div>
+                ))}
+              </div>
+
+              {preview && !preview.error && (
+                <>
+                  <div className="rounded-xl border border-[var(--border)] p-3 space-y-1.5 text-[11px]">
+                    <div className="text-xs font-semibold">Jenkins jobs</div>
+                    {preview.jobs.map((j) => (
+                      <div key={j.name} className="flex flex-wrap gap-x-2">
+                        <span className="font-mono font-semibold text-[var(--accent)]">{j.name}</span>
+                        <span className="text-[var(--text-muted)]">{j.what}</span>
+                        <span className="font-mono text-[var(--text-muted)]">← {j.file}</span>
+                      </div>
+                    ))}
+                    <div className="text-[var(--text-muted)]">
+                      GitLab token stored in Jenkins as credential <span className="font-mono">{preview.credential}</span>.
+                    </div>
+                  </div>
+
+                  <div className="rounded-xl border border-[var(--border)] overflow-hidden">
+                    <div className="flex flex-wrap items-center gap-1 border-b border-[var(--border)] bg-[var(--surface-subtle)] px-2 py-1.5">
+                      {preview.files.map((f) => (
+                        <button
+                          key={f.repo + f.path}
+                          onClick={() => setFileTab(f.path)}
+                          className={`rounded-md px-2 py-0.5 text-[11px] font-mono cursor-pointer ${
+                            fileTab === f.path ? "bg-[var(--accent)] text-white" : "hover:bg-[var(--surface)]"
+                          }`}
+                          title={`${f.repo}/${f.path}`}
+                        >
+                          {f.path}
+                        </button>
+                      ))}
+                      <label className="ml-auto flex items-center gap-1.5 text-[11px] cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={pipeEdit}
+                          onChange={(e) => {
+                            setPipeEdit(e.target.checked);
+                            if (e.target.checked && Object.keys(pipeFiles).length === 0)
+                              setPipeFiles(Object.fromEntries(preview.files.filter((f) => f.path.endsWith("Jenkinsfile")).map((f) => [f.path, f.content])));
+                          }}
+                        />
+                        Edit the Jenkinsfiles by hand
+                      </label>
+                    </div>
+                    {(() => {
+                      const f = preview.files.find((x) => x.path === fileTab) ?? preview.files[0];
+                      if (!f) return null;
+                      const editable = pipeEdit && f.path.endsWith("Jenkinsfile");
+                      return (
+                        <div>
+                          <div className="px-3 py-1 text-[10px] text-[var(--text-muted)] border-b border-[var(--border)]">
+                            {f.repo}/{f.path}
+                            {f.if_missing
+                              ? " · written with the environments when the GitOps repository has none yet"
+                              : ` · through a merge request from ${preview.branch}`}
+                          </div>
+                          {editable ? (
+                            <textarea
+                              value={pipeFiles[f.path] ?? f.content}
+                              onChange={(e) => setPipeFiles((p) => ({ ...p, [f.path]: e.target.value }))}
+                              spellCheck={false}
+                              className="w-full h-72 bg-[var(--bg)] p-3 font-mono text-[11px] leading-relaxed outline-none"
+                            />
+                          ) : (
+                            <pre className="h-72 overflow-auto bg-[var(--bg)] p-3 font-mono text-[11px] leading-relaxed">
+                              {pipeEdit && pipeFiles[f.path] ? pipeFiles[f.path] : f.content}
+                            </pre>
+                          )}
+                        </div>
+                      );
+                    })()}
+                  </div>
+                </>
+              )}
+              {preview?.error && <div className="text-[11px] text-red-600">{preview.error}</div>}
+            </div>
+          )}
+
+          {created && (
+            <div className="space-y-3">
+              {!setup || setup.state === "none" ? (
+                <div className="flex items-center gap-2 text-xs text-[var(--text-muted)]">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" /> Starting…
+                </div>
+              ) : (
+                <SetupSteps status={setup} onRetry={retry} />
+              )}
+            </div>
+          )}
+
+          {!created && cur === "agents" && template && (
             <div className="space-y-2">
               {template.agents.map((a) => {
                 const st = agents[a.role];
@@ -530,7 +702,7 @@ export function NewProjectWizard({ onClose, onCreated }: Props) {
             </div>
           )}
 
-          {step === 4 && template && body && (
+          {!created && cur === "review" && template && body && (
             <div className="space-y-3 text-xs">
               <div className="rounded-xl border border-[var(--border)] p-3 space-y-1">
                 <div>
@@ -569,6 +741,18 @@ export function NewProjectWizard({ onClose, onCreated }: Props) {
                   </div>
                 ))}
               </div>
+              {hasPipeline && preview && !preview.error && (
+                <div className="rounded-xl border border-[var(--border)] p-3 space-y-1">
+                  <div className="font-semibold">Pipeline{pipeEdit ? " (Jenkinsfiles edited by hand)" : ""}</div>
+                  <div>
+                    Jenkins jobs: <span className="font-mono">{preview.jobs.map((j) => j.name).join(", ")}</span>
+                  </div>
+                  <div className="text-[var(--text-muted)]">
+                    Merge request from <span className="font-mono">{preview.branch}</span> with{" "}
+                    {preview.files.filter((f) => !f.if_missing).map((f) => f.path).join(", ")}: a maintainer merges it, then CI runs.
+                  </div>
+                </div>
+              )}
               <div className="rounded-xl border border-[var(--border)] p-3 space-y-1">
                 <div className="font-semibold">Agents</div>
                 {body.agents.map((a) => (
@@ -585,30 +769,50 @@ export function NewProjectWizard({ onClose, onCreated }: Props) {
         </div>
 
         <div className="flex items-center justify-between gap-3 px-5 py-3 border-t border-[var(--border)]">
-          <button
-            onClick={() => setStep((s) => s - 1)}
-            disabled={step === 0}
-            className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] px-3 py-1.5 text-xs font-semibold disabled:opacity-40 cursor-pointer"
-          >
-            <ChevronLeft className="w-3.5 h-3.5" /> Back
-          </button>
-          <span className="text-[11px] text-[var(--text-muted)] truncate">{blocker}</span>
-          {step < STEPS.length - 1 ? (
-            <button
-              onClick={() => setStep((s) => s + 1)}
-              disabled={!!blocker}
-              className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent)] text-white px-3 py-1.5 text-xs font-semibold disabled:opacity-40 cursor-pointer"
-            >
-              Next <ChevronRight className="w-3.5 h-3.5" />
-            </button>
+          {created ? (
+            <>
+              <span className="text-[11px] text-[var(--text-muted)]">
+                {setup?.state === "running"
+                  ? "You can open the project now: the steps go on, and the project page shows them."
+                  : setup?.state === "failed"
+                    ? "A step failed: Retry it here or later from the project page."
+                    : "Done."}
+              </span>
+              <button
+                onClick={() => onCreated(created)}
+                className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent)] text-white px-3 py-1.5 text-xs font-semibold cursor-pointer"
+              >
+                Open project <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+            </>
           ) : (
-            <button
-              onClick={create}
-              disabled={busy}
-              className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent)] text-white px-3 py-1.5 text-xs font-semibold disabled:opacity-40 cursor-pointer"
-            >
-              <Check className="w-3.5 h-3.5" /> {busy ? "Creating…" : "Create project"}
-            </button>
+            <>
+              <button
+                onClick={() => setStep((s) => s - 1)}
+                disabled={step === 0}
+                className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] px-3 py-1.5 text-xs font-semibold disabled:opacity-40 cursor-pointer"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" /> Back
+              </button>
+              <span className="text-[11px] text-[var(--text-muted)] truncate">{blocker}</span>
+              {step < steps.length - 1 ? (
+                <button
+                  onClick={() => setStep((s) => s + 1)}
+                  disabled={!!blocker}
+                  className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent)] text-white px-3 py-1.5 text-xs font-semibold disabled:opacity-40 cursor-pointer"
+                >
+                  Next <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+              ) : (
+                <button
+                  onClick={create}
+                  disabled={busy}
+                  className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent)] text-white px-3 py-1.5 text-xs font-semibold disabled:opacity-40 cursor-pointer"
+                >
+                  <Check className="w-3.5 h-3.5" /> {busy ? "Creating…" : "Create project"}
+                </button>
+              )}
+            </>
           )}
         </div>
       </div>

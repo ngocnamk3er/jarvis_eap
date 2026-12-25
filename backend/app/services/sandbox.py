@@ -28,7 +28,6 @@ from app.config import settings
 from app.db import get_conn
 
 API = "agents.x-k8s.io/v1beta1"
-ENV_FILE = Path(__file__).resolve().parents[3] / "infra" / "sandbox" / ".env"
 READ_MARKER = "bash -c " + shlex.quote('cat "$HOME/.jarvis-provisioned" 2>/dev/null')
 CHUNK = 48_000  # base64 characters per write: one argv string must stay under the kernel's 128 KiB
 
@@ -43,11 +42,7 @@ class SandboxError(Exception):
 def _router_token() -> str:
     if settings.sandbox_router_token:
         return settings.sandbox_router_token
-    if ENV_FILE.exists():
-        for line in ENV_FILE.read_text().splitlines():
-            if line.startswith("SANDBOX_ROUTER_TOKEN="):
-                return line.split("=", 1)[1].strip()
-    raise SandboxError(f"No sandbox router token: set SANDBOX_ROUTER_TOKEN or create {ENV_FILE}")
+    raise SandboxError("No sandbox router token: set SANDBOX_ROUTER_TOKEN in backend/.env (infra/sandbox/README.md)")
 
 
 def sandbox_name(server: dict[str, Any]) -> str:

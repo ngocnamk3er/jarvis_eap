@@ -1,19 +1,20 @@
 # Deploy cluster: minikube `pay-mvp` + registry + ArgoCD
 
 Where the projects' environments run. Each project brings its own pipeline (see `infra/shop/` for one): code and
-GitOps repository in GitLab, Jenkins jobs that test, build and bump versions (`infra/ci-tools/`), an ArgoCD
+GitOps repository in GitLab, Jenkins jobs that test, build and bump versions (generated with the project:
+`backend/app/services/pipeline.py`), an ArgoCD
 ApplicationSet that turns each `overlays/<env>` of the GitOps repository into an app. The environments are data: people
 add, change and remove them in **Deployments → Environments** (or on the project form) without touching code.
 
 ```
 human merges the MR in GitLab ──► platform starts Jenkins <key>-ci (GIT_SHA, DEPLOY_ENVS)
-                                   test → build & push 127.0.0.1:5001/<image>:<sha> → set-tag.sh per env
+                                   test → build & push 127.0.0.1:5001/<image>:<sha> → set_tag per env
                                                                         │
                                                    GitOps repository in GitLab
                                                                         │ ArgoCD (polls every 15 s)
                                                                         ▼
                                        app <key>-<env> in namespace <key>-<env>, NodePort from the project's range
-DEVOPS agent release(<env>) ──► Jenkins <key>-promote FROM/TO/TAG ──► set-tag.sh
+DEVOPS agent release(<env>) ──► Jenkins <key>-promote FROM/TO/TAG ──► set_tag (GitOps commit)
 protected env (production): TECH_LEAD/PO approves that exact version in Deployments first (used once, 2 h)
 ```
 
@@ -70,8 +71,8 @@ kubectl --context pay-mvp -n argocd scale deploy argocd-dex-server argocd-notifi
 kubectl --context pay-mvp -n argocd patch svc argocd-server -p \
   '{"spec":{"type":"NodePort","ports":[{"name":"http","port":80,"targetPort":8080,"nodePort":30480},{"name":"https","port":443,"targetPort":8080,"nodePort":30443}]}}'
 kubectl --context pay-mvp -n argocd rollout restart deploy argocd-server statefulset argocd-application-controller
-docker build -t jarvis-ci-tools:1 ../ci-tools                    # the container Jenkins jobs run git in
 ```
 
-Then set up each project's GitLab repositories, Jenkins jobs and ApplicationSet (for SHOP: `infra/shop/setup-gitlab.sh`).
+Then set up each project's GitLab repositories and ApplicationSet (for SHOP: `infra/shop/setup-gitlab.sh`); the
+platform makes its Jenkins jobs when the project is created.
 Jenkins must run as uid 1000: the jobs run tools in `docker run` containers with that uid.

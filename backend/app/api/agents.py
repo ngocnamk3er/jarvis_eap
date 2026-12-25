@@ -4,7 +4,7 @@ import base64
 import json
 from fastapi import APIRouter, HTTPException
 
-from app.db import PLAYWRIGHT_BLOCKED_TOOLS, PLAYWRIGHT_MCP_URL, get_conn, new_id
+from app.db import PLAYWRIGHT_BLOCKED_TOOLS, get_conn, new_id
 from app.models import (
     AgentConfigOut,
     AgentConfigUpdate,
@@ -186,7 +186,8 @@ async def discover_mcp(mcp_id: str):
                 "UPDATE mcp_servers SET discovered_tools_json = ?, tool_schemas_json = ? WHERE id = ?",
                 (json.dumps(names), json.dumps(tools), mcp_id),
             )
-            if mcp["url"].rstrip("/") == PLAYWRIGHT_MCP_URL and not mcp["allowed_tools"]:
+            # a Playwright MCP, wherever it runs: its tools that reach the host are not handed to agents
+            if set(names) & set(PLAYWRIGHT_BLOCKED_TOOLS) and not mcp["allowed_tools"]:
                 allowed = [n for n in names if n not in PLAYWRIGHT_BLOCKED_TOOLS]
                 conn.execute("UPDATE mcp_servers SET allowed_tools_json = ? WHERE id = ?", (json.dumps(allowed), mcp_id))
     return {"ok": ok, "tools": names if ok else mcp["discovered_tools"], "detail": detail}

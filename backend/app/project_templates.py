@@ -17,11 +17,36 @@ from app.db import JENKINS_READ_TOOLS, PLAYWRIGHT_BLOCKED_TOOLS
 
 
 def _f(key: str, label: str, kind: str = "text", *, required: bool = True, default: str = "",
-       placeholder: str = "", help: str = "") -> dict[str, Any]:
+       placeholder: str = "", help: str = "", cd_only: bool = False) -> dict[str, Any]:
     """A field the creator fills in. kind: text | url | secret. Defaults may use {key} (the project key,
-    lower case)."""
-    return {"key": key, "label": label, "kind": kind, "required": required, "default": default,
-            "placeholder": placeholder, "help": help}
+    lower case). cd_only: a pipeline field that matters only when the project deploys (a CD tool is picked)."""
+    out = {"key": key, "label": label, "kind": kind, "required": required, "default": default,
+           "placeholder": placeholder, "help": help}
+    if cd_only:
+        out["cd_only"] = True
+    return out
+
+
+# The pipeline a Dev project is made with (services/pipeline.py writes it): Jenkinsfiles in the code repository,
+# Jenkins jobs that read them from there, and (with CD) the base of the GitOps repository.
+PIPELINE = {
+    "requires": {"ci": "jenkins"},
+    "fields": [
+        _f("jenkins_gitlab_url", "GitLab URL seen from Jenkins", "url", required=False,
+           placeholder="same as the GitLab URL",
+           help="Where Jenkins reaches GitLab, if not at the same address (e.g. http://gitlab:8929 when both run in "
+                "Docker)"),
+        _f("mr_job", "Merge request test job", default="{key}-mr-ci"),
+        _f("test_image", "Test image", default="python:3.13-slim",
+           help="The Docker image the tests run in, with the repository as the working directory"),
+        _f("test_command", "Test command", default="pip install -q --user pytest && python -m pytest -q -p no:cacheprovider"),
+        _f("dockerfile", "Dockerfile", default="Dockerfile", help="Path in the repository; the build context is its folder"),
+        _f("registry", "Image registry (Jenkins pushes to)", default="127.0.0.1:5001", cd_only=True),
+        _f("registry_pull", "Image registry (the cluster pulls from)", default="192.168.77.250:5000", cd_only=True),
+        _f("app_port", "Port the app listens on", default="8080", cd_only=True),
+        _f("health_path", "Health check path", default="/health", cd_only=True),
+    ],
+}
 
 
 DEFAULT_ENVIRONMENTS = [
@@ -152,6 +177,7 @@ DEV_TEMPLATE: dict[str, Any] = {
             ],
         },
     ],
+    "pipeline": PIPELINE,
     "agents": [
         {"role": "PO", "title": "Product Owner", "default": True, "required": False},
         {"role": "PM", "title": "Project Manager (coordinates the others)", "default": True, "required": False},
@@ -258,6 +284,7 @@ def public(template: dict[str, Any]) -> dict[str, Any]:
 
     return {
         **{k: template[k] for k in ("id", "name", "description", "fields", "agents", "people")},
+        **({"pipeline": template["pipeline"]} if template.get("pipeline") else {}),
         "slots": [{**{k: s[k] for k in ("id", "label", "required")},
                    "providers": [provider(p) for p in s["providers"]]} for s in template["slots"]],
     }

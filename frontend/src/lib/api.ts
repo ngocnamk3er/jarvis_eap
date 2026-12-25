@@ -27,6 +27,7 @@ export interface TemplateField {
   default: string; // may contain {key} / {KEY}: the project key
   placeholder: string;
   help: string;
+  cd_only?: boolean; // pipeline fields that matter only when a CD tool is picked
 }
 
 /** One environment of a new project's pipeline, as the creation form sends it. */
@@ -69,13 +70,29 @@ export interface ProjectTemplate {
   slots: TemplateSlot[];
   agents: { role: RoleType; title: string; default: boolean; required: boolean }[];
   people: { role: RoleType; title: string; maintainer?: boolean }[];
+  pipeline?: { requires: Record<string, string>; fields: TemplateField[] }; // Dev: the generated CI/CD pipeline
 }
 
-export interface WorkspaceSetupStatus {
-  state: "none" | "running" | "done";
-  report: string[];
-  started_at?: string;
-  finished_at?: string;
+export interface PipelinePreview {
+  files: { path: string; repo: string; content: string; if_missing?: boolean }[];
+  jobs: { name: string; what: string; file: string }[];
+  credential?: string;
+  branch?: string;
+  error: string | null;
+}
+
+export interface ToolCheck {
+  name: string;
+  ok: boolean;
+  detail: string;
+}
+
+export type SetupStepState = "pending" | "running" | "done" | "failed" | "skipped";
+
+export interface SetupStatus {
+  state: "none" | "running" | "done" | "failed";
+  steps: { id: string; label: string; state: SetupStepState; detail: string; link: string }[];
+  todo: { key: string; text: string; link: string }[];
 }
 
 export interface ProjectFromTemplate {
@@ -87,6 +104,7 @@ export interface ProjectFromTemplate {
   slots: Record<string, { provider: string; values: Record<string, string>; environments?: EnvDraft[] }>;
   agents: { role: RoleType; owner: string; email: string }[];
   people: Record<string, { name: string; email: string }>;
+  pipeline?: { values: Record<string, string>; files: Record<string, string> };
 }
 
 export interface ProjectTool {
@@ -368,8 +386,13 @@ export const api = {
       method: "PUT",
       body: JSON.stringify({ values }),
     }),
-  workspaceSetupStatus: (projectId: string) =>
-    req<WorkspaceSetupStatus>(`/api/projects/${projectId}/workspaces/status`),
+  setupStatus: (projectId: string) => req<SetupStatus>(`/api/projects/${projectId}/setup`),
+  retrySetupStep: (projectId: string, step: string) =>
+    req<SetupStatus>(`/api/projects/${projectId}/setup/${step}/retry`, { method: "POST" }),
+  previewPipeline: (body: ProjectFromTemplate) =>
+    req<PipelinePreview>("/api/projects/pipeline-preview", { method: "POST", body: JSON.stringify(body) }),
+  checkTools: (body: ProjectFromTemplate) =>
+    req<{ checks: ToolCheck[] }>("/api/projects/check-tools", { method: "POST", body: JSON.stringify(body) }),
   discoverTool: (projectId: string, toolId: string) =>
     req<{ ok: boolean; tools: string[]; detail: string }>(`/api/projects/${projectId}/tools/${toolId}/discover`, {
       method: "POST",

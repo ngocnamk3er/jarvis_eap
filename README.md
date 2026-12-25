@@ -2,7 +2,7 @@
 
 > Picking this up again? Read [docs/HANDOVER.md](docs/HANDOVER.md) first (state, restart steps, open decisions).
 
-An agent-native multi-role engineering web platform built with **Next.js (Light/Dark theme)** + **FastAPI** + **SQLite** + **LangGraph agents (LangChain `create_agent` + deepagents middleware)** + **Kata sandboxes (one microVM per agent)** + **HTTP MCP Client**.
+An agent-native multi-role engineering web platform built with **Next.js (Light/Dark theme)** + **FastAPI** + **Postgres** + **LangGraph agents (LangChain `create_agent` + deepagents middleware)** + **Kata sandboxes (one microVM per agent)** + **HTTP MCP Client**.
 
 ## Key Capabilities
 - **Start Here Guided Home** — Clear 3-step onboarding so any team member immediately understands the workflow.
@@ -24,6 +24,15 @@ An agent-native multi-role engineering web platform built with **Next.js (Light/
 - **A model is required** — Set `LLM_API_KEY` (and `LLM_BASE_URL`, `LLM_MODEL`) in `backend/.env`. Without one the agents only answer that no model is configured.
 
 ## Quick Start
+
+### 0. Database (Postgres — 127.0.0.1:5433)
+```bash
+cd jarvis-platform-mvp/infra/postgres
+(umask 077; echo "POSTGRES_PASSWORD=$(openssl rand -hex 24)" > .env)   # once
+docker compose up -d
+# backend/.env: DATABASE_URL=postgresql://jarvis:<that password>@127.0.0.1:5433/jarvis
+```
+The backend creates its tables on start. Tests use their own database `jarvis_test` on the same server.
 
 ### 1. Backend (FastAPI — port 8000)
 ```bash

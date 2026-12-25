@@ -1,17 +1,15 @@
 from __future__ import annotations
 
-import asyncio
 import json
-import logging
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
 
 from app.config import settings
-from app.db import add_jira_mcp, get_conn, new_id, now_iso
+from app.db import add_jira_mcp, get_conn, new_id
 from app.models import MemberCreate, MemberOut, ProjectFromTemplate, ProjectOut, ToolCredentials
 from app.project_templates import TEMPLATES, public
-from app.services import code_host, project_setup
+from app.services import environments, project_setup, setup_run
 
 router = APIRouter(prefix="/api/projects", tags=["projects"])
 
@@ -34,29 +32,16 @@ def list_templates():
     return [public(t) for t in TEMPLATES.values()]
 
 
-log = logging.getLogger(__name__)
-
-# Workspaces being set up for new projects (this process only): project id -> state, report lines
-_workspace_jobs: dict[str, dict[str, Any]] = {}
-_workspace_tasks: set[asyncio.Task] = set()
-
-
-async def _start_workspaces(project_id: str) -> None:
-    job = _workspace_jobs[project_id]
-    try:
-        job["report"] = await code_host.start_workspaces(project_id)
-    except Exception as exc:  # noqa: BLE001 - a background job reports, it does not raise
-        log.exception("workspaces of %s", project_id)
-        job["report"] = [f"Could not set up the workspaces: {exc}"]
-    job["state"], job["finished_at"] = "done", now_iso()
+@router.post("/pipeline-preview")
+def pipeline_preview(body: dict[str, Any]):
+    """The Jenkinsfiles, GitOps base and Jenkins jobs an unfinished creation form would make."""
+    return project_setup.preview_pipeline(body)
 
 
-def start_workspaces_later(project_id: str) -> None:
-    """Clone the local workspaces and create the sandboxes after the response: Kata VMs take a minute each."""
-    _workspace_jobs[project_id] = {"state": "running", "report": [], "started_at": now_iso(), "finished_at": ""}
-    task = asyncio.create_task(_start_workspaces(project_id))
-    _workspace_tasks.add(task)
-    task.add_done_callback(_workspace_tasks.discard)
+@router.post("/check-tools")
+async def check_tools(body: dict[str, Any]):
+    """Try the GitLab and Jenkins credentials of a creation form before anything is made."""
+    return {"checks": await project_setup.check_tools(body)}
 
 
 @router.post("/from-template", response_model=ProjectOut)
@@ -65,17 +50,39 @@ async def create_from_template(body: ProjectFromTemplate):
         pid = project_setup.create(body.model_dump())
     except project_setup.SetupError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    await project_setup.discover_all(pid)
-    if settings.start_workspaces_on_create:
-        start_workspaces_later(pid)
+    envs = environments.list_envs(pid)
+    setup_run.start(pid, f"base/ and overlays {', '.join(e['name'] for e in envs)} committed" if envs else "")
     with get_conn() as conn:
         return _out(conn.execute("SELECT * FROM projects WHERE id = ?", (pid,)).fetchone())
 
 
-@router.get("/{project_id}/workspaces/status")
-def workspaces_status(project_id: str):
-    """How the setting up of a new project's workspaces went (none: nothing was started by this process)."""
-    return _workspace_jobs.get(project_id, {"state": "none", "report": []})
+@router.post("/{project_id}/pipeline")
+async def adopt_pipeline(project_id: str, body: dict[str, Any]):
+    """Give an existing GitLab + Jenkins project the generated pipeline: replaces its Jenkins jobs with ones that read
+    the Jenkinsfiles from the repository and opens the merge request that adds them (body: {values, files})."""
+    try:
+        project_setup.adopt_pipeline(project_id, body)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except project_setup.SetupError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return setup_run.start_pipeline(project_id)
+
+
+@router.get("/{project_id}/setup")
+def setup_status(project_id: str):
+    """How the setting up of a new project goes, step by step (state none: nothing started by this process)."""
+    return setup_run.status(project_id)
+
+
+@router.post("/{project_id}/setup/{step}/retry")
+async def setup_retry(project_id: str, step: str):
+    try:
+        return setup_run.retry(project_id, step)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.get("/{project_id}/tools")

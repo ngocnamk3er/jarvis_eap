@@ -20,7 +20,6 @@ import os
 import re
 import secrets
 import time
-from pathlib import Path
 from typing import Any
 
 from app.config import settings
@@ -60,7 +59,7 @@ class PreviewError(Exception):
 
 def _key() -> bytes:
     """The signing key, made once and kept next to the database (mode 600)."""
-    path = Path(settings.database_path).resolve().parent / "preview.key"
+    path = settings.data_path / "preview.key"
     if not path.exists():
         path.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)

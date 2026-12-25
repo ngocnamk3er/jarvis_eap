@@ -39,9 +39,9 @@ def client(tmp_path: Path, monkeypatch):
     from app.config import settings
 
     fake_sandboxes(monkeypatch, tmp_path / "sandboxes")
-    settings.database_path = str(tmp_path / "test_platform.db")
     settings.llm_api_key = ""  # no model: tests that need an agent script it (_script)
     settings.start_workspaces_on_create = False
+    settings.mr_watch_seconds = 0  # no background merge request watcher
     from app.main import app
     from tests.demo_seed import seed_demo_project
 
@@ -566,7 +566,8 @@ def _gitops_project(client, tmp_path):
     subprocess.run(["git", "push", "-q", str(repo), "main"], cwd=work, check=True)
     cfg = {"jenkins_url": "http://jenkins", "ci_job": "ci", "promote_job": "promote", "argocd_url": "",
            "gitops_repo": str(repo), "namespace_prefix": "pay-", "env_url_template": "http://node:{node_port}",
-           "node_ports": [30081, 30099],
+           "node_ports": [30081, 30099], "image": "pay-refunds", "image_registry": "192.168.77.250:5000",
+           "app_name": "refunds",
            "envs": [{"name": n, "url": f"http://node:{p}"} for n, p in
                     (("dev", 30081), ("staging", 30082), ("production", 30083))]}
     with get_conn() as conn:

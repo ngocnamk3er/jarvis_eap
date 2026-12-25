@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
-# Off-machine backup of backend/data (database, bare repos, workspaces, screenshots, earlier DB backups), plus a
+# Off-machine backup of the platform's Postgres database (pg_dump, agent checkpoints included) and backend/data
+# (screenshots, preview key, archives, earlier SQLite backups), plus a
 # second file of what lives elsewhere and cannot be rebuilt from git ("extras"):
 #   - every .env of the repo (secrets: model keys, Penpot MCP key, ...), at its path in the repo;
 #   GitLab, Jenkins, ArgoCD, Penpot and their plugins are not copied: they are set up again on the new machine.
 #
-# 1. snapshot: the live SQLite database through its backup API (consistent while the backend runs), the rest copied
-#    as is, minus what can be reinstalled (.venv, node_modules, caches);
+# 1. snapshot: pg_dump of the live database (consistent while the backend runs) as data/platform.pgdump, the rest of
+#    backend/data copied as is, minus what can be reinstalled (.venv, node_modules, caches);
 # 2. tar + gzip, then gpg AES-256 with the passphrase in $PASS_FILE: nothing in it is readable on GitHub;
 # 3. pushed as the only commit of branch `backup-data` of the GitHub repo (force-push: only the latest backup is
 #    kept, so the repo does not grow);
-# 4. verified: fetched back, decrypted, archive listed, database integrity-checked.
+# 4. verified: fetched back, decrypted, archive listed, the dump read back by pg_restore.
 #
 # Restore: see docs/HANDOVER.md, "Sao lưu".
 set -euo pipefail
@@ -19,6 +20,7 @@ DATA="$ROOT/backend/data"
 REMOTE="${BACKUP_REMOTE:-git@github.com:ngocnamk3er/jarvis_eap.git}"
 BRANCH="${BACKUP_BRANCH:-backup-data}"
 PASS_FILE="${BACKUP_PASS_FILE:-$HOME/.config/jarvis-mvp/backup-passphrase}"
+PG_CONTAINER="${PG_CONTAINER:-jarvis-postgres}"   # infra/postgres
 STAMP="$(date +%Y-%m-%d-%H%M)"
 NAME="jarvis-mvp-data-$STAMP.tar.gz.gpg"
 EXTRAS="jarvis-mvp-extras-$STAMP.tar.gz.gpg"
@@ -36,12 +38,9 @@ mkdir -p "$WORK/snap/data" "$WORK/push"
 
 # 1. snapshot
 tar -C "$DATA" --exclude=.venv --exclude=node_modules --exclude=__pycache__ --exclude=.pytest_cache \
-    --exclude=./platform.db --exclude=./platform.db-journal --exclude=./platform.db-wal --exclude=./platform.db-shm \
-    --exclude=./checkpoints.sqlite --exclude=./checkpoints.sqlite-wal --exclude=./checkpoints.sqlite-shm \
     -cf - . | tar -C "$WORK/snap/data" -xf -
-sqlite3 "$DATA/platform.db" ".backup '$WORK/snap/data/platform.db'"
-# agent conversations (LangGraph checkpoints), written live in WAL mode
-[ ! -f "$DATA/checkpoints.sqlite" ] || sqlite3 "$DATA/checkpoints.sqlite" ".backup '$WORK/snap/data/checkpoints.sqlite'"
+# the database, agent conversations (LangGraph checkpoints) included; restore: pg_restore -d <empty db> platform.pgdump
+docker exec "$PG_CONTAINER" pg_dump -U jarvis -d jarvis -Fc > "$WORK/snap/data/platform.pgdump"
 
 # 1b. extras
 X="$WORK/xsnap/extras"
@@ -88,6 +87,7 @@ for f in "$NAME" "$EXTRAS"; do
   gpg --batch --quiet --pinentry-mode loopback --passphrase-file "$PASS_FILE" -d "$WORK/check/$f" | tar -C "$WORK/restored" -xzf -
 done
 FILES=$(find "$WORK/restored" -type f | wc -l)
-OK=$(sqlite3 "$WORK/restored/data/platform.db" "PRAGMA integrity_check")
-PROJECT=$(sqlite3 "$WORK/restored/data/platform.db" "SELECT id FROM projects LIMIT 1")
-echo "pushed $NAME + $EXTRAS (${SIZE} MB) to $BRANCH; verified from GitHub: $FILES files, db $OK, project $PROJECT"
+TABLES=$(docker exec -i "$PG_CONTAINER" pg_restore -l < "$WORK/restored/data/platform.pgdump" | grep -c " TABLE DATA ")
+PROJECTS=$(docker exec -i "$PG_CONTAINER" pg_restore -a -t projects -f - < "$WORK/restored/data/platform.pgdump" \
+           | sed -n '/^COPY public.projects/,/^\\\./p' | grep -vc '^COPY\|^\\\.')
+echo "pushed $NAME + $EXTRAS (${SIZE} MB) to $BRANCH; verified from GitHub: $FILES files, dump with $TABLES tables, $PROJECTS project(s)"

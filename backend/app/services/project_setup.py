@@ -11,14 +11,13 @@ import asyncio
 import base64
 import json
 import re
-import sqlite3
 from typing import Any
 from urllib.parse import urlparse
 
 from app.config import settings
-from app.db import DEFAULT_MOCK_STATUS_MAP, add_jira_mcp, get_conn, new_id, now_iso
+from app.db import DEFAULT_MOCK_STATUS_MAP, Conn, Row, add_jira_mcp, get_conn, new_id, now_iso
 from app.project_templates import AGENT_PROMPTS, TEMPLATES
-from app.services import environments
+from app.services import environments, pipeline
 from app.services.mcp_client import discover_mcp_tools
 
 KEY_RE = re.compile(r"^[A-Z][A-Z0-9]{1,15}$")
@@ -170,7 +169,157 @@ def plan(body: dict[str, Any]) -> dict[str, Any]:
         scope = scope_hosts(fields["target_url"], fields.get("extra_scope", ""))
     return {"template": template, "name": name, "key": key, "description": str(body.get("description") or ""),
             "fields": fields, "chosen": chosen, "agents": agents, "people": people,
-            "scope": scope, "environments": envs}
+            "scope": scope, "environments": envs, "pipeline": _plan_pipeline(template, key, chosen, body)}
+
+
+def _plan_pipeline(template: dict[str, Any], key: str, chosen: dict[str, Any], body: dict[str, Any]
+                   ) -> dict[str, Any] | None:
+    """The pipeline to make with the project (services/pipeline.py): its context and any Jenkinsfile edited by hand."""
+    spec = template.get("pipeline")
+    if not spec or any(chosen.get(s, ({}, {}))[0].get("id") != pid for s, pid in spec["requires"].items()):
+        return None
+    given = body.get("pipeline") or {}
+    has_cd = "cd" in chosen
+    fields = [f for f in spec["fields"] if has_cd or not f.get("cd_only")]
+    values = _values(fields, given.get("values") or {}, key, "Pipeline")
+    try:
+        ctx = pipeline.context(key, chosen["vcs"][1], chosen["ci"][1], chosen["cd"][1] if has_cd else None, values)
+    except pipeline.PipelineError as exc:
+        raise SetupError(f"Pipeline: {exc}") from exc
+    known = set(pipeline.render(ctx))
+    edited = {path: str(text) for path, text in (given.get("files") or {}).items() if str(text).strip()}
+    if set(edited) - known:
+        raise SetupError(f"Pipeline: there is no file {', '.join(sorted(set(edited) - known))} to edit")
+    return {"ctx": ctx, "files": edited}
+
+
+def pipeline_files(cfg: dict[str, Any]) -> dict[str, str]:
+    """The Jenkinsfiles of a project's pipeline: as generated, with the ones edited by hand on the form."""
+    spec = cfg.get("pipeline") or {}
+    return {**pipeline.render(spec["ctx"]), **(spec.get("files") or {})} if spec.get("ctx") else {}
+
+
+def adopt_pipeline(project_id: str, given: dict[str, Any]) -> dict[str, Any]:
+    """Give a project made before the generated pipeline (GitLab + Jenkins, maybe ArgoCD) one: the same fields as the
+    form's Pipeline step (`values`, and Jenkinsfiles edited by hand in `files`). Stores it on the project; the
+    Jenkins jobs and the merge request are made by setup_run.start_pipeline. Its existing GitOps base stays."""
+    from app.project_templates import DEV_TEMPLATE
+
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+    if not row:
+        raise LookupError("Project not found")
+    project = dict(row)
+    cfg = json.loads(project["deploy_json"]) if project.get("deploy_json") else {}
+    if project["git_mode"] != "gitlab" or not cfg.get("jenkins_url") or not cfg.get("ci_job"):
+        raise SetupError("The generated pipeline needs a project on GitLab with Jenkins")
+    key = project["key"]
+    vcs = {"base_url": project["git_base_url"], "project_path": project["git_project_path"],
+           "token": project["git_token"], "default_branch": project["git_default_branch"] or "main"}
+    ci = {"url": cfg["jenkins_url"], "ci_job": cfg["ci_job"]}
+    cd = {"gitops_repo": cfg["gitops_repo"], "promote_job": cfg["promote_job"]} if cfg.get("gitops_repo") else None
+    fields = [f for f in DEV_TEMPLATE["pipeline"]["fields"] if cd or not f.get("cd_only")]
+    values = _values(fields, given.get("values") or {}, key, "Pipeline")
+    try:
+        ctx = pipeline.context(key, vcs, ci, cd, values)
+    except pipeline.PipelineError as exc:
+        raise SetupError(f"Pipeline: {exc}") from exc
+    # the names already in its GitOps base
+    ctx.update(app_name=cfg.get("app_name") or ctx["app_name"], image=cfg.get("image") or ctx["image"])
+    edited = {path: str(text) for path, text in (given.get("files") or {}).items() if str(text).strip()}
+    if set(edited) - set(pipeline.render(ctx)):
+        raise SetupError(f"Pipeline: there is no file {', '.join(sorted(set(edited) - set(pipeline.render(ctx))))}")
+    cfg.update(mr_job=ctx["mr_job"], pipeline={"ctx": ctx, "files": edited})
+    if ctx["has_cd"]:
+        cfg["image_registry"] = ctx["registry_pull"]
+    with get_conn() as conn:
+        conn.execute("UPDATE projects SET deploy_json = ? WHERE id = ?", (json.dumps(cfg), project_id))
+    return ctx
+
+
+def _lenient(template: dict[str, Any], body: dict[str, Any], key: str) -> tuple[dict[str, Any], dict[str, str]]:
+    """The tools picked so far on an unfinished form, with defaults (and placeholders for what is still empty)."""
+    chosen: dict[str, Any] = {}
+    for slot in template["slots"]:
+        pick = (body.get("slots") or {}).get(slot["id"]) or {}
+        provider = next((p for p in slot["providers"] if p["id"] == pick.get("provider")), None)
+        if provider:
+            given = pick.get("values") or {}
+            chosen[slot["id"]] = (provider, {f["key"]: str(given.get(f["key"]) or "").strip()
+                                             or _fill(f["default"], key) or f"<{f['label']}>"
+                                             for f in provider["fields"]})
+    spec = template.get("pipeline") or {"fields": []}
+    given = (body.get("pipeline") or {}).get("values") or {}
+    values = {f["key"]: str(given.get(f["key"]) or "").strip() or _fill(f["default"], key) for f in spec["fields"]}
+    return chosen, values
+
+
+def preview_pipeline(body: dict[str, Any]) -> dict[str, Any]:
+    """What the pipeline step of the form shows: the files and jobs this request would make (no checks of the
+    fields beyond what the files need)."""
+    template = TEMPLATES.get(body.get("template", ""))
+    key = str(body.get("key") or "").strip().upper() or "KEY"
+    if not template or not template.get("pipeline"):
+        return {"files": [], "jobs": [], "error": "This template has no pipeline"}
+    chosen, values = _lenient(template, body, key)
+    if chosen.get("ci", ({}, {}))[0].get("id") != "jenkins" or "vcs" not in chosen:
+        return {"files": [], "jobs": [], "error": "Pick GitLab and Jenkins on the Tools step first"}
+    try:
+        ctx = pipeline.context(key, chosen["vcs"][1], chosen["ci"][1], chosen.get("cd", (None, None))[1], values)
+    except pipeline.PipelineError as exc:
+        return {"files": [], "jobs": [], "error": str(exc)}
+    files = [{"path": path, "repo": ctx["app_path"], "content": text} for path, text in pipeline.render(ctx).items()]
+    if ctx["has_cd"]:
+        files += [{"path": path, "repo": ctx["deploy_path"], "content": text, "if_missing": True}
+                  for path, text in pipeline.gitops_base(ctx).items()]
+    return {"files": files, "jobs": pipeline.jobs(ctx), "credential": ctx["credential_id"],
+            "branch": pipeline.PIPELINE_BRANCH, "error": None}
+
+
+async def check_tools(body: dict[str, Any]) -> list[dict[str, Any]]:
+    """Try the GitLab and Jenkins credentials on the form before anything is made. One line per check."""
+    from app.services.code_host import CodeHostError, RestGitLab
+
+    template = TEMPLATES.get(body.get("template", ""))
+    key = str(body.get("key") or "").strip().upper() or "KEY"
+    if not template:
+        return [{"name": "Template", "ok": False, "detail": "Pick a template"}]
+    chosen, values = _lenient(template, body, key)
+    out: list[dict[str, Any]] = []
+    if "vcs" in chosen:
+        v = chosen["vcs"][1]
+        fake = {"id": "", "git_base_url": v["base_url"], "git_project_path": v["project_path"], "git_token": v["token"],
+                "git_default_branch": v["default_branch"]}
+        try:
+            host = RestGitLab(fake)
+            who = await host.whoami()
+            sha = await host.branch_sha(host.default_branch)
+            out.append({"name": "GitLab", "ok": True, "detail": who + ("" if sha else
+                        f"; no {host.default_branch} branch yet (the pipeline becomes its first commit)")})
+        except CodeHostError as exc:
+            out.append({"name": "GitLab", "ok": False, "detail": str(exc)})
+        if "cd" in chosen:
+            repo = chosen["cd"][1]["gitops_repo"].removesuffix(".git").rstrip("/")
+            base = v["base_url"].rstrip("/")
+            try:
+                if not repo.startswith(base + "/"):
+                    raise CodeHostError(f"not on {base}")
+                deploy = RestGitLab({**fake, "git_project_path": repo[len(base) + 1:]})
+                out.append({"name": "GitOps repository", "ok": True, "detail": await deploy.whoami()})
+            except CodeHostError as exc:
+                out.append({"name": "GitOps repository", "ok": False, "detail": str(exc)})
+    if chosen.get("ci", ({}, {}))[0].get("id") == "jenkins":
+        v = chosen["ci"][1]
+        auth = _headers("basic", v).get("Authorization", "")
+        try:
+            who = await pipeline.check_jenkins(v["url"].rstrip("/"), auth)
+            names = [values.get("mr_job") or "", v["ci_job"]] + ([chosen["cd"][1]["promote_job"]] if "cd" in chosen else [])
+            there = [n for n in names if n and await pipeline.job_exists(v["url"].rstrip("/"), auth, n)]
+            out.append({"name": "Jenkins", "ok": True, "detail": f"signed in as {who}" + (
+                f"; {', '.join(there)} already exist and will be replaced" if there else "")})
+        except pipeline.PipelineError as exc:
+            out.append({"name": "Jenkins", "ok": False, "detail": str(exc)})
+    return out
 
 
 def _project_row(p: dict[str, Any]) -> dict[str, Any]:
@@ -201,6 +350,11 @@ def _project_row(p: dict[str, Any]) -> dict[str, Any]:
                           env_url_template=cd["env_url_template"], node_ports=_node_ports(cd["node_ports"]),
                           # the names in the GitOps base: Deployment/Service <app_name>, image <image>
                           app_name=p["key"].lower(), image=f"{p['key'].lower()}-app")
+        if p.get("pipeline"):
+            ctx = p["pipeline"]["ctx"]
+            deploy.update(mr_job=ctx["mr_job"], pipeline=p["pipeline"])
+            if ctx["has_cd"]:
+                deploy["image_registry"] = ctx["registry_pull"]
         row["deploy_json"] = json.dumps(deploy)
     return row
 
@@ -227,7 +381,7 @@ def _tool_rows(p: dict[str, Any], project_id: str) -> list[dict[str, Any]]:
     return rows
 
 
-def workspace_server(conn: sqlite3.Connection, project_id: str, name: str, member_id: str) -> str:
+def workspace_server(conn: Conn, project_id: str, name: str, member_id: str) -> str:
     """The member's sandbox (a Kata VM, created when the project's workspaces start). Agents run nowhere else."""
     from app.services.sandbox import sandbox_name
 
@@ -282,8 +436,9 @@ def create(body: dict[str, Any]) -> str:
         # The overlays go to the GitOps repository (on GitLab: with the project's token, so after the insert). If
         # that fails the project is not made: a project whose pipeline exists only half is worse than none.
         cfg = {**json.loads(row["deploy_json"]), "project_id": pid}
+        base = pipeline.gitops_base(p["pipeline"]["ctx"]) if p.get("pipeline") else None
         try:
-            environments.write_initial(pid, cfg, p["environments"], "platform")
+            environments.write_initial(pid, cfg, p["environments"], "platform", base=base)
         except environments.EnvError as exc:
             with get_conn() as conn:
                 conn.execute("DELETE FROM projects WHERE id = ?", (pid,))
@@ -297,7 +452,7 @@ def _mask(headers: dict[str, str]) -> dict[str, str]:
     return {k: "••••" for k in headers}
 
 
-def tool_out(r: sqlite3.Row) -> dict[str, Any]:
+def tool_out(r: Row) -> dict[str, Any]:
     return {
         "id": r["id"], "slot": r["slot"], "provider": r["provider"], "kind": r["kind"], "name": r["name"],
         "category": r["category"], "description": r["description"], "url": r["url"],
@@ -316,7 +471,7 @@ def list_tools(project_id: str) -> list[dict[str, Any]]:
     return [tool_out(r) for r in rows]
 
 
-def mcps_for_role(conn: sqlite3.Connection, project_id: str, role: str) -> list[dict[str, Any]]:
+def mcps_for_role(conn: Conn, project_id: str, role: str) -> list[dict[str, Any]]:
     """The project's MCP tools an agent of this role gets, in the shape agent_runner uses."""
     out = []
     for r in conn.execute("SELECT * FROM project_tools WHERE project_id = ? AND kind = 'mcp'", (project_id,)):

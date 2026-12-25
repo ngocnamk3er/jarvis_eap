@@ -1,18 +1,25 @@
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api import agents, code, deploy, mock_jira_mcp, projects, servers, spec, workspace
 from app.config import settings
-from app.db import init_db
+from app.db import close_pool, init_db
+from app.services import agent_graph, mr_ci
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     init_db()
+    watcher = asyncio.create_task(mr_ci.watch()) if settings.mr_watch_seconds > 0 else None
     yield
+    if watcher:
+        watcher.cancel()
+    await agent_graph.close_checkpointer()
+    close_pool()
 
 
 app = FastAPI(

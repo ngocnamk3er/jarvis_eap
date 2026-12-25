@@ -4,13 +4,20 @@ from pathlib import Path
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
+BACKEND_DIR = Path(__file__).resolve().parents[1]
+
+
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+    # backend/.env, wherever the backend is started from
+    model_config = SettingsConfigDict(env_file=BACKEND_DIR / ".env", env_file_encoding="utf-8", extra="ignore")
 
     llm_api_key: str = ""
     llm_base_url: str = "https://openrouter.ai/api/v1"
     llm_default_model: str = "deepseek/deepseek-v4-flash"
-    database_path: str = "./data/platform.db"
+    # Postgres (infra/postgres): the platform's tables and the agents' LangGraph checkpoints
+    database_url: str = ""
+    # Files the platform keeps: screenshots the agents took, the preview signing key. Relative to backend/.
+    data_dir: str = "./data"
     # How the platform reaches its own endpoints (the mock Jira MCP server lives at {base}/mcp/jira/{project_id}).
     platform_base_url: str = "http://127.0.0.1:8000"
     cors_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
@@ -19,7 +26,7 @@ class Settings(BaseSettings):
     sandbox_kube_context: str = "kata-poc"
     sandbox_namespace: str = "jarvis-ws"
     sandbox_router_url: str = "http://192.168.67.2:30880"
-    sandbox_router_token: str = ""  # read from infra/sandbox/.env when empty
+    sandbox_router_token: str = ""  # SANDBOX_ROUTER_TOKEN in backend/.env
     sandbox_image: str = "jarvis-ws:0.3"
     sandbox_runtime_class: str = "kata-qemu-runtime-rs"
     sandbox_cpu: str = "2"
@@ -30,6 +37,9 @@ class Settings(BaseSettings):
     sandbox_host_address: str = "192.168.67.1"
     # A project made from a template gets its workspaces at once (local clones, sandboxes), in the background.
     start_workspaces_on_create: bool = True
+    # Projects with a generated pipeline: how often the platform looks for new merge request heads and merges
+    # (it starts the Jenkins jobs itself; services/mr_ci.py). 0 turns the watcher off.
+    mr_watch_seconds: int = 30
     # Previews of web servers in sandboxes (app.preview): http://<port>--<sandbox>.<preview_domain>:<preview_port>
     preview_domain: str = "localhost"
     preview_port: int = 8102
@@ -39,9 +49,11 @@ class Settings(BaseSettings):
         return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
 
     @property
-    def db_file(self) -> Path:
-        p = Path(self.database_path)
-        p.parent.mkdir(parents=True, exist_ok=True)
+    def data_path(self) -> Path:
+        p = Path(self.data_dir)
+        if not p.is_absolute():  # relative to backend/, not to the folder the backend was started from
+            p = BACKEND_DIR / p
+        p.mkdir(parents=True, exist_ok=True)
         return p
 
 

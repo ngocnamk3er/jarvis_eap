@@ -247,7 +247,8 @@ def _set_thread(conn, project_id: str, thread_key: str, *, active_role: str | No
                 new_thread_role: str = "PO") -> None:
     """Update a thread's state; `new_thread_role` is who holds a thread this call creates without an active role."""
     conn.execute(
-        "INSERT OR IGNORE INTO threads (project_id, thread_key, active_role, updated_at) VALUES (?, ?, ?, ?)",
+        "INSERT INTO threads (project_id, thread_key, active_role, updated_at) VALUES (?, ?, ?, ?) "
+        "ON CONFLICT (project_id, thread_key) DO NOTHING",
         (project_id, thread_key, active_role or new_thread_role, now_iso()),
     )
     sets, vals = ["updated_at = ?"], [now_iso()]

@@ -4,15 +4,14 @@ no longer keeps repositories of its own; code lives in GitLab)."""
 from __future__ import annotations
 
 import json
-import sqlite3
+
 
 from app.config import settings
-from app.db import (DEFAULT_MOCK_STATUS_MAP, _add_demo_reviewer, _add_jenkins_mcp, _add_jira_mcps, _add_penpot_mcp,
-                    _add_playwright_mcp, _add_spec_tools, _add_tech_lead, _move_envs_to_table, get_conn, new_id,
-                    now_iso)
+from app.db import (DEFAULT_MOCK_STATUS_MAP, JENKINS_READ_TOOLS, Conn, _add_jira_mcps, _move_envs_to_table, get_conn,
+                    new_id, now_iso)
 
 
-def seed_demo(conn: sqlite3.Connection) -> None:
+def seed_demo(conn: Conn) -> None:
     ts = now_iso()
     proj_id = "proj_pay_core"
     conn.execute(
@@ -174,3 +173,130 @@ def seed_demo_project() -> None:
     with get_conn() as conn:
         if not conn.execute("SELECT 1 FROM projects WHERE id = 'proj_pay_core'").fetchone():
             seed_demo(conn)
+
+
+# ------------------------------------------------------------------------------------------------- the demo's presets
+# Moved here from app/db.py (2026-12-25): they named the demo's members and this machine's MCP addresses, so they ran
+# on every start of every install. A real project gets its MCPs from its template on the creation form.
+
+REVIEWER_PROMPT = (
+    "You are the Code Reviewer Agent. Review merge requests for the tech lead: read the diff and the CI result, "
+    "check the change against the ticket's acceptance criteria, and look for bugs, missing tests and risky changes. "
+    "Give one verdict with mr_review: approve, or request_changes with concrete, numbered fixes. "
+    "You never merge: a human maintainer does. If you request changes, hand the ticket back to DEV."
+)
+
+
+JENKINS_MCP_URL = "http://localhost:8080/mcp-server/mcp"
+
+PLAYWRIGHT_MCP_URL = "http://127.0.0.1:8931/mcp"
+
+def _add_playwright_mcp(conn: Conn) -> None:
+    """Demo TESTER: the real Playwright MCP instead of the old simulated preset. Tools are filled in by discovery."""
+    if not conn.execute("SELECT 1 FROM members WHERE id = 'mem_tester'").fetchone():
+        return
+    conn.execute("DELETE FROM mcp_servers WHERE member_id = 'mem_tester' AND name = 'Playwright E2E MCP' AND url = ''")
+    if conn.execute("SELECT 1 FROM mcp_servers WHERE member_id = 'mem_tester' AND name = 'Playwright MCP'").fetchone():
+        return
+    conn.execute(
+        """INSERT INTO mcp_servers (id, member_id, name, category, transport, url, description, enabled, headers_json,
+                                    discovered_tools_json, allowed_tools_json, tool_schemas_json)
+           VALUES (?, 'mem_tester', 'Playwright MCP', 'QA', 'http', ?, ?, 1, '{}', '[]', '[]', '[]')""",
+        (new_id("mcp"), PLAYWRIGHT_MCP_URL,
+         "Drive a real browser: open pages, read the page snapshot, click/type, take screenshots"),
+    )
+
+
+PENPOT_MCP_URL = "http://127.0.0.1:4401/mcp"
+
+
+def _add_penpot_mcp(conn: Conn) -> None:
+    """Demo BA: the real Penpot MCP (self-hosted Penpot, infra/penpot) instead of the simulated Figma/Penpot presets.
+
+    Penpot's MCP runs each call inside an open Penpot tab (the bridge keeps one open). It needs the bot's MCP key as
+    ?userToken=, set once through Agent Studio's auth ("query") so it is stored like any other credential."""
+    if not conn.execute("SELECT 1 FROM members WHERE id = 'mem_ba'").fetchone():
+        return
+    conn.execute("DELETE FROM mcp_servers WHERE member_id = 'mem_ba' AND name IN ('Figma MCP', 'Penpot MCP') AND url = ''")
+    if conn.execute("SELECT 1 FROM mcp_servers WHERE member_id = 'mem_ba' AND name = 'Penpot MCP'").fetchone():
+        return
+    conn.execute(
+        """INSERT INTO mcp_servers (id, member_id, name, category, transport, url, description, enabled, headers_json,
+                                    discovered_tools_json, allowed_tools_json, tool_schemas_json)
+           VALUES (?, 'mem_ba', 'Penpot MCP', 'Design', 'http', ?, ?, 1, '{}', '[]', '[]', '[]')""",
+        (new_id("mcp"), PENPOT_MCP_URL,
+         "Draw and read wireframes in the project's Penpot file (self-hosted Penpot, official MCP)"),
+    )
+
+
+MERMAID_MCP_URL = "http://127.0.0.1:1122/mcp"
+DRAWIO_MCP_URL = "http://127.0.0.1:3001/mcp"
+
+
+def _add_tech_lead(conn: Conn) -> None:
+    """Demo project: a Tech Lead (a person, no agent) who approves every change to docs/spec before it is merged."""
+    if not conn.execute("SELECT 1 FROM projects WHERE id = 'proj_pay_core'").fetchone():
+        return
+    if not conn.execute("SELECT 1 FROM members WHERE id = 'mem_techlead'").fetchone():
+        conn.execute(
+            "INSERT INTO members (id, project_id, name, email, role, is_maintainer) "
+            "VALUES ('mem_techlead', 'proj_pay_core', 'Hai Dang', 'hai@company.com', 'TECH_LEAD', 0)"
+        )
+
+
+def _add_spec_tools(conn: Conn) -> None:
+    """Demo BA + DEV: the Mermaid and draw.io MCPs (infra/spec-mcp) for diagrams in docs/spec."""
+    token = ""  # draw.io MCP's bearer token: set through Agent Studio on a real install
+    presets = [
+        ("Mermaid MCP", MERMAID_MCP_URL, {}, ["generate_mermaid_diagram"],
+         "Render a Mermaid diagram to an image to check it (self-hosted mcp-mermaid, infra/spec-mcp)"),
+        ("draw.io MCP", DRAWIO_MCP_URL, {"Authorization": f"Bearer {token}"} if token else {},
+         ["create_diagram", "search_shapes", "get_drawio_reference"],
+         "Make editable .drawio diagrams from Mermaid or draw.io XML (self-hosted jgraph/drawio-mcp, infra/spec-mcp)"),
+    ]
+    for member in ("mem_ba", "mem_dev"):
+        if not conn.execute("SELECT 1 FROM members WHERE id = ?", (member,)).fetchone():
+            continue
+        for name, url, headers, allowed, desc in presets:
+            if conn.execute("SELECT 1 FROM mcp_servers WHERE member_id = ? AND name = ?", (member, name)).fetchone():
+                continue
+            conn.execute(
+                """INSERT INTO mcp_servers (id, member_id, name, category, transport, url, description, enabled,
+                                            headers_json, discovered_tools_json, allowed_tools_json, tool_schemas_json)
+                   VALUES (?, ?, ?, 'Design', 'http', ?, ?, 1, ?, '[]', ?, '[]')""",
+                (new_id("mcp"), member, name, url, desc, json.dumps(headers), json.dumps(allowed)),
+            )
+
+
+def _add_jenkins_mcp(conn: Conn) -> None:
+    """Demo project: a read-only Jenkins MCP for DEVOPS and REVIEWER, off until someone sets its credentials."""
+    for member_id in ("mem_devops", "mem_reviewer"):
+        if not conn.execute("SELECT 1 FROM members WHERE id = ?", (member_id,)).fetchone():
+            continue
+        if conn.execute("SELECT 1 FROM mcp_servers WHERE member_id = ? AND name = 'Jenkins MCP'", (member_id,)).fetchone():
+            continue
+        conn.execute(
+            """INSERT INTO mcp_servers (id, member_id, name, category, transport, url, description, enabled,
+                                        headers_json, discovered_tools_json, allowed_tools_json)
+               VALUES (?, ?, 'Jenkins MCP', 'CI', 'http', ?, ?, 0, '{}', ?, ?)""",
+            (new_id("mcp"), member_id, JENKINS_MCP_URL,
+             "Read Jenkins jobs, builds, logs and test results (read-only tools)",
+             json.dumps(JENKINS_READ_TOOLS), json.dumps(JENKINS_READ_TOOLS)),
+        )
+
+
+def _add_demo_reviewer(conn: Conn) -> None:
+    """The demo project gets a tech lead (maintainer) with a REVIEWER agent."""
+    if not conn.execute("SELECT 1 FROM projects WHERE id = 'proj_pay_core'").fetchone():
+        return
+    if not conn.execute("SELECT 1 FROM members WHERE id = 'mem_reviewer'").fetchone():
+        conn.execute(
+            "INSERT INTO members (id, project_id, name, email, role, is_maintainer) "
+            "VALUES ('mem_reviewer', 'proj_pay_core', 'Quang Do', 'quang@company.com', 'REVIEWER', 1)"
+        )
+        conn.execute(
+            """INSERT INTO agent_configs (id, project_id, member_id, role, display_name, model, system_prompt,
+                                          default_server_id)
+               VALUES ('ag_reviewer', 'proj_pay_core', 'mem_reviewer', 'REVIEWER', 'Code Review Agent', ?, ?, NULL)""",
+            (settings.llm_default_model, REVIEWER_PROMPT),
+        )

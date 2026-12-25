@@ -12,9 +12,9 @@ from fastapi.testclient import TestClient
 def client(tmp_path: Path):
     from app.config import settings
 
-    settings.database_path = str(tmp_path / "test_platform.db")
     settings.llm_api_key = ""
     settings.start_workspaces_on_create = False  # no clones or sandboxes from the API tests
+    settings.mr_watch_seconds = 0  # no background merge request watcher
     from app.main import app
 
     with TestClient(app) as c:
@@ -277,33 +277,127 @@ def test_sandboxes_reach_the_code_host(client):
         sandbox.repo_access({"id": "p3", "git_mode": "local"})
 
 
-def test_new_project_starts_its_workspaces(client, monkeypatch, gitops):
+def _wait_setup(client, pid, until=("done", "failed")):
     import time
 
-    from app.config import settings
-    from app.services import code_host
+    for _ in range(100):
+        status = client.get(f"/api/projects/{pid}/setup").json()
+        if status["state"] in until:
+            return status
+        time.sleep(0.03)
+    raise AssertionError(status)
 
-    started = []
+
+def test_new_project_is_set_up_step_by_step(client, monkeypatch, gitops):
+    from types import SimpleNamespace
+
+    from app.config import settings
+    from app.services import code_host, pipeline, project_setup
+
+    calls = []
 
     async def fake_start(pid):
-        started.append(pid)
-        return [f"ws-shop-dev: sandbox ready ({pid})"]
+        calls.append(("sandboxes", pid))
+        return ["ws-shop-dev: sandbox ready"]
+
+    async def no_discovery(pid):
+        return None
+
+    async def check(url, auth):
+        calls.append(("check", url, auth))
+        return "bot"
+
+    async def put_credential(url, auth, ctx, token):
+        calls.append(("credential", ctx["credential_id"], token))
+        return "created"
+
+    async def put_job(url, auth, name, xml):
+        calls.append(("job", name, xml))
+        return "created"
+
+    async def propose(self, branch, files, title, description, author):
+        calls.append(("mr", branch, sorted(files), title))
+        return SimpleNamespace(iid=7, url="http://gitlab/shop/shop-demo/-/merge_requests/7")
 
     monkeypatch.setattr(code_host, "start_workspaces", fake_start)
+    monkeypatch.setattr(project_setup, "discover_all", no_discovery)
+    from app.services import setup_run
+
+    async def tools_listed(pid):
+        return "listed Jenkins MCP", ""
+
+    monkeypatch.setitem(setup_run.RUNNERS, "tools", tools_listed)
+    monkeypatch.setattr(pipeline, "check_jenkins", check)
+    monkeypatch.setattr(pipeline, "put_credential", put_credential)
+    monkeypatch.setattr(pipeline, "put_job", put_job)
+    monkeypatch.setattr(code_host.RestGitLab, "propose_files", propose)
     monkeypatch.setattr(settings, "start_workspaces_on_create", True)
-    body = dict(DEV_BODY)
+
+    body = {**DEV_BODY, "pipeline": {"values": {"test_command": "npm test", "mr_job": "shop-check"}}}
     proj = client.post("/api/projects/from-template", json=body).json()
-    for _ in range(50):
-        status = client.get(f"/api/projects/{proj['id']}/workspaces/status").json()
-        if status["state"] == "done":
-            break
-        time.sleep(0.05)
-    assert started == [proj["id"]] and status["report"] == [f"ws-shop-dev: sandbox ready ({proj['id']})"]
+    status = _wait_setup(client, proj["id"])
+    steps = {s["id"]: s for s in status["steps"]}
+    assert status["state"] == "done", status
+    assert steps["gitops"]["detail"].startswith("base/ and overlays dev, test")
+    assert "MR !7" in steps["pipeline_mr"]["detail"] and steps["pipeline_mr"]["link"].endswith("/7")
+    assert status["todo"][0]["text"].startswith("Merge MR !7")
+    assert ("credential", "shop-gitlab", "glpat-secret") in calls
+    jobs = {c[1]: c[2] for c in calls if c[0] == "job"}
+    assert set(jobs) == {"shop-check", "shop-ci", "shop-promote"}
+    assert "<scriptPath>jenkins/mr.Jenkinsfile</scriptPath>" in jobs["shop-check"]
+    assert "glpat-secret" not in "".join(jobs.values()) and "jk-secret" not in "".join(jobs.values())
+    mr = next(c for c in calls if c[0] == "mr")
+    assert mr[1] == "jarvis/ci-pipeline" and mr[2] == ["Jenkinsfile", "jenkins/mr.Jenkinsfile",
+                                                       "jenkins/promote.Jenkinsfile"]
+    assert ("sandboxes", proj["id"]) in calls
+
+    # the GitOps repository got its base with the overlays, and the overlays pull from the cluster's registry
+    out = subprocess.run(["git", "--git-dir", str(gitops), "show", "main:base/deployment.yaml"],
+                         capture_output=True, text=True).stdout
+    assert "name: shop" in out and "containerPort: 8080" in out
+    overlay = subprocess.run(["git", "--git-dir", str(gitops), "show", "main:overlays/dev/kustomization.yaml"],
+                             capture_output=True, text=True).stdout
+    assert "newName: 192.168.77.250:5000/shop-app" in overlay
+
+    # a failed step says why and runs again
+    async def refuse(url, auth):
+        raise pipeline.PipelineError("Jenkins refused the user and API token (HTTP 401)")
+
+    monkeypatch.setattr(pipeline, "check_jenkins", refuse)
+    client.post(f"/api/projects/{proj['id']}/setup/jenkins/retry")
+    status = _wait_setup(client, proj["id"])
+    assert status["state"] == "failed" and "HTTP 401" in next(s for s in status["steps"] if s["id"] == "jenkins")["detail"]
+    assert client.post(f"/api/projects/{proj['id']}/setup/project/retry").status_code == 400
+
     from app.db import get_conn
 
     with get_conn() as conn:
         modes = {r[0] for r in conn.execute("SELECT exec_mode FROM servers WHERE project_id = ?", (proj["id"],))}
     assert modes == {"sandbox"}
+
+
+def test_pipeline_preview_follows_the_form(client):
+    body = {**DEV_BODY, "pipeline": {"values": {"test_command": "go test ./...", "test_image": "golang:1.23"}}}
+    preview = client.post("/api/projects/pipeline-preview", json=body).json()
+    assert preview["error"] is None and [j["name"] for j in preview["jobs"]] == ["shop-mr-ci", "shop-ci", "shop-promote"]
+    files = {f["path"]: f for f in preview["files"]}
+    assert "TEST_CMD = 'go test ./...'" in files["Jenkinsfile"]["content"]
+    assert files["base/deployment.yaml"]["if_missing"] and files["Jenkinsfile"]["repo"] == "shop/shop-demo"
+    assert "glpat-secret" not in json.dumps(preview)
+
+    no_cd = {**DEV_BODY, "slots": {k: v for k, v in DEV_BODY["slots"].items() if k != "cd"}}
+    preview = client.post("/api/projects/pipeline-preview", json=no_cd).json()
+    assert [f["path"] for f in preview["files"]] == ["Jenkinsfile", "jenkins/mr.Jenkinsfile"]
+    assert "docker push" not in preview["files"][0]["content"]
+
+    # quotes in the test command stay one Groovy string
+    tricky = {**DEV_BODY, "pipeline": {"values": {"test_command": "echo 'it''s' && make test"}}}
+    text = client.post("/api/projects/pipeline-preview", json=tricky).json()["files"][0]["content"]
+    assert "TEST_CMD = 'echo \\'it\\'\\'s\\' && make test'" in text
+
+    edited = {**DEV_BODY, "pipeline": {"files": {"README.md": "x"}}}
+    res = client.post("/api/projects/from-template", json=edited)
+    assert res.status_code == 400 and "no file README.md" in res.text
 
 
 def test_agents_are_told_what_their_workspace_holds(tmp_path, monkeypatch):
@@ -336,3 +430,91 @@ def test_agents_are_told_what_their_workspace_holds(tmp_path, monkeypatch):
 
 def test_a_new_platform_starts_without_projects(client):
     assert client.get("/api/projects").json() == []
+
+
+def test_the_platform_starts_the_test_job_once_per_new_head(client, monkeypatch, gitops):
+    import asyncio
+    from types import SimpleNamespace
+
+    from app.db import get_conn
+    from app.services import mr_ci, pipeline
+
+    proj = client.post("/api/projects/from-template", json=DEV_BODY).json()
+    with get_conn() as conn:
+        project = dict(conn.execute("SELECT * FROM projects WHERE id = ?", (proj["id"],)).fetchone())
+    started = []
+
+    async def start_build(url, auth, job, params):
+        started.append((url, job, params))
+
+    monkeypatch.setattr(pipeline, "start_build", start_build)
+    merged = False
+
+    async def pipeline_merged(project):
+        return merged
+
+    monkeypatch.setattr(mr_ci, "_pipeline_merged", pipeline_merged)
+    mr = SimpleNamespace(iid=3, sha="abc1234def", source_branch="feat/x", pipeline="none")
+    assert not asyncio.run(mr_ci.test_head(project, mr))  # "Add CI pipeline" not merged: the job has no Jenkinsfile
+    merged = True
+    assert asyncio.run(mr_ci.test_head(project, mr))
+    assert not asyncio.run(mr_ci.test_head(project, mr))  # the same head is not started twice
+    assert not asyncio.run(mr_ci.test_head(project, SimpleNamespace(**{**vars(mr), "sha": "fff0000", "pipeline": "success"})))
+    assert started == [("http://localhost:8080", "shop-mr-ci", {"SHA": "abc1234def", "BRANCH": "feat/x"})]
+
+
+def test_an_older_project_is_given_the_generated_pipeline(client, monkeypatch, gitops):
+    from app.db import get_conn
+    from app.services import setup_run
+
+    proj = client.post("/api/projects/from-template", json=DEV_BODY).json()
+    _wait_setup(client, proj["id"])
+    with get_conn() as conn:  # as made before the pipeline step existed: its own names, no pipeline
+        cfg = json.loads(conn.execute("SELECT deploy_json FROM projects WHERE id = ?", (proj["id"],)).fetchone()[0])
+        for k in ("pipeline", "mr_job", "image_registry"):
+            cfg.pop(k, None)
+        cfg.update(app_name="shop", image="shop-app", ci_job="shop-ci", promote_job="shop-promote")
+        conn.execute("UPDATE projects SET deploy_json = ? WHERE id = ?", (json.dumps(cfg), proj["id"]))
+    ran = []
+
+    async def fake(project_id):
+        ran.append(project_id)
+        return "ok", ""
+
+    monkeypatch.setitem(setup_run.RUNNERS, "jenkins", fake)
+    monkeypatch.setitem(setup_run.RUNNERS, "pipeline_mr", fake)
+    bad = client.post(f"/api/projects/{proj['id']}/pipeline", json={"values": {"app_port": "x"}})
+    assert bad.status_code == 400 and "Port" in bad.json()["detail"]
+    r = client.post(f"/api/projects/{proj['id']}/pipeline", json={"values": {"mr_job": "shop-mr-ci"}})
+    assert r.status_code == 200, r.text
+    assert [s["id"] for s in r.json()["steps"]] == ["jenkins", "pipeline_mr"]
+    assert _wait_setup(client, proj["id"])["state"] == "done" and ran == [proj["id"]] * 2
+    with get_conn() as conn:
+        cfg = json.loads(conn.execute("SELECT deploy_json FROM projects WHERE id = ?", (proj["id"],)).fetchone()[0])
+    ctx = cfg["pipeline"]["ctx"]
+    assert cfg["mr_job"] == "shop-mr-ci" and cfg["image_registry"] == "192.168.77.250:5000"
+    assert (ctx["ci_job"], ctx["promote_job"], ctx["image"], ctx["app_name"]) == ("shop-ci", "shop-promote", "shop-app", "shop")
+    assert client.post("/api/projects/nope/pipeline", json={}).status_code == 404
+
+
+def test_old_workspaces_become_sandboxes_and_overlays_need_their_image(client, gitops):
+    import pytest
+
+    from app.db import _servers_to_sandboxes, get_conn
+    from app.services import environments
+
+    proj = client.post("/api/projects/from-template", json=DEV_BODY).json()
+    with get_conn() as conn:
+        owner = conn.execute("SELECT id FROM members WHERE project_id = ? AND role = 'DEV'", (proj["id"],)).fetchone()[0]
+        for sid, who in (("srv_old_dev", owner), ("srv_old_env", None)):  # a member's folder; a shared environment
+            conn.execute("INSERT INTO servers (id, project_id, name, scope, env_tier, owner_member_id, exec_mode, "
+                         "work_dir) VALUES (?, ?, ?, 'personal', 'personal', ?, 'local', '/home/someone/ws')",
+                         (sid, proj["id"], sid, who))
+    with get_conn() as conn:  # as scripts/sqlite_to_postgres.py does with an old database
+        _servers_to_sandboxes(conn)
+        rows = {r[0]: r[1:] for r in conn.execute(
+            "SELECT id, exec_mode, host, work_dir FROM servers WHERE id LIKE 'srv_old_%'")}
+    assert rows["srv_old_dev"] == ("sandbox", "ws-srv-old-dev", "/workspace/repo")
+    assert rows["srv_old_env"][0] == "local"  # no owner: stays retired
+    with pytest.raises(environments.EnvError, match="image, image_registry, app_name"):
+        environments.overlay_yaml({}, {"name": "dev", "replicas": 1, "node_port": 30100}, "abc1234")

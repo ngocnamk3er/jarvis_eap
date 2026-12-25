@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import sqlite3
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -51,10 +49,8 @@ def msg(i: str, sender_type: str, role: str, content: str, name: str = "x") -> d
 
 
 @pytest.fixture()
-def ckpt(tmp_path: Path, monkeypatch):
-    path = tmp_path / "checkpoints.sqlite"
-    monkeypatch.setattr(agent_graph, "checkpoint_file", lambda: path)
-    return path
+def ckpt():
+    """The checkpoints live in the test database (conftest.fresh_database empties it before each test)."""
 
 
 def run(llm: Scripted, history: list[dict], ask: str, executed: list, *, asked_id: str | None = None,
@@ -100,7 +96,9 @@ def test_the_role_keeps_its_own_conversation_across_turns(ckpt):
     assert texts[-1] == "@dev go ahead"
 
     # Only the latest checkpoint of the thread is kept.
-    with sqlite3.connect(ckpt) as conn:
+    from app.db import get_conn
+
+    with get_conn() as conn:
         assert conn.execute("SELECT COUNT(*) FROM checkpoints WHERE thread_id = 'proj:PAY-1:DEV'").fetchone()[0] == 1
 
 

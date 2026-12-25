@@ -164,9 +164,11 @@ def overlay_names(cfg: dict[str, Any]) -> list[str]:
 
 
 def overlay_yaml(cfg: dict[str, Any], env: dict[str, Any], tag: str) -> str:
-    image = cfg.get("image", "pay-refunds")
-    registry = cfg.get("image_registry", "192.168.77.250:5000")
-    app = cfg.get("app_name", "refunds")
+    missing = [k for k in ("image", "image_registry", "app_name") if not cfg.get(k)]
+    if missing:  # set with the project (CD tool + Pipeline step); nothing is guessed
+        raise EnvError(f"The project's deploy settings lack {', '.join(missing)}: give it the generated pipeline "
+                       "(Pipeline step, or POST /api/projects/<id>/pipeline)")
+    image, registry, app = cfg["image"], cfg["image_registry"], cfg["app_name"]
     return (
         "apiVersion: kustomize.config.k8s.io/v1beta1\n"
         "kind: Kustomization\n"
@@ -195,8 +197,10 @@ def overlay_yaml(cfg: dict[str, Any], env: dict[str, Any], tag: str) -> str:
     )
 
 
-def _commit_overlays(cfg: dict[str, Any], changes: dict[str, str | None], message: str, author: str) -> str:
-    """Write (or with None, delete) overlays/<name>/kustomization.yaml and push; retried when Jenkins pushed first."""
+def _commit_overlays(cfg: dict[str, Any], changes: dict[str, str | None], message: str, author: str,
+                     if_missing: dict[str, str] | None = None) -> str:
+    """Write (or with None, delete) overlays/<name>/kustomization.yaml and push; retried when Jenkins pushed first.
+    if_missing: other files (by path) written only where the repository has none yet (a new project's base/)."""
     src, secret = _source(cfg)
     _snapshots.pop(cfg.get("gitops_repo") or "", None)
     for _ in range(3):
@@ -212,6 +216,12 @@ def _commit_overlays(cfg: dict[str, Any], changes: dict[str, str | None], messag
                     d.mkdir(parents=True, exist_ok=True)
                     (d / "kustomization.yaml").write_text(content)
                     _git("add", f"overlays/{name}/kustomization.yaml", cwd=work)
+            for path, content in (if_missing or {}).items():
+                f = work / path
+                if not f.exists():
+                    f.parent.mkdir(parents=True, exist_ok=True)
+                    f.write_text(content)
+                    _git("add", path, cwd=work)
             if not _git("status", "--porcelain", cwd=work).strip():
                 return _git("rev-parse", "--short", "HEAD", cwd=work).strip()
             _git("-c", f"user.name={author}", "-c", "user.email=platform@jarvis.local", "commit", "-q", "-m", message,
@@ -299,7 +309,8 @@ def plan_initial(cfg: dict[str, Any], bodies: list[dict[str, Any]]) -> list[dict
     return _ordered(envs)
 
 
-def write_initial(project_id: str, cfg: dict[str, Any], envs: list[dict[str, Any]], author: str) -> str:
+def write_initial(project_id: str, cfg: dict[str, Any], envs: list[dict[str, Any]], author: str,
+                  base: dict[str, str] | None = None) -> str:
     """Commit every overlay of a new project at once and save the rows. All of them wait for the first CI build
     (version NO_VERSION_YET); after it, CI deploys its environments and releases move the others."""
     if not envs:
@@ -310,7 +321,8 @@ def write_initial(project_id: str, cfg: dict[str, Any], envs: list[dict[str, Any
     if taken:
         raise EnvError(f"The GitOps repository already has overlays/{', overlays/'.join(sorted(taken))}.")
     sha = _commit_overlays(cfg, {e["name"]: overlay_yaml(cfg, e, NO_VERSION_YET) for e in envs},
-                           f"env: add {', '.join(e['name'] for e in envs)} (new project, by {author})", author)
+                           f"env: add {', '.join(e['name'] for e in envs)} (new project, by {author})", author,
+                           if_missing=base)
     _save(project_id, envs)
     return sha
 

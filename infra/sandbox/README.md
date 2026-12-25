@@ -86,7 +86,8 @@ docker network connect pay-mvp kata-poc
 minikube -p kata-poc image build -t jarvis-ws:0.3 -f Dockerfile.workspace .
 ```
 
-`.env` holds `SANDBOX_ROUTER_TOKEN=…` (mode 600); the backend reads it from here.
+`.env` holds `SANDBOX_ROUTER_TOKEN=…` (mode 600) for the router's Secret; put the same line in `backend/.env`, where the
+backend reads it.
 Settings (`backend/app/config.py`, env prefix as for the others): `sandbox_kube_context`, `sandbox_namespace`,
 `sandbox_router_url` (`http://192.168.67.2:30880`), `sandbox_image`, `sandbox_runtime_class`,
 `sandbox_cpu`/`sandbox_memory`/`sandbox_disk`, `sandbox_host_address` (`192.168.67.1`: this machine as the

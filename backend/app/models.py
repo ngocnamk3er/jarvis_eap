@@ -34,6 +34,7 @@ class ProjectFromTemplate(BaseModel):
     slots: dict[str, dict[str, Any]] = {}  # slot id -> {"provider": id, "values": {field: value}}
     agents: list[dict[str, str]] = []  # [{"role", "owner", "email"}]
     people: dict[str, dict[str, str]] = {}  # role -> {"name", "email"}
+    pipeline: dict[str, Any] = {}  # {"values": {field: value}, "files": {path: Jenkinsfile edited by hand}}
 
 
 class ToolCredentials(BaseModel):

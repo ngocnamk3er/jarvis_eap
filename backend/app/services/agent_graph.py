@@ -5,7 +5,7 @@ What each piece does:
 - The tools are the platform's own (bash, Jira, code host, MCP, handoff, release…): each is wrapped as a LangChain
   tool that calls `_execute_tool`, so every rule those tools enforce stays where it is. Calls run one at a time, in
   the order the model made them, like before.
-- A checkpoint per role per thread (SQLite, `data/checkpoints.sqlite`) keeps the role's own conversation: its
+- A checkpoint per role per thread (Postgres, tables `checkpoint*` in the platform's database) keeps the role's own conversation: its
   earlier tool calls and their results, not only its final replies. Each turn adds only what is new in the thread
   since the role last looked (humans, colleagues, platform notes).
 - deepagents' SummarizationMiddleware compacts that conversation when it grows too long, and its
@@ -24,7 +24,7 @@ import weakref
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, NotRequired
 
-import aiosqlite
+import psycopg
 from deepagents.backends import StateBackend
 from deepagents.middleware import SummarizationMiddleware
 from deepagents.middleware.patch_tool_calls import PatchToolCallsMiddleware
@@ -33,7 +33,8 @@ from langchain.agents.middleware import AgentMiddleware, AgentState, ModelReques
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from langchain_core.tools import StructuredTool
-from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from psycopg.rows import dict_row
 
 from app.config import settings
 
@@ -58,22 +59,18 @@ LIMIT_NOTE = (
 
 # ---------------------------------------------------------------------------------------------------- checkpoints
 
-_savers: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, AsyncSqliteSaver]" = weakref.WeakKeyDictionary()
+_savers: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, AsyncPostgresSaver]" = weakref.WeakKeyDictionary()
 
 
-def checkpoint_file():
-    return settings.db_file.parent / "checkpoints.sqlite"
-
-
-async def checkpointer() -> AsyncSqliteSaver:
-    """One SQLite checkpointer per event loop (aiosqlite connections belong to the loop that opened them)."""
+async def checkpointer() -> AsyncPostgresSaver:
+    """One Postgres checkpointer per event loop (an async connection belongs to the loop that opened it), in the
+    platform's database (tables checkpoints, checkpoint_blobs, checkpoint_writes)."""
     loop = asyncio.get_running_loop()
     saver = _savers.get(loop)
     if saver is None:
-        checkpoint_file().parent.mkdir(parents=True, exist_ok=True)
-        conn = await aiosqlite.connect(str(checkpoint_file()))
-        await conn.execute("PRAGMA journal_mode=WAL")
-        saver = AsyncSqliteSaver(conn)
+        conn = await psycopg.AsyncConnection.connect(settings.database_url, autocommit=True, prepare_threshold=0,
+                                                     row_factory=dict_row)
+        saver = AsyncPostgresSaver(conn)
         await saver.setup()
         _savers[loop] = saver
     return saver
@@ -85,16 +82,9 @@ async def close_checkpointer() -> None:
         await saver.conn.close()
 
 
-async def _keep_latest(saver: AsyncSqliteSaver, thread_id: str) -> None:
-    """A role only ever resumes from its latest checkpoint, so older ones are dropped to keep the file small."""
-    latest = await saver.aget_tuple({"configurable": {"thread_id": thread_id}})
-    if not latest:
-        return
-    keep = latest.config["configurable"]["checkpoint_id"]
-    async with saver.lock:
-        await saver.conn.execute("DELETE FROM checkpoints WHERE thread_id = ? AND checkpoint_id <> ?", (thread_id, keep))
-        await saver.conn.execute("DELETE FROM writes WHERE thread_id = ? AND checkpoint_id <> ?", (thread_id, keep))
-        await saver.conn.commit()
+async def _keep_latest(saver: AsyncPostgresSaver, thread_id: str) -> None:
+    """A role only ever resumes from its latest checkpoint, so older ones (and their blobs) are dropped."""
+    await saver.aprune([thread_id], strategy="keep_latest")
 
 
 async def forget_thread(thread_id: str) -> None:

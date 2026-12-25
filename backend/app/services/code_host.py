@@ -224,6 +224,34 @@ class RestGitLab:
         _record(self.project_id, {**mr.to_dict(), "issue_key": issue_key or mr.issue_key})
         return mr
 
+    async def propose_files(self, branch: str, files: dict[str, str], title: str, description: str,
+                            author: str) -> MergeRequest | None:
+        """Commit files to <branch> (made from the default branch, or updated if it is there) and open a merge request
+        for them. None when the default branch already has exactly these files. A repository without a default branch
+        gets them as its first commit there (GitLab refuses it if the branch is protected for this token)."""
+        main = self.default_branch
+        if not await self.branch_sha(main):
+            actions = [{"action": "create", "file_path": f, "content": c} for f, c in files.items()]
+            await self._req("POST", "/repository/commits", json={"branch": main, "commit_message": title,
+                                                                 "actions": actions, "author_name": author})
+            return None
+        on_branch = bool(await self.branch_sha(branch))
+        ref = branch if on_branch else main
+        actions = []
+        for path, content in files.items():
+            current = await self._req("GET", f"/repository/files/{quote(path, safe='')}/raw", params={"ref": ref})
+            if current is None:
+                actions.append({"action": "create", "file_path": path, "content": content})
+            elif current != content:
+                actions.append({"action": "update", "file_path": path, "content": content})
+        if actions:
+            await self._req("POST", "/repository/commits", json={
+                "branch": branch, **({} if on_branch else {"start_branch": main}), "commit_message": title,
+                "actions": actions, "author_name": author})
+        elif not on_branch:
+            return None  # main already has them
+        return await self.create_mr(branch, title, description, author, "")
+
     async def get_mr(self, iid: int) -> MergeRequest:
         m = await self._req("GET", f"/merge_requests/{iid}")
         if not m:

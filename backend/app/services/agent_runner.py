@@ -527,7 +527,7 @@ async def _execute_tool(name: str, args: dict[str, Any], ctx: TurnContext) -> tu
 
 
 def screenshots_dir() -> Path:
-    d = settings.db_file.parent.resolve() / "screenshots"
+    d = settings.data_path / "screenshots"
     d.mkdir(parents=True, exist_ok=True)
     return d
 
@@ -590,6 +590,10 @@ async def _execute_code_tool(name: str, args: dict[str, Any], ctx: TurnContext) 
             if ctx.issue_key and ctx.issue_key not in title.upper():
                 title = f"{ctx.issue_key}: {title}"
             mr = await code.create_mr(branch, title, str(args.get("description", "")), ctx.author, ctx.issue_key)
+            from app.services import mr_ci
+
+            if await mr_ci.test_head(code.project, mr):  # a generated pipeline: the platform starts the test job
+                mr.pipeline = "running"
             ctx.events.append({"type": "mr_opened", "iid": mr.iid, "title": mr.title, "pipeline": mr.pipeline})
             out = mr.line() + (f"\n{mr.url}" if mr.url else "")
             if mr.pipeline == "failed":
