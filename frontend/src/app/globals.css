@@ -29,6 +29,23 @@ body {
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
 }
 
+/* First screen (no projects yet): drifting colour blobs under a grid that fades out at the edges */
+.jv-grid {
+  background-image:
+    linear-gradient(to right, color-mix(in srgb, var(--text) 7%, transparent) 1px, transparent 1px),
+    linear-gradient(to bottom, color-mix(in srgb, var(--text) 7%, transparent) 1px, transparent 1px);
+  background-size: 44px 44px;
+  mask-image: radial-gradient(ellipse 70% 60% at 50% 40%, black 30%, transparent 80%);
+}
+@keyframes jv-drift {
+  0%, 100% { transform: translate(0, 0) scale(1); }
+  50% { transform: translate(40px, -30px) scale(1.08); }
+}
+.jv-blob { animation: jv-drift 18s ease-in-out infinite; }
+.jv-blob-2 { animation-duration: 22s; animation-delay: -6s; }
+.jv-blob-3 { animation-duration: 26s; animation-delay: -12s; }
+@media (prefers-reduced-motion: reduce) { .jv-blob { animation: none; } }
+
 /* Specification view: Markdown rendered from docs/spec */
 .spec-md { font-size: 13.5px; line-height: 1.65; }
 .spec-md h1 { font-size: 1.6rem; font-weight: 800; margin: 0 0 1rem; }

@@ -37,6 +37,7 @@ import { CodeView } from "@/components/CodeView";
 import { DeployView } from "@/components/DeployView";
 import { SpecView } from "@/components/SpecView";
 import { NewProjectWizard } from "@/components/NewProjectWizard";
+import { EmptyPlatform } from "@/components/EmptyPlatform";
 
 type ViewId = "home" | "workspace" | "board" | "spec" | "code" | "deploy" | "servers" | "studio" | "jira";
 
@@ -62,6 +63,7 @@ export default function PlatformPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string>("");
   const [creating, setCreating] = useState(false);
+  const [startTemplate, setStartTemplate] = useState<string | undefined>();
 
   useEffect(() => {
     document.documentElement.classList.toggle("dark", dark);
@@ -161,6 +163,7 @@ export default function PlatformPage() {
 
   const wizard = creating && (
     <NewProjectWizard
+      initialTemplate={startTemplate}
       onClose={() => setCreating(false)}
       onCreated={async (p) => {
         setCreating(false);
@@ -174,22 +177,17 @@ export default function PlatformPage() {
   if (!error && projects.length === 0) {
     // A new platform has no projects: each one is made from a template, with its tools fixed at creation.
     return (
-      <div className="min-h-screen flex items-center justify-center p-6">
+      <>
+        <EmptyPlatform
+          dark={dark}
+          onToggleDark={() => setDark((d) => !d)}
+          onCreate={(t) => {
+            setStartTemplate(t);
+            setCreating(true);
+          }}
+        />
         {wizard}
-        <div className="max-w-md rounded-xl border border-[var(--border)] bg-[var(--surface)] p-6 text-center space-y-3">
-          <div className="font-bold text-base">No projects yet</div>
-          <p className="text-xs text-[var(--text-muted)]">
-            Create the first one from a template: a Dev project (GitLab, Jenkins, ArgoCD and its agents) or a product
-            verification project (a link to test, Tester and Pentest agents).
-          </p>
-          <button
-            onClick={() => setCreating(true)}
-            className="rounded-lg bg-[var(--accent)] text-white px-4 py-2 text-xs font-semibold cursor-pointer"
-          >
-            + New project
-          </button>
-        </div>
-      </div>
+      </>
     );
   }
 
@@ -246,7 +244,10 @@ export default function PlatformPage() {
             ))}
           </select>
           <button
-            onClick={() => setCreating(true)}
+            onClick={() => {
+              setStartTemplate(undefined);
+              setCreating(true);
+            }}
             title="Create a project from a template"
             className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-xs font-semibold hover:border-[var(--accent)] cursor-pointer"
           >

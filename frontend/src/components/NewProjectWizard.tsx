@@ -18,6 +18,8 @@ import {
 interface Props {
   onClose: () => void;
   onCreated: (project: Project) => void;
+  /** Open with this template already picked, at the Project step. */
+  initialTemplate?: string;
 }
 
 type StepId = "template" | "project" | "tools" | "pipeline" | "agents" | "review";
@@ -48,7 +50,7 @@ function fill(text: string, key: string): string {
 }
 
 /** Creating a project from a template. The tools picked here are fixed for the project's life. */
-export function NewProjectWizard({ onClose, onCreated }: Props) {
+export function NewProjectWizard({ onClose, onCreated, initialTemplate }: Props) {
   const [templates, setTemplates] = useState<ProjectTemplate[]>([]);
   const [step, setStep] = useState(0);
   const [templateId, setTemplateId] = useState("");
@@ -74,7 +76,17 @@ export function NewProjectWizard({ onClose, onCreated }: Props) {
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    api.listTemplates().then(setTemplates).catch((e) => setError(String(e)));
+    api
+      .listTemplates()
+      .then((ts) => {
+        setTemplates(ts);
+        const t = ts.find((x) => x.id === initialTemplate);
+        if (t) {
+          pickTemplate(t);
+          setStep(1);
+        }
+      })
+      .catch((e) => setError(String(e)));
   }, []);
 
   const template = templates.find((t) => t.id === templateId);
