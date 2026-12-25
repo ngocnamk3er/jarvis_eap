@@ -1,0 +1,41 @@
+# Jenkins for the platform's projects: CI, MR CI and release jobs that the platform makes per project. See README.md.
+# The project name is pinned so the volume stays jenkins_jenkins_home (the running container was started as "jenkins").
+name: jenkins
+
+services:
+  jenkins:
+    build:
+      context: .
+      # Same reason the app repos' Jenkinsfiles pass --network=host: this
+      # host's Docker bridge reaches the internet at ~2.7 MB/min against
+      # ~11.3 MB/min on its own stack, measured on the same wheel. The
+      # plugin-install layer here downloads well over 100MB, so on the
+      # bridge it takes the better part of an hour.
+      network: host
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+      - "50000:50000"
+    volumes:
+      - jenkins_home:/var/jenkins_home
+      - /var/run/docker.sock:/var/run/docker.sock
+    # Lets the (non-root) jenkins user read/write the host's docker.sock,
+    # which is group-owned by "docker" (GID 973 on this host) — avoids
+    # having to run the whole container as root just for Docker CLI access.
+    group_add:
+      - "973"
+    networks:
+      default:
+      # Shared with gitlab/docker-compose.yml — aliased "jenkins" so
+      # GitLab's webhook can reach this container by a stable name
+      # regardless of the compose-generated container name.
+      citools:
+        aliases:
+          - jenkins
+
+volumes:
+  jenkins_home:
+
+networks:
+  citools:
+    external: true

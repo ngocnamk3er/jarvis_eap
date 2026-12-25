@@ -144,6 +144,13 @@ xong (Jira MCP đã tách ra :8011 nên agent vẫn dùng được Jira).
 
 ## 4. Đã làm
 
+### 2026-12-25: Jenkins và GitLab vào infra/
+
+- `infra/jenkins/` (Dockerfile + compose, thêm plugin `mcp-server` vào image) và `infra/gitlab/` chép từ repo khác
+  (`~/workspace/jarvis/{jenkins,gitlab}`). Compose ghim `name: jenkins` / `name: gitlab` nên quản lý luôn container
+  và volume đang chạy (dry-run: "Running", không tạo lại). README có cách tạo user `jarvis-agent` + token, mật khẩu
+  root GitLab, setup token, 4 địa chỉ GitLab. Volume GitLab/Jenkins **chưa** nằm trong `backup-data.sh`.
+
 ### 2026-12-25: màn đầu mới, Mermaid và draw.io mỗi cái một thư mục (commit 8c3e01a, 2e0f63e, 7d6cc54)
 
 - Chưa có dự án nào thì trang chủ là `frontend/src/components/EmptyPlatform.tsx`: nền chuyển màu + lưới, 2 thẻ
@@ -390,6 +397,7 @@ Test backend: **38 passed** (`cd backend && .venv/bin/python -m pytest -q tests`
 | `infra/sandbox/` | Kata, router, namespace, image workspace — **README có toàn bộ bước cài** |
 | `infra/deploy/` | dựng cluster deploy + registry + ArgoCD (chung, không gắn dự án nào) |
 | `infra/penpot/`, `infra/mermaid/`, `infra/drawio/` | Penpot + bridge, Mermaid MCP, draw.io MCP + viewer |
+| `infra/jenkins/`, `infra/gitlab/` | Jenkins (image + plugin MCP Server) và GitLab CE 17.5.2, dùng chung cho mọi dự án |
 
 Bí mật chỉ nằm trong các file `.env` (không có trong git): `backend/.env` (khoá LLM, token router
 `SANDBOX_ROUTER_TOKEN`), `infra/sandbox/.env` (cùng token, để tạo Secret của router), `infra/penpot/.env`, `infra/drawio/.env` (backup trước 2026-12-25: `infra/spec-mcp/.env`, chuyển sang đây), `infra/deploy/.env` (token ArgoCD của account `jarvis`), `infra/postgres/.env` (mật khẩu DB; `DATABASE_URL` trong
@@ -436,8 +444,8 @@ cp -a ~/jarvis-backup/extras/env/. "$M/"
 cd "$M/backend" && python3.14 -m venv .venv && .venv/bin/pip install -r requirements.txt
 cd "$M/frontend" && npm ci
 
-# 4. tự dựng những gì cần: Jenkins (~/workspace/jarvis/jenkins, mạng docker citools), GitLab
-#    (~/workspace/jarvis/gitlab), cluster pay-mvp + registry + ArgoCD (infra/deploy/README.md, "Re-creating from
+# 4. tự dựng những gì cần: Jenkins (infra/jenkins/README.md: user jarvis-agent + token), GitLab
+#    (infra/gitlab/README.md), cluster pay-mvp + registry + ArgoCD (infra/deploy/README.md, "Re-creating from
 #    scratch"), Penpot (infra/penpot/README.md)
 #    Mermaid MCP; draw.io MCP + draw.io viewer (token draw.io nằm trong infra/drawio/.env ở bước 2)
 cd "$M/infra/mermaid" && docker compose up -d      # :1122 Mermaid
