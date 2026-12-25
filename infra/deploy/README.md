@@ -1,24 +1,25 @@
-# Deploy pipeline: Jenkins + ArgoCD (GitOps)
+# Deploy cluster: minikube `pay-mvp` + registry + ArgoCD
 
-How code from the demo project reaches its environments. Everything runs on this machine. The environments are
-data: people add, change and remove them in **Deployments → Environments** without touching code (see below).
+Where the projects' environments run. Each project brings its own pipeline (see `infra/shop/` for one): code and
+GitOps repository in GitLab, Jenkins jobs that test, build and bump versions (`infra/ci-tools/`), an ArgoCD
+ApplicationSet that turns each `overlays/<env>` of the GitOps repository into an app. The environments are data: people
+add, change and remove them in **Deployments → Environments** (or on the project form) without touching code.
 
 ```
-human merges MR ──► platform calls Jenkins pay-core-ci (GIT_SHA=<merge sha>, DEPLOY_ENVS=<envs deployed by CI>)
-                     Checkout → Test (pytest) → Build & push image → Deploy (GitOps commit per env)
-                                                       │                     │
-                              pay-registry (127.0.0.1:5001)          pay-core-deploy.git
-                                                                            │ (ArgoCD polls, 15 s)
-                                                                            ▼
-              ArgoCD ApplicationSet `refunds`: one app per overlays/<env> ──► namespace pay-<env>
-
-TESTER checks the QA env → human approves DEVOPS → DEVOPS calls `release(<env>)`
-   → platform checks the rules → Jenkins pay-core-promote FROM=<source> TO=<env> TAG=<source's version>
-protected env (production): TECH_LEAD/PO clicks "Approve release of <version>" first; used once, expires in 2 h
+human merges the MR in GitLab ──► platform starts Jenkins <key>-ci (GIT_SHA, DEPLOY_ENVS)
+                                   test → build & push 127.0.0.1:5001/<image>:<sha> → set-tag.sh per env
+                                                                        │
+                                                   GitOps repository in GitLab
+                                                                        │ ArgoCD (polls every 15 s)
+                                                                        ▼
+                                       app <key>-<env> in namespace <key>-<env>, NodePort from the project's range
+DEVOPS agent release(<env>) ──► Jenkins <key>-promote FROM/TO/TAG ──► set-tag.sh
+protected env (production): TECH_LEAD/PO approves that exact version in Deployments first (used once, 2 h)
 ```
 
-Jenkins never touches the cluster and no agent has a shell there: the only thing that changes an environment is a commit to the GitOps repo.
-Version bumps come only from the two Jenkins jobs; the platform itself commits only when a person adds, resizes or removes an environment.
+Jenkins never touches the cluster and no agent has a shell there: an environment changes only through a commit to the
+GitOps repository. Versions come only from the two Jenkins jobs; the platform commits only when a person adds,
+resizes or removes an environment.
 
 ## Environments are data
 
@@ -26,57 +27,32 @@ Each row of the `environments` table (per project) says how versions reach that 
 
 | Field | Meaning |
 |---|---|
-| `auto_deploy` | CI deploys every merge here (passed to `pay-core-ci` as `DEPLOY_ENVS`) |
+| `auto_deploy` | CI deploys every merge here (passed to `<key>-ci` as `DEPLOY_ENVS`) |
 | `promote_from` | otherwise: released from this environment (its version in Git) |
 | `qa` | TESTER verifies merged work here (one environment) |
 | `protected`, `approver_roles` | a release needs an approval by one of these roles, for that exact version |
-| `replicas`, `node_port` | written into the overlay; the port is the next free one in `node_ports` (30081-30099) |
+| `replicas`, `node_port` | written into the overlay; the port is the next free one in the project's `node_ports` range |
 
-- **Add** (TECH_LEAD, DEVOPS or a maintainer): the platform writes `overlays/<name>/kustomization.yaml` (namespace `pay-<name>`,
-  starting at the source environment's version) and pushes; the ApplicationSet creates `refunds-<name>` and it is up in ~20 s
-  at `http://192.168.77.2:<port>`.
-- **Change**: release source, QA, protection, approvers (DB only); replicas (rewrites the overlay).
-- **Remove**: refused while another environment releases from it, and for a protected one unless you are one of its
-  approvers. The overlay is deleted; ArgoCD deletes the app and its resources within ~1 min (the empty namespace stays).
-- The rules are checked on the whole set: unique names, every source exists, no cycles, at least one deployed by CI.
-- The DEVOPS agent gets `deploy_status` and `release(environment)`; the environment list and rules are in its
-  instructions, so nothing changes in the prompt when environments change. Jenkins' `triggerBuild` is not on any
-  allowlist and is refused if someone adds it.
+The rules are checked on the whole set: unique names, every source exists, no cycles, at least one deployed by CI.
+The DEVOPS agent gets `deploy_status` and `release(environment)`; Jenkins' `triggerBuild` is on no allowlist.
 
 ## Pieces
 
 | Piece | Where | Notes |
 |---|---|---|
-| Cluster | minikube profile `pay-mvp` (2 CPU, 3 GB), node `192.168.77.2` | separate from the Jarvis clusters; kube context is left on `minikube` (`--keep-context`), use `kubectl --context pay-mvp` |
+| Cluster | minikube profile `pay-mvp` (2 CPU, 3 GB), node `192.168.77.2` | kube context stays on `minikube` (`--keep-context`); use `kubectl --context pay-mvp` |
 | ArgoCD v3.5.1 | namespace `argocd`, UI https://192.168.77.2:30443 | anonymous read-only UI; dex/notifications scaled to 0; reconcile every 15 s |
-| ApplicationSet | `argocd/appset.yaml` | git directory generator over `overlays/*` (re-read every 15 s) → app `refunds-<env>`, namespace `pay-<env>`, auto-sync + prune + selfHeal, resources finalizer |
-| GitOps repo | `backend/data/remotes/pay-core-deploy.git` (seeded from `gitops/`) | served read-only by `pay-gitops` (`git-server/`) at http://192.168.77.251:8080 (cluster) / http://127.0.0.1:5002 (host) |
-| Registry | container `pay-registry` (`registry:2`) | Jenkins pushes to `127.0.0.1:5001`; the cluster pulls `192.168.77.250:5000/pay-refunds:<tag>` (insecure registry) |
-| Jenkins jobs | `jenkins/*.Jenkinsfile`, job XML next to them | `pay-core-ci` (params `GIT_SHA`, `DEPLOY_ENVS`), `pay-core-promote` (params `FROM`, `TO`, `TAG`; refuses when `FROM` no longer runs `TAG`) |
-| Environments | now dev :30081 → staging :30082 → production :30083 (protected, 2 replicas) | `GET /health` → `{"env", "version"}` |
-
-The image tag is the short commit sha. `jenkins/set-tag.sh` rewrites `newTag` and `APP_VERSION` in one overlay and pushes; with nothing to change it exits 0.
-
-## Platform side
-
-- `projects.deploy_json` (seeded by `db._add_deploy_pipeline` when the GitOps repo exists) names the Jenkins URL, jobs, ArgoCD URL,
-  GitOps repo, namespace prefix, URL template and NodePort range; the environments are the `environments` table (`services/environments.py`).
-- On a human merge, `api/workspace.on_merged` triggers the CI job with the merge sha and the CI-deployed environments.
-- `services/deploy.release` (the DEVOPS agent's `release` tool): DEVOPS only, one release per turn, an environment that has a source,
-  a protected one only with an unused, unexpired approval for exactly the source's current version; then Jenkins `FROM/TO/TAG`.
-- API under `/api/projects/{id}/deploy`: `GET` (status: each `/health`, the version Git asks for, what is ready, approvals, builds),
-  `POST/PATCH/DELETE /environments[/{name}]`, `POST/DELETE /environments/{name}/approve`.
+| Registry | container `pay-registry` (`registry:2`) | Jenkins pushes to `127.0.0.1:5001`; the cluster pulls `192.168.77.250:5000/<image>:<tag>` (insecure registry) |
+| GitLab | reached from the cluster at `192.168.77.1:8929` | ArgoCD reads each project's GitOps repository with a repository secret |
 
 ## After a reboot
 
-`pay-registry` and `pay-gitops` restart on their own (`--restart unless-stopped`). Start the cluster:
+`pay-registry` restarts on its own (`--restart unless-stopped`). Start the cluster:
 
 ```bash
 minikube start -p pay-mvp --keep-context
 kubectl --context pay-mvp -n argocd get pods            # wait until Running
 ```
-
-ArgoCD then re-syncs every environment from the GitOps repo by itself.
 
 ## Re-creating from scratch
 
@@ -85,10 +61,6 @@ minikube start -p pay-mvp --cpus 2 --memory 3g --subnet 192.168.77.0/24 \
   --insecure-registry 192.168.77.250:5000 --keep-context
 docker run -d --name pay-registry --restart unless-stopped -p 127.0.0.1:5001:5000 -v pay-registry-data:/var/lib/registry registry:2
 docker network connect --ip 192.168.77.250 pay-mvp pay-registry
-docker build -t pay-gitops-server:1 git-server
-docker run -d --name pay-gitops --restart unless-stopped -p 127.0.0.1:5002:8080 \
-  -v "$PWD/../../backend/data/remotes:/repos:ro" pay-gitops-server:1
-docker network connect --ip 192.168.77.251 pay-mvp pay-gitops
 kubectl --context pay-mvp create namespace argocd
 kubectl --context pay-mvp -n argocd apply --server-side -f https://raw.githubusercontent.com/argoproj/argo-cd/v3.5.1/manifests/install.yaml
 kubectl --context pay-mvp -n argocd patch cm argocd-cm --type merge -p \
@@ -98,8 +70,8 @@ kubectl --context pay-mvp -n argocd scale deploy argocd-dex-server argocd-notifi
 kubectl --context pay-mvp -n argocd patch svc argocd-server -p \
   '{"spec":{"type":"NodePort","ports":[{"name":"http","port":80,"targetPort":8080,"nodePort":30480},{"name":"https","port":443,"targetPort":8080,"nodePort":30443}]}}'
 kubectl --context pay-mvp -n argocd rollout restart deploy argocd-server statefulset argocd-application-controller
-kubectl --context pay-mvp apply -f argocd/appset.yaml
+docker build -t jarvis-ci-tools:1 ../ci-tools                    # the container Jenkins jobs run git in
 ```
 
-Then create the two Jenkins jobs from `jenkins/*.config.xml` (`POST /createItem?name=<job>` with the XML body). The pipelines run tools in
-`docker run --volumes-from "$(hostname)"` containers and mount the repos by host path, so Jenkins must run as uid 1000.
+Then set up each project's GitLab repositories, Jenkins jobs and ApplicationSet (for SHOP: `infra/shop/setup-gitlab.sh`).
+Jenkins must run as uid 1000: the jobs run tools in `docker run` containers with that uid.

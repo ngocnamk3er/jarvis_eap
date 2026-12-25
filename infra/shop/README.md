@@ -22,7 +22,7 @@ DEVOPS agent release(<env>) ──► Jenkins shop-promote FROM/TO/TAG ──►
 | App repository | GitLab `http://localhost:8929/shop/shop-demo` (Jenkins reaches it as `gitlab:8929`); starter code in `starter/` |
 | Jenkins jobs | `shop-mr-ci` (GitLab push trigger), `shop-ci` (`GIT_SHA`, `DEPLOY_ENVS`), `shop-promote` (`FROM`, `TO`, `TAG`); pipelines in `jenkins/*.Jenkinsfile`, job XML made by `jenkins/make-config.py` |
 | Jenkins credential | `shop-gitlab-token` (Secret text): the Developer access token; clones both repositories, posts commit statuses, pushes version bumps to shop-deploy |
-| GitOps repository | GitLab `shop/shop-deploy`, seeded with `gitops/base` (Deployment/Service `shop`, image `shop-app`, port 8080). The platform writes overlays with the project's code host token; Jenkins runs `infra/deploy/jenkins/set-tag.sh` with `DEPLOY_URL` |
+| GitOps repository | GitLab `shop/shop-deploy`, seeded with `gitops/base` (Deployment/Service `shop`, image `shop-app`, port 8080). The platform writes overlays with the project's code host token; Jenkins runs `infra/ci-tools/set-tag.sh` with `DEPLOY_URL` |
 | ArgoCD | `argocd/appset.yaml` on cluster `pay-mvp`, plus a repository secret (`argocd.argoproj.io/secret-type: repository`) with a token that can read `shop/shop-deploy` |
 | Image | built by Jenkins as `127.0.0.1:5001/shop-app:<sha>`, pulled by the cluster as `192.168.77.250:5000/shop-app:<sha>` |
 

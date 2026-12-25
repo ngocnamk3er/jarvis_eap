@@ -56,7 +56,7 @@ CREATE TABLE IF NOT EXISTS projects (
     jira_api_token TEXT NOT NULL DEFAULT '',
     jira_project_key TEXT NOT NULL DEFAULT '',
     jira_status_map_json TEXT NOT NULL DEFAULT '{}',
-    git_mode TEXT NOT NULL DEFAULT 'local',
+    git_mode TEXT NOT NULL DEFAULT 'none',
     git_base_url TEXT NOT NULL DEFAULT '',
     git_project_path TEXT NOT NULL DEFAULT '',
     git_token TEXT NOT NULL DEFAULT '',
@@ -80,7 +80,7 @@ CREATE TABLE IF NOT EXISTS servers (
     scope TEXT NOT NULL,
     env_tier TEXT NOT NULL,
     owner_member_id TEXT,
-    exec_mode TEXT NOT NULL DEFAULT 'local',
+    exec_mode TEXT NOT NULL DEFAULT 'sandbox',
     host TEXT NOT NULL DEFAULT '127.0.0.1',
     port INTEGER NOT NULL DEFAULT 22,
     username TEXT NOT NULL DEFAULT 'ubuntu',
@@ -176,7 +176,7 @@ CREATE TABLE IF NOT EXISTS thread_messages (
 );
 CREATE INDEX IF NOT EXISTS idx_thread_messages ON thread_messages (project_id, thread_key, created_at);
 
--- Merge requests: the store in local git mode, the platform's record (for sync) in gitlab mode.
+-- Merge requests: the platform's record of the MRs it opened in GitLab (for sync).
 CREATE TABLE IF NOT EXISTS merge_requests (
     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
     iid INTEGER NOT NULL,
@@ -195,15 +195,6 @@ CREATE TABLE IF NOT EXISTS merge_requests (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     PRIMARY KEY (project_id, iid)
-);
-
--- Git over HTTP (app.git_http): one token per member and project, written into that member's sandbox.
-CREATE TABLE IF NOT EXISTS git_tokens (
-    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-    member_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
-    token_hash TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    PRIMARY KEY (project_id, member_id)
 );
 
 -- A Tech Lead's approval of the docs/spec part of a merge request, for one head commit: a new push needs a new approval.
@@ -295,7 +286,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
         ("jira_api_token", "TEXT NOT NULL DEFAULT ''"),
         ("jira_project_key", "TEXT NOT NULL DEFAULT ''"),
         ("jira_status_map_json", "TEXT NOT NULL DEFAULT '{}'"),
-        ("git_mode", "TEXT NOT NULL DEFAULT 'local'"),
+        ("git_mode", "TEXT NOT NULL DEFAULT 'none'"),
         ("git_base_url", "TEXT NOT NULL DEFAULT ''"),
         ("git_project_path", "TEXT NOT NULL DEFAULT ''"),
         ("git_token", "TEXT NOT NULL DEFAULT ''"),
@@ -339,7 +330,6 @@ def _migrate(conn: sqlite3.Connection) -> None:
     _add_penpot_mcp(conn)
     _add_spec_tools(conn)
     _add_tech_lead(conn)
-    _add_deploy_pipeline(conn)
     _move_envs_to_table(conn)
 
     # Per-ticket chat history (ticket_messages) becomes per-issue threads.
@@ -470,40 +460,8 @@ def _add_spec_tools(conn: sqlite3.Connection) -> None:
             )
 
 
-DEMO_DEPLOY = {
-    "jenkins_url": "http://localhost:8080",
-    "ci_job": "pay-core-ci",
-    "promote_job": "pay-core-promote",
-    "argocd_url": "https://192.168.77.2:30443",
-    "gitops_repo": "data/remotes/pay-core-deploy.git",
-    # New environments: overlays/<name> deploys to namespace <namespace_prefix><name> on the next free NodePort.
-    "namespace_prefix": "pay-",
-    "env_url_template": "http://192.168.77.2:{node_port}",
-    "node_ports": [30081, 30099],
-    "envs": [  # moved into the environments table by _move_envs_to_table
-        {"name": "dev", "url": "http://192.168.77.2:30081"},
-        {"name": "staging", "url": "http://192.168.77.2:30082"},
-        {"name": "production", "url": "http://192.168.77.2:30083"},
-    ],
-}
 
 
-def _add_deploy_pipeline(conn: sqlite3.Connection) -> None:
-    """Demo project: Jenkins (CI + promote jobs) and ArgoCD on the pay-mvp cluster, set up by infra/deploy.
-
-    Only when that setup exists on this machine (its GitOps repository); tests and fresh installs stay without."""
-    gitops = settings.db_file.parent / "remotes" / "pay-core-deploy.git"
-    row = conn.execute("SELECT deploy_json FROM projects WHERE id = 'proj_pay_core'").fetchone()
-    if not row or row[0] or not gitops.is_dir():
-        return
-    conn.execute("UPDATE projects SET deploy_json = ? WHERE id = 'proj_pay_core'", (json.dumps(DEMO_DEPLOY),))
-    # STAGING/PRODUCTION are no longer reached over SSH: the DEVOPS agent releases through Jenkins and checks the
-    # environments over HTTP from a local ops console.
-    ops = settings.db_file.parent.resolve() / "workspaces" / "ops"
-    ops.mkdir(parents=True, exist_ok=True)
-    for sid, name in (("srv_env_staging", "STAGING ops console"), ("srv_env_prod", "PRODUCTION ops console")):
-        conn.execute("UPDATE servers SET name = ?, exec_mode = 'local', host = '127.0.0.1', work_dir = ?, "
-                     "runtime_stack = 'Jenkins + ArgoCD (pay-mvp)', status = 'online' WHERE id = ?", (name, str(ops), sid))
 
 
 def _move_envs_to_table(conn: sqlite3.Connection) -> None:
@@ -518,9 +476,6 @@ def _move_envs_to_table(conn: sqlite3.Connection) -> None:
         envs = cfg.pop("envs", None)
         if envs is None:
             continue
-        if pid == "proj_pay_core":
-            for k in ("namespace_prefix", "env_url_template", "node_ports"):
-                cfg.setdefault(k, DEMO_DEPLOY[k])
         if not conn.execute("SELECT 1 FROM environments WHERE project_id = ?", (pid,)).fetchone():
             prev = ""
             for i, e in enumerate(envs):
@@ -587,7 +542,7 @@ def _add_jenkins_mcp(conn: sqlite3.Connection) -> None:
 
 
 def _add_demo_reviewer(conn: sqlite3.Connection) -> None:
-    """The demo project gets a tech lead (maintainer) with a REVIEWER agent, and a TEST server with its own checkout."""
+    """The demo project gets a tech lead (maintainer) with a REVIEWER agent."""
     if not conn.execute("SELECT 1 FROM projects WHERE id = 'proj_pay_core'").fetchone():
         return
     if not conn.execute("SELECT 1 FROM members WHERE id = 'mem_reviewer'").fetchone():
@@ -601,239 +556,11 @@ def _add_demo_reviewer(conn: sqlite3.Connection) -> None:
                VALUES ('ag_reviewer', 'proj_pay_core', 'mem_reviewer', 'REVIEWER', 'Code Review Agent', ?, ?, NULL)""",
             (settings.llm_default_model, REVIEWER_PROMPT),
         )
-    test_ws = str(Path("./data/workspaces/test-server").resolve())
-    sample_ws = str(Path("./data/workspaces/srv-nam-dev").resolve())
-    conn.execute("UPDATE servers SET work_dir = ? WHERE id = 'srv_env_test' AND work_dir = ?", (test_ws, sample_ws))
-
-
-def _ensure_sample_workspace() -> str:
-    """Create a real local sandbox folder so the user can test real shell & file ops on day 1."""
-    ws = Path("./data/workspaces/srv-nam-dev").resolve()
-    ws.mkdir(parents=True, exist_ok=True)
-    readme = ws / "README.md"
-    if not readme.exists():
-        readme.write_text(
-            "# Pay-Core (Local Dev Server Workspace)\n\n"
-            "This directory simulates your personal remote dev server (`srv-nam-dev`).\n"
-            "You can switch this server to `ssh` or `docker` mode in the Servers page to target a real Linux/K8s host.\n",
-            encoding="utf-8",
-        )
-    src_dir = ws / "src"
-    src_dir.mkdir(exist_ok=True)
-    refund_file = src_dir / "refund_service.py"
-    if not refund_file.exists():
-        refund_file.write_text(
-            '"""QR Refund service for PAY-412."""\n\n'
-            "MAX_RETRIES = 3\n\n"
-            "def process_refund(refund_id: str, idempotency_key: str) -> dict:\n"
-            '    return {"refund_id": refund_id, "key": idempotency_key, "status": "ok", "retries": 0}\n',
-            encoding="utf-8",
-        )
-    compose = ws / "docker-compose.yml"
-    if not compose.exists():
-        compose.write_text(
-            "services:\n"
-            "  pay-api:\n"
-            "    image: python:3.12-slim\n"
-            "    ports:\n"
-            '      - "8080:8080"\n'
-            "  redis:\n"
-            "    image: redis:7-alpine\n",
-            encoding="utf-8",
-        )
-    return str(ws)
 
 
 def init_db() -> None:
-    sample_ws = _ensure_sample_workspace()
+    """Create or upgrade the schema. A new platform starts without projects: they are made from a template."""
     with get_conn() as conn:
         conn.executescript(SCHEMA_SQL)
         _migrate(conn)
-        count = conn.execute("SELECT COUNT(*) FROM projects").fetchone()[0]
-        if count > 0:
-            return
 
-        ts = now_iso()
-        proj_id = "proj_pay_core"
-        conn.execute(
-            """INSERT INTO projects (id, name, key, description, created_at,
-                                     jira_mode, jira_project_key, jira_status_map_json)
-               VALUES (?, ?, ?, ?, ?, 'mock', ?, ?)""",
-            (
-                proj_id,
-                "Pay-Core",
-                "PAY",
-                "Core payment & QR refund microservices platform with 4 K8s/Docker environments and role-based agents.",
-                ts,
-                "PAY",
-                json.dumps(DEFAULT_MOCK_STATUS_MAP),
-            ),
-        )
-
-        # 6 Role Members
-        members = [
-            ("mem_po", "Jihoon Kim", "jihoon@company.com", "PO"),
-            ("mem_pm", "Trang Nguyen", "trang@company.com", "PM"),
-            ("mem_ba", "Linh Tran", "linh@company.com", "BA"),
-            ("mem_dev", "Nam Le", "nam@company.com", "DEV"),
-            ("mem_tester", "Minh Pham", "minh@company.com", "TESTER"),
-            ("mem_devops", "Huy Vo", "huy@company.com", "DEVOPS"),
-        ]
-        for mid, name, email, role in members:
-            conn.execute(
-                "INSERT INTO members (id, project_id, name, email, role) VALUES (?, ?, ?, ?, ?)",
-                (mid, proj_id, name, email, role),
-            )
-
-        # 4 Shared Project Servers + Personal Servers
-        servers = [
-            (
-                "srv_env_dev", proj_id, "DEV Server (Shared)", "project_env", "dev", None,
-                "local", "10.24.10.11", 22, "dev-runner", "", "", sample_ws, "Docker Compose + k3s", 0, "online",
-            ),
-            (
-                "srv_env_test", proj_id, "TEST Server (QA Shared)", "project_env", "test", None,
-                "local", "10.24.10.12", 22, "qa-runner", "", "", sample_ws, "K8s (ns: pay-test) + Playwright", 0, "online",
-            ),
-            (
-                "srv_env_staging", proj_id, "STAGING Server", "project_env", "staging", None,
-                "ssh", "10.24.10.13", 22, "deploy", "~/.ssh/id_ed25519", "", "/srv/staging", "K8s + ArgoCD", 0, "configured",
-            ),
-            (
-                "srv_env_prod", proj_id, "PRODUCTION Server", "project_env", "production", None,
-                "ssh", "10.24.10.20", 22, "ops-ro", "~/.ssh/id_ed25519", "", "/srv/prod", "K8s Prod Cluster (Read-Only Guard)", 1, "guarded",
-            ),
-            (
-                "srv_u_nam", proj_id, "srv-nam-dev (Personal)", "personal", "personal", "mem_dev",
-                "local", "127.0.0.1", 22, "nam", "", "", sample_ws, "Local / SSH Dev Workspace", 0, "online",
-            ),
-            (
-                "srv_u_minh", proj_id, "srv-minh-qa (Personal)", "personal", "personal", "mem_tester",
-                "local", "127.0.0.1", 22, "minh", "", "", sample_ws, "QA Playwright + API Runner", 0, "online",
-            ),
-            (
-                "srv_u_linh", proj_id, "sandbox-linh-ba (Personal)", "personal", "personal", "mem_ba",
-                "local", "127.0.0.1", 22, "linh", "", "", sample_ws, "Spec & Prototype Sandbox", 0, "online",
-            ),
-            (
-                "srv_u_huy", proj_id, "srv-huy-ops (Personal)", "personal", "personal", "mem_devops",
-                "local", "127.0.0.1", 22, "huy", "", "", sample_ws, "kubectl + Helm + Docker Bastion", 0, "online",
-            ),
-        ]
-        for row in servers:
-            conn.execute(
-                """INSERT INTO servers (
-                    id, project_id, name, scope, env_tier, owner_member_id,
-                    exec_mode, host, port, username, ssh_key_path, docker_container,
-                    work_dir, runtime_stack, read_only, status
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                row,
-            )
-
-        # Agent Configs per role member
-        agent_defs = [
-            ("ag_po", "mem_po", "PO", "PO Product Strategy Agent", settings.llm_default_model,
-             "You are the Product Owner Agent. Clarify business requirements, define KPIs, and structure Jira epics/stories.", "srv_u_linh"),
-            ("ag_pm", "mem_pm", "PM", "PM Delivery & Sprint Agent", settings.llm_default_model,
-             "You are the Project Manager Agent. Track sprint milestones, identify blockers across BA/Dev/Tester/DevOps, and keep Jira updated.", "srv_u_linh"),
-            ("ag_ba", "mem_ba", "BA", "BA Spec & Design Agent", settings.llm_default_model,
-             "You are the Business Analyst Agent. Use the linked Jira project plus Figma MCP and Penpot MCP to produce crisp functional specs and edge-case matrices for Dev.", "srv_u_linh"),
-            ("ag_dev", "mem_dev", "DEV", "Dev Coding & Server Agent", settings.llm_default_model,
-             "You are the Software Engineer Agent. Implement Jira tickets directly on the developer's remote server, run Docker/pytest checks, and prepare PRs.", "srv_u_nam"),
-            ("ag_tester", "mem_tester", "TESTER", "QA Automation & Test Agent", settings.llm_default_model,
-             "You are the Tester Agent. Run automated API/E2E checks on the TEST server, verify acceptance criteria from BA, and report clear bug repros in Jira.", "srv_u_minh"),
-            ("ag_devops", "mem_devops", "DEVOPS", "DevOps / SRE Release Agent", settings.llm_default_model,
-             "You are the DevOps Agent. Inspect Docker Compose & Kubernetes health across DEV/TEST/STAGING/PROD and verify safe rollouts.", "srv_u_huy"),
-        ]
-        for aid, mid, role, dname, model, prompt, srv_id in agent_defs:
-            conn.execute(
-                """INSERT INTO agent_configs (
-                    id, project_id, member_id, role, display_name, model, system_prompt, default_server_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                (aid, proj_id, mid, role, dname, model, prompt, srv_id),
-            )
-
-        # Role-tailored MCP Server Presets
-        mcp_presets = [
-            # BA
-            # BA's design tool: the real Penpot MCP is set up by _add_penpot_mcp
-            ("mem_ba", "Confluence MCP", "Docs", "http", "", "Publish functional specification pages", 0, ["create_page", "search_docs"]),
-            # TESTER: the real Playwright MCP is set up by _add_playwright_mcp
-            # DEV / DEVOPS: git runs through bash; branches and MRs through the project's code host (mr_* tools).
-            # PO & PM
-            ("mem_po", "Confluence MCP", "Docs", "http", "", "Draft PRDs and product roadmaps", 1, ["create_page", "search_docs"]),
-            ("mem_pm", "Slack / Teams MCP", "Comms", "http", "", "Post automated sprint and release updates", 1, ["post_summary"]),
-        ]
-        for mid, name, cat, transport, url, desc, enabled, tools in mcp_presets:
-            conn.execute(
-                """INSERT INTO mcp_servers (
-                    id, member_id, name, category, transport, url, description, enabled, headers_json, discovered_tools_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (new_id("mcp"), mid, name, cat, transport, url, desc, enabled, "{}", json.dumps(tools)),
-            )
-
-        # Sample Tickets
-        tickets = [
-            ("tkt_412", proj_id, "PAY-412", "Add QR Refund Retry & Idempotency Key",
-             "Retry QR refund up to 3 times using X-Refund-Key idempotency lock and verify on TEST server.", "dev", "High", "DEV", ts),
-            ("tkt_415", proj_id, "PAY-415", "Merchant Settlement Export (CSV/PDF)",
-             "Pull Figma & Penpot export modal states and produce API specification for Dev.", "spec", "Medium", "BA", ts),
-            ("tkt_409", proj_id, "PAY-409", "Card Tokenization Rotation Webhook QA",
-             "Run Playwright + API regression suite on TEST server before staging promotion.", "test", "High", "TESTER", ts),
-            ("tkt_405", proj_id, "PAY-405", "Rollout v2.4.0-rc2 to Staging K8s Cluster",
-             "Verify STAGING pods and ArgoCD diff before scheduling guarded production release.", "release", "High", "DEVOPS", ts),
-            ("tkt_418", proj_id, "PAY-418", "Support Split Payment with Loyalty Points",
-             "Define epic scope, user stories, and KPI acceptance criteria.", "backlog", "Medium", "PO", ts),
-        ]
-        for t in tickets:
-            conn.execute(
-                """INSERT INTO tickets (
-                    id, project_id, jira_key, title, description, stage, priority, active_role, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                t,
-            )
-
-        # Initial conversation history on PAY-412
-        conn.execute(
-            """INSERT INTO thread_messages (
-                id, project_id, thread_key, sender_type, sender_name, role, content, tool_calls_json, target_server_id, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                new_id("msg"),
-                proj_id,
-                "PAY-412",
-                "agent",
-                "BA Spec & Design Agent (Linh)",
-                "BA",
-                "Synced Jira PAY-412 and reviewed the Figma/Penpot refund modal specs. Acceptance criteria: retry up to 3 times with idempotency key `X-Refund-Key`, prevent duplicate payouts, and verify unit + E2E tests. Ready for **@dev** on `srv-nam-dev`.",
-                json.dumps([
-                    {
-                        "tool": "jira_get_issue",
-                        "summary": "Loaded PAY-412 acceptance criteria",
-                        "output": "PAY-412 [High] — Sprint 24 · QR Refund Retry & Idempotency",
-                        "ok": True,
-                    },
-                    {
-                        "tool": "mcp:Figma MCP/get_frame_nodes",
-                        "summary": "Extracted RefundFlow/RetryState UI states",
-                        "output": "States: idle, retrying(1..3), success, timeout_fallback",
-                        "ok": True,
-                    },
-                ]),
-                "srv_u_nam",
-                ts,
-            ),
-        )
-        conn.execute(
-            "INSERT INTO threads (project_id, thread_key, active_role, updated_at) VALUES (?, 'PAY-412', 'BA', ?)",
-            (proj_id, ts),
-        )
-        _add_demo_reviewer(conn)
-        _add_jenkins_mcp(conn)
-        _add_jira_mcps(conn)
-        _add_playwright_mcp(conn)
-        _add_penpot_mcp(conn)
-        _add_spec_tools(conn)
-        _add_tech_lead(conn)
-        _add_deploy_pipeline(conn)
-        _move_envs_to_table(conn)

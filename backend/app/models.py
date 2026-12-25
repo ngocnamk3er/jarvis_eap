@@ -4,15 +4,11 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 RoleType = Literal["PO", "PM", "BA", "DEV", "REVIEWER", "TESTER", "DEVOPS", "PENTEST", "TECH_LEAD"]  # TECH_LEAD: a person, no agent
-ServerScope = Literal["project_env", "personal"]
-EnvTier = Literal["dev", "test", "staging", "production", "personal"]
-ExecMode = Literal["local", "ssh", "docker", "sandbox"]
-
-
-class ProjectCreate(BaseModel):
-    name: str = Field(..., min_length=2, max_length=100)
-    key: str = Field(..., min_length=2, max_length=16)
-    description: str = ""
+# Agents run only in their own Kata sandbox. Rows made before that may still say project_env / ssh / docker / local:
+# they are listed but run nothing.
+ServerScope = str
+EnvTier = str
+ExecMode = str
 
 
 class ProjectOut(BaseModel):
@@ -23,7 +19,7 @@ class ProjectOut(BaseModel):
     created_at: str
     jira_mode: str = "mock"
     jira_project_key: str = ""
-    git_mode: str = "local"
+    git_mode: str = "none"
     template: str = ""  # app.project_templates id; '' for projects made before templates
     target_url: str = ""  # PV: the product under verification
     scope: list[str] = []  # PV: hosts the agents may reach
@@ -34,7 +30,6 @@ class ProjectFromTemplate(BaseModel):
     name: str
     key: str
     description: str = ""
-    workspace: Literal["local", "sandbox"] = "local"
     fields: dict[str, str] = {}
     slots: dict[str, dict[str, Any]] = {}  # slot id -> {"provider": id, "values": {field: value}}
     agents: list[dict[str, str]] = []  # [{"role", "owner", "email"}]
@@ -61,30 +56,17 @@ class MemberOut(BaseModel):
 
 
 class ServerCreate(BaseModel):
+    """A member's sandbox: a Kata VM in the cluster that clones with the project's GitLab token."""
     project_id: str
     name: str
-    scope: ServerScope = "project_env"
-    env_tier: EnvTier = "dev"
-    owner_member_id: str | None = None
-    exec_mode: ExecMode = "ssh"
-    host: str = "127.0.0.1"
-    port: int = 22
-    username: str = "ubuntu"
-    ssh_key_path: str = ""
-    docker_container: str = ""
-    work_dir: str = "."
-    runtime_stack: str = "Docker Compose / K8s"
+    owner_member_id: str
+    work_dir: str = "/workspace/repo"
+    runtime_stack: str = "Kata sandbox"
     read_only: bool = False
 
 
 class ServerUpdate(BaseModel):
     name: str | None = None
-    exec_mode: ExecMode | None = None
-    host: str | None = None
-    port: int | None = None
-    username: str | None = None
-    ssh_key_path: str | None = None
-    docker_container: str | None = None
     work_dir: str | None = None
     runtime_stack: str | None = None
     read_only: bool | None = None
@@ -308,15 +290,14 @@ class ThreadChatResponse(BaseModel):
 
 # ---------------------------------------------------------------- code host (git repository + merge requests)
 
-GitMode = Literal["local", "gitlab"]
+GitMode = Literal["gitlab", "none"]  # the repository is in GitLab, or there is none
 
 
 class CodeConfigOut(BaseModel):
-    git_mode: GitMode
+    git_mode: str  # GitMode; a project from before Platform git was removed still says "local"
     git_base_url: str
     git_project_path: str
     git_default_branch: str
-    ci_command: str
     has_token: bool
     remote_url: str = ""
     web_url: str = ""
@@ -327,7 +308,6 @@ class CodeConfigUpdate(BaseModel):
     git_base_url: str | None = None
     git_project_path: str | None = None
     git_default_branch: str | None = None
-    ci_command: str | None = None
     # Empty or missing keeps the stored token; it is never sent back to the browser.
     git_token: str | None = None
 

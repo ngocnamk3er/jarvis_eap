@@ -1,0 +1,25 @@
+# Spec tools: Mermaid MCP, draw.io MCP, draw.io viewer/editor. Loopback only. See README.md.
+# The draw.io MCP token comes from .env next to this file (DRAWIO_MCP_TOKEN; the backend reads the same file).
+name: spec-mcp
+
+services:
+  mermaid-mcp:
+    image: susuperli/mcp-mermaid
+    container_name: spec-mermaid-mcp
+    command: ["node", "build/index.js", "-t", "streamable", "-p", "1122"]
+    ports: ["127.0.0.1:1122:1122"]
+    restart: unless-stopped
+
+  drawio-mcp:
+    image: jgraph/drawio-mcp
+    container_name: spec-drawio-mcp
+    environment:
+      AUTH_TOKEN: ${DRAWIO_MCP_TOKEN:?run the one-time token step in README.md first}
+    ports: ["127.0.0.1:3001:3001"]
+    restart: unless-stopped
+
+  drawio-web:
+    image: jgraph/drawio
+    container_name: spec-drawio-web
+    ports: ["127.0.0.1:8095:8080"]
+    restart: unless-stopped

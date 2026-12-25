@@ -40,7 +40,8 @@ DEV_BODY = {
     "template": "dev", "name": "Shop", "key": "SHOP",
     "slots": {
         "ticket": {"provider": "jira_mock"},
-        "vcs": {"provider": "local_git"},
+        "vcs": {"provider": "gitlab", "values": {"base_url": "http://127.0.0.1:9", "project_path": "shop/shop-demo",
+                                                 "token": "glpat-secret"}},
         "ci": {"provider": "jenkins", "values": {"username": "bot", "api_token": "jk-secret"}},
         "cd": {"provider": "argocd", "values": {"argocd_url": "https://argo.local", "gitops_repo": "data/remotes/shop.git",
                                                  "env_url_template": "http://10.0.0.1:{node_port}"}},
@@ -49,7 +50,7 @@ DEV_BODY = {
 }
 
 PV_BODY = {
-    "template": "pv", "name": "Shop verification", "key": "SHOPV", "workspace": "sandbox",
+    "template": "pv", "name": "Shop verification", "key": "SHOPV",
     "fields": {"target_url": "https://shop.example.com/login", "extra_scope": "api.example.com"},
     "slots": {"ticket": {"provider": "jira_mock"}, "browser": {"provider": "playwright"}},
     "agents": [{"role": "TESTER"}, {"role": "PENTEST"}],
@@ -60,8 +61,9 @@ def test_templates_are_listed_without_mcp_wiring(client):
     ts = {t["id"]: t for t in client.get("/api/projects/templates").json()}
     assert set(ts) == {"dev", "pv"}
     slots = {s["id"]: s for s in ts["dev"]["slots"]}
-    assert [p["id"] for p in slots["ci"]["providers"]] == ["platform_ci", "jenkins"]
-    jenkins = slots["ci"]["providers"][1]
+    assert [p["id"] for p in slots["vcs"]["providers"]] == ["gitlab"]  # no repository kept by the platform
+    assert [p["id"] for p in slots["ci"]["providers"]] == ["jenkins"]
+    jenkins = slots["ci"]["providers"][0]
     assert jenkins["type"] == "mcp" and "mcp" not in jenkins and jenkins["roles"] == ["DEVOPS", "REVIEWER"]
     assert ts["pv"]["fields"][0]["key"] == "target_url"
 
@@ -70,7 +72,7 @@ def test_dev_project_from_template(client, gitops):
     res = client.post("/api/projects/from-template", json=DEV_BODY)
     assert res.status_code == 200, res.text
     proj = res.json()
-    assert proj["template"] == "dev" and proj["git_mode"] == "local" and proj["key"] == "SHOP"
+    assert proj["template"] == "dev" and proj["git_mode"] == "gitlab" and proj["key"] == "SHOP"
 
     members = client.get(f"/api/projects/{proj['id']}/members").json()
     assert sorted(m["role"] for m in members) == ["BA", "DEV", "DEVOPS", "REVIEWER", "TECH_LEAD", "TESTER"]
@@ -109,10 +111,10 @@ def test_project_tools_reach_the_right_agents(client, gitops):
 def test_tools_are_fixed_after_creation(client, gitops):
     proj = client.post("/api/projects/from-template", json=DEV_BODY).json()
     pid = proj["id"]
-    assert client.put(f"/api/projects/{pid}/code", json={"git_mode": "gitlab"}).status_code == 409
+    assert client.put(f"/api/projects/{pid}/code", json={"git_base_url": "http://other:9"}).status_code == 409
     assert client.put(f"/api/projects/{pid}/jira", json={"jira_mode": "cloud"}).status_code == 409
     # Saving the same values (what a settings form sends back) and renewing a secret still work.
-    assert client.put(f"/api/projects/{pid}/code", json={"git_mode": "local", "ci_command": "pytest"}).status_code == 200
+    assert client.put(f"/api/projects/{pid}/code", json={"git_mode": "gitlab", "git_token": "glpat-new"}).status_code == 200
     assert client.put(f"/api/projects/{pid}/jira", json={"jira_mode": "mock"}).status_code == 200
 
     dev = next(m for m in client.get(f"/api/projects/{pid}/members").json() if m["role"] == "DEV")
@@ -128,6 +130,9 @@ def test_tools_are_fixed_after_creation(client, gitops):
 
 
 def test_older_projects_keep_their_mcps_editable(client):
+    from tests.demo_seed import seed_demo_project
+
+    seed_demo_project()  # made before templates
     pid = client.get("/api/projects").json()[0]["id"]
     member = client.get(f"/api/projects/{pid}/members").json()[0]
     assert client.post("/api/mcps", json={"member_id": member["id"], "name": "X", "category": "c", "url": ""}).status_code == 200
@@ -153,7 +158,6 @@ def test_pv_project_has_a_target_and_scope_and_no_repository(client):
     ({"key": "1X"}, "Project key"),
     ({"fields": {"target_url": "ftp://x"}}, "http(s) URL"),
     ({"fields": {}}, "Product link is required"),
-    ({"workspace": "local"}, "sandbox"),
     ({"agents": [{"role": "PENTEST"}]}, "Tester (functional verification) agent is required"),
     ({"agents": [{"role": "TESTER"}, {"role": "DEV"}]}, "no DEV agent"),
     ({"slots": {"ticket": {"provider": "jira_mock"}}}, "Browser: pick a tool"),
@@ -164,10 +168,10 @@ def test_pv_request_is_checked(client, change, error):
     assert res.status_code in (400, 422) and error in res.text, res.text
 
 
-def test_cd_needs_jenkins_and_keys_are_unique(client, gitops):
-    body = {**DEV_BODY, "slots": {**DEV_BODY["slots"], "ci": {"provider": "platform_ci"}}}
+def test_ci_is_required_and_keys_are_unique(client, gitops):
+    body = {**DEV_BODY, "slots": {k: v for k, v in DEV_BODY["slots"].items() if k != "ci"}}
     res = client.post("/api/projects/from-template", json=body)
-    assert res.status_code == 400 and "needs jenkins as CI" in res.text
+    assert res.status_code == 400 and "CI" in res.text, res.text
     assert client.post("/api/projects/from-template", json=DEV_BODY).status_code == 200
     res = client.post("/api/projects/from-template", json=DEV_BODY)
     assert res.status_code == 400 and "exists" in res.text
@@ -216,7 +220,6 @@ def test_remote_gitops_uses_the_project_token_and_hides_it(client):
     from app.api.workspace import _load_project
 
     cfg = deploy_config(_load_project(proj["id"]))
-    assert environments.gitops_repo(cfg) is None
     src, secret = environments._source(cfg)
     assert src == "http://oauth2:glpat-secret@127.0.0.1:9/root/shop-deploy.git" and secret == "glpat-secret"
     assert environments.overlay_names(cfg) == []  # unreachable: no overlays, no error
@@ -263,14 +266,15 @@ def test_sandboxes_reach_the_code_host(client):
 
     assert sandbox.reachable_url("http://localhost:8929") == "http://192.168.67.1:8929"
     assert sandbox.reachable_url("https://gitlab.example.com") == "https://gitlab.example.com"
-    owner = {"id": "mem_x", "name": "Dev", "email": ""}
     gitlab = {"id": "p1", "git_mode": "gitlab", "git_base_url": "http://localhost:8929/",
               "git_project_path": "shop/shop-demo", "git_token": "glpat-secret"}
-    assert sandbox.repo_access(gitlab, owner) == (
+    assert sandbox.repo_access(gitlab) == (
         "http://192.168.67.1:8929/shop/shop-demo.git", "http://oauth2:glpat-secret@192.168.67.1:8929")
-    assert sandbox.repo_access({"id": "p2", "git_mode": "none"}, owner) is None
+    assert sandbox.repo_access({"id": "p2", "git_mode": "none"}) is None
     with pytest.raises(sandbox.SandboxError):
-        sandbox.repo_access({**gitlab, "git_token": ""}, owner)
+        sandbox.repo_access({**gitlab, "git_token": ""})
+    with pytest.raises(sandbox.SandboxError, match="no longer supported"):
+        sandbox.repo_access({"id": "p3", "git_mode": "local"})
 
 
 def test_new_project_starts_its_workspaces(client, monkeypatch, gitops):
@@ -287,7 +291,7 @@ def test_new_project_starts_its_workspaces(client, monkeypatch, gitops):
 
     monkeypatch.setattr(code_host, "start_workspaces", fake_start)
     monkeypatch.setattr(settings, "start_workspaces_on_create", True)
-    body = {**DEV_BODY, "workspace": "sandbox"}
+    body = dict(DEV_BODY)
     proj = client.post("/api/projects/from-template", json=body).json()
     for _ in range(50):
         status = client.get(f"/api/projects/{proj['id']}/workspaces/status").json()
@@ -302,16 +306,18 @@ def test_new_project_starts_its_workspaces(client, monkeypatch, gitops):
     assert modes == {"sandbox"}
 
 
-def test_agents_are_told_what_their_workspace_holds(tmp_path):
+def test_agents_are_told_what_their_workspace_holds(tmp_path, monkeypatch):
     import asyncio
     from types import SimpleNamespace
 
     from app.services.agent_runner import TurnContext, repo_note
+    from tests.test_api import fake_sandboxes
 
+    fake_sandboxes(monkeypatch, tmp_path)
     code = SimpleNamespace(default_branch="main", web_url="http://localhost:8929/shop/shop-demo")
-    ws = tmp_path / "ws"
+    ws = tmp_path / "srv_t"
     ws.mkdir()
-    server = {"id": "srv_t", "name": "ws-shop-dev", "exec_mode": "local", "work_dir": str(ws), "read_only": 0}
+    server = {"id": "srv_t", "name": "ws-shop-dev", "exec_mode": "sandbox", "work_dir": "/workspace/repo", "read_only": 0}
     ctx = TurnContext(jira=None, jira_key="SHOP", server=server, role="DEV", code=code)
 
     missing = asyncio.run(repo_note(ctx))
@@ -326,3 +332,7 @@ def test_agents_are_told_what_their_workspace_holds(tmp_path):
 
     assert asyncio.run(repo_note(TurnContext(jira=None, jira_key="SHOP", server=server, role="REVIEWER", code=code))) == ""
     assert asyncio.run(repo_note(TurnContext(jira=None, jira_key="SHOP", server=server, role="DEV"))) == ""
+
+
+def test_a_new_platform_starts_without_projects(client):
+    assert client.get("/api/projects").json() == []

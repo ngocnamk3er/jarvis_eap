@@ -159,6 +159,40 @@ export default function PlatformPage() {
     );
   }
 
+  const wizard = creating && (
+    <NewProjectWizard
+      onClose={() => setCreating(false)}
+      onCreated={async (p) => {
+        setCreating(false);
+        setProjects(await api.listProjects());
+        setProjectId(p.id);
+        setView("home");
+      }}
+    />
+  );
+
+  if (!error && projects.length === 0) {
+    // A new platform has no projects: each one is made from a template, with its tools fixed at creation.
+    return (
+      <div className="min-h-screen flex items-center justify-center p-6">
+        {wizard}
+        <div className="max-w-md rounded-xl border border-[var(--border)] bg-[var(--surface)] p-6 text-center space-y-3">
+          <div className="font-bold text-base">No projects yet</div>
+          <p className="text-xs text-[var(--text-muted)]">
+            Create the first one from a template: a Dev project (GitLab, Jenkins, ArgoCD and its agents) or a product
+            verification project (a link to test, Tester and Pentest agents).
+          </p>
+          <button
+            onClick={() => setCreating(true)}
+            className="rounded-lg bg-[var(--accent)] text-white px-4 py-2 text-xs font-semibold cursor-pointer"
+          >
+            + New project
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   if (error || !activeProject || !activeMember) {
     return (
       <div className="min-h-screen flex items-center justify-center p-6">
@@ -184,12 +218,11 @@ export default function PlatformPage() {
     { id: "spec", label: "Specification", icon: <FileText className="w-4 h-4" /> },
     { id: "code", label: "Code & Reviews", icon: <GitPullRequest className="w-4 h-4" /> },
     { id: "deploy", label: "Deployments", icon: <Rocket className="w-4 h-4" /> },
-    { id: "servers", label: "Servers & Envs", icon: <Server className="w-4 h-4" />, badge: String(servers.length) },
+    { id: "servers", label: "Sandboxes", icon: <Server className="w-4 h-4" />, badge: String(servers.length) },
     { id: "studio", label: "My Agent & MCPs", icon: <Puzzle className="w-4 h-4" /> },
     { id: "jira", label: "Jira Connection", icon: <Link2 className="w-4 h-4" />, badge: jiraMode === "mock" ? "mock" : undefined },
   ];
   const navItems = allNavItems.filter((i) => hasRepo || !["spec", "code", "deploy"].includes(i.id));
-  const projectEnvs = servers.filter((s) => s.scope === "project_env");
   const shown: ViewId = navItems.some((i) => i.id === view) ? view : "home";
 
   return (
@@ -282,27 +315,6 @@ export default function PlatformPage() {
               </a>
               <div className="text-[10px] text-[var(--text-muted)]">Scope: {activeProject.scope.join(", ")}</div>
             </div>
-          )}
-          {projectEnvs.length > 0 && (
-          <div className="mt-auto rounded-xl border border-[var(--border)] bg-[var(--surface-subtle)]/70 p-3 space-y-1.5">
-            <div className="text-[10px] font-bold uppercase tracking-wider text-[var(--text-muted)]">
-              {projectEnvs.length} Project Envs
-            </div>
-            {projectEnvs
-              .map((s) => (
-                <button
-                  key={s.id}
-                  onClick={() => {
-                    setSelectedServerId(s.id);
-                    setView("workspace");
-                  }}
-                  className="w-full flex items-center justify-between text-[11px] hover:text-[var(--accent)] cursor-pointer"
-                >
-                  <span className="font-semibold uppercase">{s.env_tier}</span>
-                  <span className="font-mono text-[10px] text-[var(--text-muted)]">{s.host}</span>
-                </button>
-              ))}
-          </div>
           )}
         </aside>
 
@@ -409,17 +421,7 @@ export default function PlatformPage() {
         </main>
       </div>
 
-      {creating && (
-        <NewProjectWizard
-          onClose={() => setCreating(false)}
-          onCreated={async (p) => {
-            setCreating(false);
-            setProjects(await api.listProjects());
-            setProjectId(p.id);
-            setView("home");
-          }}
-        />
-      )}
+      {wizard}
     </div>
   );
 }

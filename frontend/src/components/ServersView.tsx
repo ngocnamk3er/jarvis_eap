@@ -1,8 +1,8 @@
 "use client";
 
 import { useState } from "react";
-import { CheckCircle2, Eye, Plus, Server, ShieldAlert, Terminal, Wifi } from "lucide-react";
-import { api, type ExecMode, type ServerItem } from "@/lib/api";
+import { Eye, Plus, Server, Terminal, Wifi } from "lucide-react";
+import { api, type ServerItem } from "@/lib/api";
 
 interface Props {
   projectId: string;
@@ -15,14 +15,7 @@ interface Props {
 export function ServersView({ projectId, ownerId, servers, onRefresh, onOpenTerminal }: Props) {
   const [showAdd, setShowAdd] = useState(false);
   const [name, setName] = useState("");
-  const [scope, setScope] = useState<"project_env" | "personal">("personal");
-  const [envTier, setEnvTier] = useState<"dev" | "test" | "staging" | "production" | "personal">("personal");
-  const [execMode, setExecMode] = useState<ExecMode>("ssh");
-  const [host, setHost] = useState("10.24.50.30");
-  const [username, setUsername] = useState("ubuntu");
-  const [sshKeyPath, setSshKeyPath] = useState("~/.ssh/id_ed25519");
-  const [dockerContainer, setDockerContainer] = useState("");
-  const [workDir, setWorkDir] = useState("/srv/app");
+  const [workDir, setWorkDir] = useState("/workspace/repo");
 
   const [testLogs, setTestLogs] = useState<Record<string, string>>({});
   const [testingId, setTestingId] = useState<string | null>(null);
@@ -31,8 +24,9 @@ export function ServersView({ projectId, ownerId, servers, onRefresh, onOpenTerm
   const [portInput, setPortInput] = useState("5173");
   const [previewMsg, setPreviewMsg] = useState("");
 
-  const projectEnvs = servers.filter((s) => s.scope === "project_env");
-  const personalServers = servers.filter((s) => s.scope === "personal");
+  // Agents run only in sandboxes; rows from before that (local / ssh / docker) are shown but run nothing.
+  const sandboxes = servers.filter((s) => s.exec_mode === "sandbox");
+  const retired = servers.filter((s) => s.exec_mode !== "sandbox");
 
   async function handleTest(srv: ServerItem) {
     setTestingId(srv.id);
@@ -85,20 +79,11 @@ export function ServersView({ projectId, ownerId, servers, onRefresh, onOpenTerm
   async function handleAdd(e: React.FormEvent) {
     e.preventDefault();
     if (!name.trim()) return;
-    const sandbox = execMode === "sandbox";
     await api.createServer({
       project_id: projectId,
       name: name.trim(),
-      scope,
-      env_tier: scope === "personal" ? "personal" : envTier,
-      owner_member_id: scope === "personal" ? ownerId : undefined,
-      exec_mode: execMode,
-      host: sandbox ? "" : host.trim() || "127.0.0.1",
-      username: sandbox ? "sandbox" : username.trim() || "ubuntu",
-      ssh_key_path: sshKeyPath.trim(),
-      docker_container: dockerContainer.trim(),
-      work_dir: sandbox ? workDir.trim() || "/workspace/repo" : workDir.trim() || ".",
-      read_only: envTier === "production",
+      owner_member_id: ownerId,
+      work_dir: workDir.trim() || "/workspace/repo",
     });
     setName("");
     setShowAdd(false);
@@ -138,7 +123,7 @@ export function ServersView({ projectId, ownerId, servers, onRefresh, onOpenTerm
           <div className="flex justify-between">
             <span className="text-[var(--text-muted)] font-sans">Mode</span>
             <span className="font-bold text-[var(--accent)]">
-              {srv.exec_mode === "sandbox" ? "SANDBOX (KATA)" : srv.exec_mode.toUpperCase()}
+              {srv.exec_mode === "sandbox" ? "SANDBOX (KATA)" : `${srv.exec_mode.toUpperCase()} (retired)`}
             </span>
           </div>
           <div className="flex justify-between">
@@ -233,17 +218,18 @@ export function ServersView({ projectId, ownerId, servers, onRefresh, onOpenTerm
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-lg font-bold flex items-center gap-2">
-            <Server className="w-5 h-5 text-[var(--accent)]" /> Project Environments &amp; Personal Servers
+            <Server className="w-5 h-5 text-[var(--accent)]" /> Sandboxes
           </h2>
           <p className="text-xs text-[var(--text-muted)]">
-            Real execution targets replacing ephemeral sandboxes. Connect any Linux VM (SSH), Docker container, or local workspace.
+            Every agent works only in its own Kata microVM in the cluster. It clones the project from GitLab and keeps
+            its files on a 5 GiB volume. Releases go through Jenkins and ArgoCD, never through a server here.
           </p>
         </div>
         <button
           onClick={() => setShowAdd((v) => !v)}
           className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] text-white px-3.5 py-2 text-xs font-semibold cursor-pointer"
         >
-          <Plus className="w-4 h-4" /> Register Real Server
+          <Plus className="w-4 h-4" /> New sandbox
         </button>
       </div>
 
@@ -256,127 +242,38 @@ export function ServersView({ projectId, ownerId, servers, onRefresh, onOpenTerm
             required
             value={name}
             onChange={(e) => setName(e.target.value)}
-            placeholder="Server Name (e.g. srv-pay-dev-02)"
+            placeholder="Name (e.g. ws-nam-dev-2)"
             className="rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-xs"
           />
-          <select
-            value={scope}
-            onChange={(e) => {
-              const next = e.target.value as "project_env" | "personal";
-              setScope(next);
-              if (next !== "personal" && execMode === "sandbox") setExecMode("ssh");
-            }}
-            className="rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-xs"
-          >
-            <option value="personal">Personal User Server</option>
-            <option value="project_env">Project Shared Environment</option>
-          </select>
-          <select
-            value={execMode}
-            onChange={(e) => {
-              const next = e.target.value as ExecMode;
-              setExecMode(next);
-              if (next === "sandbox" && !workDir.startsWith("/workspace/")) setWorkDir("/workspace/repo");
-            }}
-            className="rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-xs"
-          >
-            <option value="ssh">Real Remote Server (SSH)</option>
-            <option value="docker">Docker Container (docker exec)</option>
-            <option value="local">Local Machine Workspace</option>
-            {scope === "personal" && <option value="sandbox">K8s Sandbox (Kata microVM)</option>}
-          </select>
-
-          {scope === "project_env" && (
-            <select
-              value={envTier}
-              onChange={(e) => setEnvTier(e.target.value as "dev" | "test" | "staging" | "production")}
-              className="rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-xs"
-            >
-              <option value="dev">DEV</option>
-              <option value="test">TEST (QA)</option>
-              <option value="staging">STAGING</option>
-              <option value="production">PRODUCTION (Read-Only Guard)</option>
-            </select>
-          )}
-          {execMode === "sandbox" ? (
-            <p className="md:col-span-2 text-[11px] leading-relaxed text-[var(--text-muted)]">
-              A Kata microVM in the company cluster, owned by you. It is created on first use (or by Set up workspaces),
-              clones the project over HTTP with your own git token, and keeps its files on a 5 GiB volume.
-            </p>
-          ) : (
-            <>
-              <input
-                value={host}
-                onChange={(e) => setHost(e.target.value)}
-                placeholder="Host / IP (e.g. 10.24.50.30)"
-                className="rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-xs font-mono"
-              />
-              <input
-                value={username}
-                onChange={(e) => setUsername(e.target.value)}
-                placeholder="SSH Username (e.g. ubuntu)"
-                className="rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-xs font-mono"
-              />
-            </>
-          )}
-          {execMode === "ssh" && (
-            <input
-              value={sshKeyPath}
-              onChange={(e) => setSshKeyPath(e.target.value)}
-              placeholder="SSH Key Path (e.g. ~/.ssh/id_ed25519)"
-              className="rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-xs font-mono"
-            />
-          )}
-          {execMode === "docker" && (
-            <input
-              value={dockerContainer}
-              onChange={(e) => setDockerContainer(e.target.value)}
-              placeholder="Docker container name"
-              className="rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-xs font-mono"
-            />
-          )}
           <input
             value={workDir}
             onChange={(e) => setWorkDir(e.target.value)}
-            placeholder={execMode === "sandbox" ? "Working dir (e.g. /workspace/repo)" : "Working dir (e.g. /srv/app)"}
+            placeholder="Working dir (e.g. /workspace/repo)"
             className="rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-xs font-mono"
           />
           <button
             type="submit"
             className="rounded-lg bg-[var(--accent)] text-white text-xs font-semibold px-4 py-2 cursor-pointer"
           >
-            Save Server
+            Create sandbox
           </button>
+          <p className="md:col-span-3 text-[11px] leading-relaxed text-[var(--text-muted)]">
+            Owned by you. The VM is created on first use (or by Code → Set up).
+          </p>
         </form>
       )}
 
-      <div>
-        <div className="flex items-center justify-between mb-3">
-          <h3 className="text-sm font-bold uppercase tracking-wider text-[var(--text-muted)]">
-            4 Project Environments (DEV · TEST · STAGING · PRODUCTION)
-          </h3>
-          <span className="text-xs text-[var(--text-muted)] flex items-center gap-1">
-            <ShieldAlert className="w-3.5 h-3.5 text-red-500" /> Production has read-only command guard
-          </span>
-        </div>
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
-          {projectEnvs.map(renderCard)}
-        </div>
-      </div>
+      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">{sandboxes.map(renderCard)}</div>
 
-      <div>
-        <div className="flex items-center justify-between mb-3">
-          <h3 className="text-sm font-bold uppercase tracking-wider text-[var(--text-muted)]">
-            Personal Employee Servers (1 per Member)
-          </h3>
-          <span className="text-xs text-emerald-600 dark:text-emerald-400 flex items-center gap-1 font-medium">
-            <CheckCircle2 className="w-3.5 h-3.5" /> Ready for live command execution
-          </span>
+      {retired.length > 0 && (
+        <div>
+          <h3 className="text-sm font-bold uppercase tracking-wider text-[var(--text-muted)] mb-1">Retired servers</h3>
+          <p className="text-xs text-[var(--text-muted)] mb-3">
+            Made before agents ran only in sandboxes: they run nothing now. Give their owners a sandbox instead.
+          </p>
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4 opacity-60">{retired.map(renderCard)}</div>
         </div>
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
-          {personalServers.map(renderCard)}
-        </div>
-      </div>
+      )}
     </div>
   );
 }

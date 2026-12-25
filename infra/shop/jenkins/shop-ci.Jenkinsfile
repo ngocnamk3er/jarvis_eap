@@ -12,10 +12,10 @@ pipeline {
     GITLAB = 'gitlab:8929'
     APP_PATH = 'shop/shop-demo'
     DEPLOY_PATH = 'shop/shop-deploy'
-    CI_SCRIPTS = '/home/ngocnamk3er/workspace/jarvis-all/jarvis-platform-mvp/infra/deploy/jenkins'
+    CI_SCRIPTS = '/home/ngocnamk3er/workspace/jarvis-all/jarvis-platform-mvp/infra/ci-tools'
     REGISTRY = '127.0.0.1:5001'
     IMAGE = 'shop-app'
-    TOOLS = 'pay-gitops-server:1'
+    TOOLS = 'jarvis-ci-tools:1'
   }
   stages {
     stage('Checkout') {

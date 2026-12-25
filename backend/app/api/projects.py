@@ -8,8 +8,8 @@ from typing import Any
 from fastapi import APIRouter, HTTPException
 
 from app.config import settings
-from app.db import DEFAULT_MOCK_STATUS_MAP, add_jira_mcp, get_conn, new_id, now_iso
-from app.models import MemberCreate, MemberOut, ProjectCreate, ProjectFromTemplate, ProjectOut, ToolCredentials
+from app.db import add_jira_mcp, get_conn, new_id, now_iso
+from app.models import MemberCreate, MemberOut, ProjectFromTemplate, ProjectOut, ToolCredentials
 from app.project_templates import TEMPLATES, public
 from app.services import code_host, project_setup
 
@@ -101,41 +101,6 @@ async def discover_tool(project_id: str, tool_id: str):
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
-@router.post("", response_model=ProjectOut)
-def create_project(body: ProjectCreate):
-    pid = new_id("proj")
-    ts = now_iso()
-    with get_conn() as conn:
-        conn.execute(
-            """INSERT INTO projects (id, name, key, description, created_at,
-                                     jira_mode, jira_project_key, jira_status_map_json)
-               VALUES (?, ?, ?, ?, ?, 'mock', ?, ?)""",
-            (pid, body.name, body.key.upper(), body.description, ts, body.key.upper(), json.dumps(DEFAULT_MOCK_STATUS_MAP)),
-        )
-        # Automatically provision the 4 core environment records for every new project
-        env_defaults = [
-            ("DEV Server", "dev", "10.24.10.11", 0, "online"),
-            ("TEST Server (QA)", "test", "10.24.10.12", 0, "online"),
-            ("STAGING Server", "staging", "10.24.10.13", 0, "configured"),
-            ("PRODUCTION Server", "production", "10.24.10.20", 1, "guarded"),
-        ]
-        for sname, tier, host, ro, status in env_defaults:
-            conn.execute(
-                """INSERT INTO servers (
-                    id, project_id, name, scope, env_tier, owner_member_id,
-                    exec_mode, host, port, username, ssh_key_path, docker_container,
-                    work_dir, runtime_stack, read_only, status
-                ) VALUES (?, ?, ?, 'project_env', ?, NULL, 'ssh', ?, 22, 'ubuntu', '', '', '/srv/app', 'Docker Compose / K8s', ?, ?)""",
-                (new_id("srv"), pid, f"{body.key.upper()} {sname}", tier, host, ro, status),
-            )
-        conn.execute(
-            "INSERT INTO threads (project_id, thread_key, active_role, updated_at) VALUES (?, '_project', 'PO', ?)",
-            (pid, ts),
-        )
-        row = conn.execute("SELECT * FROM projects WHERE id = ?", (pid,)).fetchone()
-        return _out(row)
-
-
 @router.get("/{project_id}/members", response_model=list[MemberOut])
 def list_members(project_id: str):
     with get_conn() as conn:
@@ -154,17 +119,9 @@ def add_member(project_id: str, body: MemberCreate):
             "INSERT INTO members (id, project_id, name, email, role) VALUES (?, ?, ?, ?, ?)",
             (mid, project_id, body.name, body.email, body.role),
         )
-        # Auto-create personal server record + role agent config for new employee
-        srv_id = new_id("srv")
+        # The new member's sandbox and role agent (the sandbox starts with Servers → Start, or Code → Set up)
         slug = body.name.lower().split()[0]
-        conn.execute(
-            """INSERT INTO servers (
-                id, project_id, name, scope, env_tier, owner_member_id,
-                exec_mode, host, port, username, ssh_key_path, docker_container,
-                work_dir, runtime_stack, read_only, status
-            ) VALUES (?, ?, ?, 'personal', 'personal', ?, 'local', '127.0.0.1', 22, ?, '', '', './data/workspaces', 'Personal Sandbox / SSH', 0, 'online')""",
-            (srv_id, project_id, f"srv-{slug}-{body.role.lower()}", mid, slug),
-        )
+        srv_id = project_setup.workspace_server(conn, project_id, f"ws-{slug}-{body.role.lower()}", mid)
         conn.execute(
             """INSERT INTO agent_configs (
                 id, project_id, member_id, role, display_name, model, system_prompt, default_server_id

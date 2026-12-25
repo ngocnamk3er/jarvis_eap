@@ -41,44 +41,23 @@ def list_servers(project_id: str):
 
 @router.post("", response_model=ServerOut)
 def create_server(body: ServerCreate):
-    sid = new_id("srv")
-    if body.exec_mode == "sandbox":
-        # A sandbox is one member's workspace in the cluster: it clones with that member's
-        # git token, so it needs an owner, and its "host" is the Sandbox object's name.
-        if body.scope != "personal" or not body.owner_member_id:
-            raise HTTPException(status_code=400, detail="A sandbox server is a personal workspace: give its owner")
-        from app.services.sandbox import sandbox_name
+    """A sandbox for one member: its "host" is the Sandbox object's name."""
+    from app.services.sandbox import sandbox_name
 
-        body.host = sandbox_name({"id": sid})
-        body.username = "sandbox"
-        body.port = 0
-        if not body.work_dir.startswith("/workspace/"):
-            body.work_dir = "/workspace/repo"
+    sid = new_id("srv")
+    work_dir = body.work_dir if body.work_dir.startswith("/workspace/") else "/workspace/repo"
     with get_conn() as conn:
+        if not conn.execute("SELECT 1 FROM members WHERE id = ? AND project_id = ?",
+                            (body.owner_member_id, body.project_id)).fetchone():
+            raise HTTPException(status_code=400, detail="A sandbox belongs to a member of the project")
         conn.execute(
             """INSERT INTO servers (
                 id, project_id, name, scope, env_tier, owner_member_id,
                 exec_mode, host, port, username, ssh_key_path, docker_container,
                 work_dir, runtime_stack, read_only, status
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                sid,
-                body.project_id,
-                body.name,
-                body.scope,
-                body.env_tier,
-                body.owner_member_id,
-                body.exec_mode,
-                body.host,
-                body.port,
-                body.username,
-                body.ssh_key_path,
-                body.docker_container,
-                body.work_dir,
-                body.runtime_stack,
-                1 if body.read_only else 0,
-                "online" if body.exec_mode == "local" else "configured",
-            ),
+            ) VALUES (?, ?, ?, 'personal', 'personal', ?, 'sandbox', ?, 0, 'sandbox', '', '', ?, ?, ?, 'configured')""",
+            (sid, body.project_id, body.name, body.owner_member_id, sandbox_name({"id": sid}), work_dir,
+             body.runtime_stack, 1 if body.read_only else 0),
         )
         row = conn.execute("SELECT * FROM servers WHERE id = ?", (sid,)).fetchone()
         return _row_to_server(row)

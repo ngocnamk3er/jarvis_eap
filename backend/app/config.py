@@ -25,8 +25,6 @@ class Settings(BaseSettings):
     sandbox_cpu: str = "2"
     sandbox_memory: str = "1536Mi"
     sandbox_disk: str = "5Gi"
-    # The git server (app.git_http) as the sandboxes reach it
-    git_http_url: str = "http://192.168.67.1:8100"
     # This machine as the sandboxes reach it: a code host at localhost/127.0.0.1 (the local GitLab) is cloned from
     # here instead. A code host with a real name (gitlab.company.com) is used as it is.
     sandbox_host_address: str = "192.168.67.1"

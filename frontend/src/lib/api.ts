@@ -1,8 +1,9 @@
 export type RoleType = "PO" | "PM" | "BA" | "DEV" | "REVIEWER" | "TESTER" | "DEVOPS" | "PENTEST" | "TECH_LEAD";
-export type GitMode = "local" | "gitlab" | "none";
+export type GitMode = "gitlab" | "none"; // the repository is in GitLab, or there is none (product verification)
 export type JiraMode = "mock" | "cloud" | "server";
 export const PROJECT_THREAD = "_project";
-export type ExecMode = "local" | "ssh" | "docker" | "sandbox";
+// Agents run only in sandboxes; older rows may still say local / ssh / docker and run nothing.
+export type ExecMode = "sandbox" | "local" | "ssh" | "docker";
 
 export interface Project {
   id: string;
@@ -47,6 +48,9 @@ export interface TemplateProvider {
   help?: string;
   requires?: Record<string, string>; // slot id -> provider id that must be chosen there
   roles?: RoleType[]; // MCP tools: the agents that get it
+  mcp_name?: string; // ...and the MCP server's name ("{name}": the provider's "name" field)
+  read_only?: boolean; // the agents may call its read tools only
+  mcp_tools?: string[]; // the tools the agents may call; [] = all the server lists
   environments?: EnvDraft[]; // CD: the pipeline a new project starts with
 }
 
@@ -79,7 +83,6 @@ export interface ProjectFromTemplate {
   name: string;
   key: string;
   description: string;
-  workspace: "local" | "sandbox";
   fields: Record<string, string>;
   slots: Record<string, { provider: string; values: Record<string, string>; environments?: EnvDraft[] }>;
   agents: { role: RoleType; owner: string; email: string }[];
@@ -303,11 +306,10 @@ export interface ThreadMessage {
 }
 
 export interface CodeConfig {
-  git_mode: GitMode;
+  git_mode: GitMode | "local"; // "local": made before Platform git was removed, no longer works
   git_base_url: string;
   git_project_path: string;
   git_default_branch: string;
-  ci_command: string;
   has_token: boolean;
   remote_url: string;
   web_url: string;
@@ -357,8 +359,6 @@ export const api = {
   health: () => req<{ status: string; llm_configured: boolean; llm_model: string }>("/api/health"),
 
   listProjects: () => req<Project[]>("/api/projects"),
-  createProject: (body: { name: string; key: string; description: string }) =>
-    req<Project>("/api/projects", { method: "POST", body: JSON.stringify(body) }),
   listTemplates: () => req<ProjectTemplate[]>("/api/projects/templates"),
   createFromTemplate: (body: ProjectFromTemplate) =>
     req<Project>("/api/projects/from-template", { method: "POST", body: JSON.stringify(body) }),
@@ -380,7 +380,7 @@ export const api = {
     req<Member>(`/api/projects/${projectId}/members`, { method: "POST", body: JSON.stringify(body) }),
 
   listServers: (projectId: string) => req<ServerItem[]>(`/api/servers?project_id=${projectId}`),
-  createServer: (body: Partial<ServerItem> & { project_id: string; name: string }) =>
+  createServer: (body: { project_id: string; name: string; owner_member_id: string; work_dir?: string }) =>
     req<ServerItem>("/api/servers", { method: "POST", body: JSON.stringify(body) }),
   updateServer: (serverId: string, body: Partial<ServerItem>) =>
     req<ServerItem>(`/api/servers/${serverId}`, { method: "PATCH", body: JSON.stringify(body) }),
@@ -488,11 +488,6 @@ export const api = {
   listMrs: (projectId: string, state = "all") => req<MergeRequest[]>(`/api/projects/${projectId}/code/mrs?state=${state}`),
   getMr: (projectId: string, iid: number) => req<MergeRequest>(`/api/projects/${projectId}/code/mrs/${iid}`),
   getMrDiff: (projectId: string, iid: number) => req<{ diff: string }>(`/api/projects/${projectId}/code/mrs/${iid}/diff`),
-  mergeMr: (projectId: string, iid: number, senderMemberId: string) =>
-    req<MergeRequest>(`/api/projects/${projectId}/code/mrs/${iid}/merge`, {
-      method: "POST",
-      body: JSON.stringify({ sender_member_id: senderMemberId }),
-    }),
 
   approveSpec: (projectId: string, iid: number, senderMemberId: string) =>
     req<MergeRequest>(`/api/projects/${projectId}/code/mrs/${iid}/spec-approve`, {

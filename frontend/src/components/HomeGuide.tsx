@@ -26,8 +26,7 @@ export function HomeGuide({
   onNavigate,
   onOpenThread,
 }: Props) {
-  const projectEnvs = servers.filter((s) => s.scope === "project_env");
-  const personalSrv = servers.find((s) => s.owner_member_id === activeMember.id) || servers.find((s) => s.scope === "personal");
+  const personalSrv = servers.find((s) => s.owner_member_id === activeMember.id && s.exec_mode === "sandbox");
 
   return (
     <div className="p-6 max-w-6xl mx-auto space-y-6">
@@ -42,17 +41,17 @@ export function HomeGuide({
               {project.name} — Agent-Native Engineering Platform
             </h1>
             <p className="text-sm text-[var(--text-muted)] max-w-2xl">
-              Work on Jira tickets with your role-specific AI Agent (PO, PM, BA, Dev, Tester, DevOps) connected
-              directly to real Linux / Docker / Kubernetes servers — no local laptop coding needed.
+              Work on Jira tickets with your role-specific AI Agent (PO, PM, BA, Dev, Tester, DevOps). Each agent works
+              in its own sandbox (a Kata VM) with the project cloned from GitLab: no local laptop coding needed.
             </p>
           </div>
           <div className="flex flex-col items-end gap-1.5 text-xs">
             <span className={`px-2.5 py-1 rounded-full font-semibold ${llmConfigured ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400" : "bg-amber-500/15 text-amber-700 dark:text-amber-300"}`}>
-              {llmConfigured ? "● Live LLM Connected" : "● Built-in Tool Mode (Real Server Exec Active)"}
+              {llmConfigured ? "● Live LLM Connected" : "● No model: set LLM_API_KEY in backend/.env"}
             </span>
             {personalSrv && (
               <span className="text-[var(--text-muted)]">
-                Your Personal Server: <code className="font-mono font-semibold">{personalSrv.name}</code> ({personalSrv.exec_mode})
+                Your sandbox: <code className="font-mono font-semibold">{personalSrv.name}</code>
               </span>
             )}
           </div>
@@ -99,7 +98,7 @@ export function HomeGuide({
               <ArrowRight className="w-4 h-4 text-[var(--text-muted)] group-hover:text-[var(--accent)] transition" />
             </h3>
             <p className="text-xs text-[var(--text-muted)] leading-relaxed">
-              One workspace per project: a thread per Jira ticket plus a project thread. Chat with your agent, run real commands on the project&apos;s servers, and tag <code>@tester</code> or <code>@devops</code> to hand off — the ticket moves in Jira.
+              One workspace per project: a thread per Jira ticket plus a project thread. Chat with your agent, run real commands in your sandbox, and tag <code>@tester</code> or <code>@devops</code> to hand off — the ticket moves in Jira.
             </p>
           </button>
 
@@ -114,18 +113,18 @@ export function HomeGuide({
               <span className="text-xs font-bold text-[var(--text-muted)]">STEP 3</span>
             </div>
             <h3 className="font-bold text-base mb-1 flex items-center justify-between">
-              Connect Real SSH / K8s Servers
+              Your Sandboxes
               <ArrowRight className="w-4 h-4 text-[var(--text-muted)] group-hover:text-[var(--accent)] transition" />
             </h3>
             <p className="text-xs text-[var(--text-muted)] leading-relaxed">
-              Manage the 4 project environments (DEV, TEST, STAGING, PROD) plus personal employee servers. Point any server to real SSH, Docker container, or local shell.
+              One Kata VM per agent, cloned from GitLab. Open a terminal in it or preview a web server running inside.
             </p>
           </button>
         </div>
       </div>
 
-      {/* Bottom 2-column summary: Active Tickets + 4 Project Environments */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+      {/* Active tickets */}
+      <div className="grid grid-cols-1 gap-4">
         <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 shadow-sm">
           <div className="flex items-center justify-between mb-3">
             <h3 className="font-bold text-sm flex items-center gap-2">
@@ -157,32 +156,6 @@ export function HomeGuide({
           </div>
         </div>
 
-        <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 shadow-sm">
-          <div className="flex items-center justify-between mb-3">
-            <h3 className="font-bold text-sm flex items-center gap-2">
-              <Server className="w-4 h-4 text-emerald-600" /> 4 Core Project Environments
-            </h3>
-            <button onClick={() => onNavigate("servers")} className="text-xs font-semibold text-[var(--accent)] hover:underline">
-              Manage Servers
-            </button>
-          </div>
-          <div className="grid grid-cols-2 gap-2.5">
-            {projectEnvs.map((srv) => (
-              <div key={srv.id} className="p-3 rounded-lg border border-[var(--border)] bg-[var(--surface-subtle)]/60">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-bold uppercase">{srv.env_tier}</span>
-                  <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${srv.read_only ? "bg-red-500/15 text-red-600 dark:text-red-400" : "bg-emerald-500/15 text-emerald-700 dark:text-emerald-400"}`}>
-                    {srv.read_only ? "GUARDED" : srv.status.toUpperCase()}
-                  </span>
-                </div>
-                <div className="text-xs font-semibold mt-1 truncate">{srv.name}</div>
-                <div className="text-[11px] font-mono text-[var(--text-muted)] mt-0.5">
-                  {srv.exec_mode} · {srv.host}
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
       </div>
     </div>
   );

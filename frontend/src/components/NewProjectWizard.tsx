@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import { Check, ChevronLeft, ChevronRight, Lock, Plus, Trash2, X } from "lucide-react";
+import { Check, ChevronLeft, ChevronRight, Lock, Plug, Plus, Trash2, X } from "lucide-react";
 import {
   api,
   type EnvDraft,
@@ -49,7 +49,6 @@ export function NewProjectWizard({ onClose, onCreated }: Props) {
   const [name, setName] = useState("");
   const [key, setKey] = useState("");
   const [description, setDescription] = useState("");
-  const [workspace, setWorkspace] = useState<"local" | "sandbox">("local");
   const [fields, setFields] = useState<Record<string, string>>({});
   const [providers, setProviders] = useState<Record<string, string>>({}); // slot -> provider id ("" = none)
   const [values, setValues] = useState<Record<string, Record<string, string>>>({}); // slot -> field -> value
@@ -73,15 +72,25 @@ export function NewProjectWizard({ onClose, onCreated }: Props) {
     setProviders(Object.fromEntries(t.slots.map((s) => [s.id, s.required ? s.providers[0].id : ""])));
     setAgents(Object.fromEntries(t.agents.map((a) => [a.role, { on: a.default || a.required, owner: "", email: "" }])));
     setPeople(Object.fromEntries(t.people.map((p) => [p.role, { name: "", email: "" }])));
-    // Attack tooling never runs on the platform's own machine.
-    setWorkspace(t.agents.some((a) => a.role === "PENTEST") ? "sandbox" : "local");
     setError("");
   }
 
   const chosen = (slotId: string): TemplateProvider | undefined =>
     template?.slots.find((s) => s.id === slotId)?.providers.find((p) => p.id === providers[slotId]);
 
-  const pentestOn = !!agents.PENTEST?.on;
+  /** The MCP servers an agent of this role gets from the tools picked so far. */
+  function mcpsFor(role: string): AgentMcp[] {
+    return (template?.slots ?? []).flatMap((slot) => {
+      const p = chosen(slot.id);
+      if (!p?.mcp_name || !p.roles?.includes(role as RoleType)) return [];
+      const name =
+        p.mcp_name === "{name}"
+          ? values[slot.id]?.name || p.fields.find((f) => f.key === "name")?.default || p.label
+          : p.mcp_name;
+      return [{ name, tool: `${slot.label}: ${p.label}`, readOnly: !!p.read_only, tools: p.mcp_tools ?? [] }];
+    });
+  }
+
 
   /** The pipeline a CD tool starts the project with: the template's, until it is edited here. */
   const envsFor = (slotId: string): EnvDraft[] | undefined => {
@@ -102,7 +111,6 @@ export function NewProjectWizard({ onClose, onCreated }: Props) {
       if (!/^[A-Z][A-Z0-9]{1,15}$/.test(key)) return "Project key: 2-16 letters or digits, starting with a letter";
       const f = template.fields.find((f) => f.required && !val(f, fields[f.key]));
       if (f) return `${f.label} is required`;
-      if (pentestOn && workspace !== "sandbox") return "The penetration tester runs only in sandbox workspaces";
     }
     if (at === 2) {
       for (const slot of template.slots) {
@@ -126,7 +134,6 @@ export function NewProjectWizard({ onClose, onCreated }: Props) {
     if (at === 3) {
       const req = template.agents.find((a) => a.required && !agents[a.role]?.on);
       if (req) return `The ${req.title} agent is required`;
-      if (pentestOn && workspace !== "sandbox") return "The penetration tester runs only in sandbox workspaces";
       const roles = projectRoles();
       for (const slot of template.slots) {
         const e = envsFor(slot.id)?.find((e) => e.protected && !e.approver_roles.some((r) => roles.includes(r)));
@@ -147,7 +154,6 @@ export function NewProjectWizard({ onClose, onCreated }: Props) {
       name: name.trim(),
       key,
       description: description.trim(),
-      workspace,
       fields: withDefaults(template.fields, fields),
       slots: Object.fromEntries(
         template.slots
@@ -167,7 +173,7 @@ export function NewProjectWizard({ onClose, onCreated }: Props) {
       people: Object.fromEntries(Object.entries(people).map(([r, p]) => [r, { name: p.name.trim(), email: p.email.trim() }])),
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [template, name, key, description, workspace, fields, providers, values, agents, people, envDrafts]);
+  }, [template, name, key, description, fields, providers, values, agents, people, envDrafts]);
 
   async function create() {
     if (!body) return;
@@ -404,28 +410,9 @@ export function NewProjectWizard({ onClose, onCreated }: Props) {
                 <input value={description} onChange={(e) => setDescription(e.target.value)} className={input} />
               </div>
               {template.fields.map((f) => fieldInput(f, fields[f.key], (v) => setFields((p) => ({ ...p, [f.key]: v }))))}
-              <div className="md:col-span-2 space-y-1">
-                <label className="text-[11px] font-semibold text-[var(--text-muted)]">Agent workspaces</label>
-                <div className="flex gap-2">
-                  {(["sandbox", "local"] as const).map((m) => (
-                    <button
-                      key={m}
-                      onClick={() => setWorkspace(m)}
-                      disabled={m === "local" && pentestOn}
-                      className={`flex-1 rounded-lg border px-3 py-2 text-xs text-left cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
-                        workspace === m ? "border-[var(--accent)] bg-[var(--accent-soft)]" : "border-[var(--border)]"
-                      }`}
-                    >
-                      <div className="font-semibold">{m === "sandbox" ? "Sandbox (Kata VM per agent)" : "Local folder on this machine"}</div>
-                      <div className="text-[10px] text-[var(--text-muted)]">
-                        {m === "sandbox"
-                          ? "Isolated. Needed for the penetration tester."
-                          : "Quick for a demo; commands run on the platform's machine."}
-                      </div>
-                    </button>
-                  ))}
-                </div>
-              </div>
+              <p className="md:col-span-2 text-[11px] text-[var(--text-muted)]">
+                Each agent gets its own sandbox (a Kata VM in the cluster), started as the project is created.
+              </p>
             </div>
           )}
 
@@ -492,7 +479,6 @@ export function NewProjectWizard({ onClose, onCreated }: Props) {
                         onChange={(e) => {
                           const on = e.target.checked;
                           setAgents((p) => ({ ...p, [a.role]: { ...p[a.role], on } }));
-                          if (a.role === "PENTEST" && on) setWorkspace("sandbox");
                         }}
                       />
                       <span className="font-mono text-[var(--accent)]">{a.role}</span> {a.title}
@@ -513,9 +499,15 @@ export function NewProjectWizard({ onClose, onCreated }: Props) {
                         />
                       </>
                     )}
+                    <AgentMcps mcps={mcpsFor(a.role)} on={st?.on ?? false} />
                   </div>
                 );
               })}
+              {providers.ticket && providers.ticket !== "jira_mock" && (
+                <p className="text-[11px] text-amber-700 dark:text-amber-300">
+                  With Jira Cloud the agents get no Jira MCP yet: they cannot read or move tickets.
+                </p>
+              )}
               {template.people.map((p) => (
                 <div key={p.role} className="rounded-xl border border-dashed border-[var(--border)] p-3 flex flex-wrap items-center gap-2">
                   <div className="w-60 text-xs font-semibold">
@@ -550,7 +542,7 @@ export function NewProjectWizard({ onClose, onCreated }: Props) {
                     {body.fields.extra_scope && <> · also in scope: <span className="font-mono">{body.fields.extra_scope}</span></>}
                   </div>
                 )}
-                <div>Workspaces: {workspace === "sandbox" ? "sandbox (Kata VM per agent)" : "local folders"}</div>
+                <div>Workspaces: a sandbox (Kata VM) per agent</div>
               </div>
               <div className="rounded-xl border border-[var(--border)] p-3 space-y-1">
                 <div className="font-semibold flex items-center gap-1.5">
@@ -620,6 +612,34 @@ export function NewProjectWizard({ onClose, onCreated }: Props) {
           )}
         </div>
       </div>
+    </div>
+  );
+}
+
+
+type AgentMcp = { name: string; tool: string; readOnly: boolean; tools: string[] };
+
+/** The MCP servers an agent will hold, shown under its row on the Agents step (hover: the tools it may call). */
+function AgentMcps({ mcps, on }: { mcps: AgentMcp[]; on: boolean }) {
+  return (
+    <div className={`basis-full flex flex-wrap items-center gap-1.5 pl-6 text-[10px] ${on ? "" : "opacity-50"}`}>
+      <span className="font-semibold uppercase tracking-wider text-[var(--text-muted)]">MCP</span>
+      {mcps.length === 0 && <span className="text-[var(--text-muted)]">none (bash in its sandbox only)</span>}
+      {mcps.map((m) => (
+        <span
+          key={m.name}
+          title={`${m.tool}\n${m.tools.length ? `Tools: ${m.tools.join(", ")}` : "All the tools the server lists"}`}
+          className="inline-flex items-center gap-1 rounded-full border border-[var(--border)] bg-[var(--surface-subtle)] px-2 py-0.5 font-semibold"
+        >
+          <Plug className="w-3 h-3 text-[var(--accent)]" />
+          {m.name}
+          <span className="font-normal text-[var(--text-muted)]">
+            {m.tools.length === 0
+              ? "· all tools"
+              : `· ${m.readOnly ? "read-only, " : ""}${m.tools.length} tool${m.tools.length === 1 ? "" : "s"}`}
+          </span>
+        </span>
+      ))}
     </div>
   );
 }

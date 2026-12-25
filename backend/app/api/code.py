@@ -36,7 +36,6 @@ def _config_out(p: dict[str, Any]) -> dict[str, Any]:
         "git_base_url": p["git_base_url"],
         "git_project_path": p["git_project_path"],
         "git_default_branch": p["git_default_branch"],
-        "ci_command": p["ci_command"],
         "has_token": bool(p["git_token"]),
         "remote_url": remote,
         "web_url": web,
@@ -64,8 +63,6 @@ def update_code_config(project_id: str, body: CodeConfigUpdate):
             updates["git_base_url"] = body.git_base_url.strip().rstrip("/")
         if body.git_project_path is not None:
             updates["git_project_path"] = body.git_project_path.strip().strip("/")
-        if body.ci_command is not None:
-            updates["ci_command"] = body.ci_command.strip()
         if body.git_default_branch is not None:
             if not BRANCH_RE.match(body.git_default_branch.strip()):
                 raise HTTPException(status_code=400, detail="Invalid branch name")
@@ -92,15 +89,12 @@ async def test_code(project_id: str):
 
 @router.post("/setup")
 async def setup_code(project_id: str):
-    """Point every local server workspace at the repository, importing the DEV workspace if the repo is empty."""
+    """Start every sandbox of the project and clone the GitLab repository into it."""
     with get_conn() as conn:
         project = _project(conn, project_id)
         servers = _servers(conn, project_id)
-        dev = conn.execute("SELECT default_server_id FROM agent_configs WHERE project_id = ? AND role = 'DEV' LIMIT 1",
-                           (project_id,)).fetchone()
-    seed = next((s["work_dir"] for s in servers if dev and s["id"] == dev[0]), None)
     try:
-        report = await setup_workspaces(project, servers, seed)
+        report = await setup_workspaces(project, servers)
     except CodeHostError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     return {"ok": True, "report": report}
@@ -164,22 +158,3 @@ async def get_mr_diff(project_id: str, iid: int):
     except CodeHostError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
-
-@router.post("/mrs/{iid}/merge", response_model=MergeRequestOut)
-async def merge_mr(project_id: str, iid: int, body: MergeDecision):
-    """Only a human maintainer merges. In gitlab mode that happens in GitLab; this endpoint refuses and says where."""
-    with get_conn() as conn:
-        project = _project(conn, project_id)
-        sender = _sender(conn, project_id, body.sender_member_id)
-    if not sender.get("is_maintainer"):
-        raise HTTPException(status_code=403, detail=f"{sender['name']} is not a maintainer of this project")
-    host = _host(project)
-    try:
-        current = await host.get_mr(iid)
-        if block := spec_review.merge_block(current, await spec_review.status(project_id, host, current)):
-            raise HTTPException(status_code=409, detail=block)
-        mr = await host.merge(iid, sender["name"])
-    except CodeHostError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    await on_merged(project, mr, sender["name"])
-    return mr.to_dict()

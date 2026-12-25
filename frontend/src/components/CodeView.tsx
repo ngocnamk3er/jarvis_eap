@@ -6,7 +6,6 @@ import {
   CircleDashed,
   ExternalLink,
   GitBranch,
-  GitMerge,
   GitPullRequest,
   PlugZap,
   RefreshCw,
@@ -14,8 +13,8 @@ import {
   ShieldCheck,
   XCircle,
 } from "lucide-react";
-import { SpecApproval, SpecBadge, specBlock } from "@/components/SpecApproval";
-import { api, type CodeConfig, type GitMode, type Member, type MergeRequest, type Project } from "@/lib/api";
+import { SpecApproval, SpecBadge } from "@/components/SpecApproval";
+import { api, type CodeConfig, type Member, type MergeRequest, type Project } from "@/lib/api";
 
 interface Props {
   project: Project;
@@ -30,11 +29,6 @@ const PIPELINE: Record<MergeRequest["pipeline"], { label: string; cls: string; i
   running: { label: "CI running", cls: "text-blue-700 dark:text-blue-300 bg-blue-500/10", icon: <CircleDashed className="w-3 h-3 animate-spin" /> },
   none: { label: "no CI", cls: "text-[var(--text-muted)] bg-[var(--surface-subtle)]", icon: <CircleDashed className="w-3 h-3" /> },
 };
-
-const MODES: { id: GitMode; label: string; hint: string }[] = [
-  { id: "local", label: "Local repository", hint: "A git repo on the platform server; CI runs the command below. For demos." },
-  { id: "gitlab", label: "GitLab", hint: "A GitLab project + a bot token (Developer role). CI = Jenkins commit statuses." },
-];
 
 function ReviewBadge({ mr }: { mr: MergeRequest }) {
   if (mr.approved_by.length)
@@ -106,8 +100,6 @@ export function CodeView({ project, activeMember, onOpenThread, onChanged }: Pro
   const btn =
     "inline-flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-semibold hover:border-[var(--accent)] disabled:opacity-50 cursor-pointer";
 
-  const canMerge = selected && selected.state === "opened" && cfg.git_mode === "local";
-
   return (
     <div className="p-6 max-w-6xl mx-auto space-y-4">
       <div className="flex flex-wrap items-start justify-between gap-3">
@@ -136,22 +128,14 @@ export function CodeView({ project, activeMember, onOpenThread, onChanged }: Pro
 
       {showSettings && (
         <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 space-y-4 shadow-sm">
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-            {MODES.map((m) => (
-              <button
-                key={m.id}
-                onClick={() => set("git_mode", m.id)}
-                className={`text-left rounded-lg border p-3 cursor-pointer ${
-                  cfg.git_mode === m.id ? "border-[var(--accent)] bg-[var(--accent-soft)]" : "border-[var(--border)] hover:border-[var(--accent)]"
-                }`}
-              >
-                <div className="text-xs font-bold">{m.label}</div>
-                <div className="text-[11px] text-[var(--text-muted)] mt-0.5">{m.hint}</div>
-              </button>
-            ))}
-          </div>
+          {cfg.git_mode !== "gitlab" && (
+            <p className="rounded-lg border border-amber-400/60 bg-amber-500/10 px-3 py-2 text-[11px]">
+              This project&apos;s repository was kept by the platform (Platform git), which no longer exists. Code now
+              lives in GitLab: fill in the GitLab project below and save.
+            </p>
+          )}
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            {cfg.git_mode === "gitlab" && (
+            {(
               <>
                 <label className="space-y-1">
                   <span className="text-[11px] font-semibold text-[var(--text-muted)]">GitLab URL</span>
@@ -175,14 +159,8 @@ export function CodeView({ project, activeMember, onOpenThread, onChanged }: Pro
               <span className="text-[11px] font-semibold text-[var(--text-muted)]">Protected default branch</span>
               <input className={input} value={cfg.git_default_branch} onChange={(e) => set("git_default_branch", e.target.value)} />
             </label>
-            {cfg.git_mode === "local" && (
-              <label className="space-y-1">
-                <span className="text-[11px] font-semibold text-[var(--text-muted)]">CI command (run on each MR head)</span>
-                <input className={input} value={cfg.ci_command} onChange={(e) => set("ci_command", e.target.value)} />
-              </label>
-            )}
           </div>
-          {cfg.git_mode === "gitlab" && (
+          {(
             <p className="text-[11px] text-[var(--text-muted)]">
               Give the bot the <b>Developer</b> role and protect <b>{cfg.git_default_branch}</b> (allowed to merge:
               Maintainers, allowed to push: No one), so agents can push branches and open MRs but never merge. Agents&apos;
@@ -196,11 +174,10 @@ export function CodeView({ project, activeMember, onOpenThread, onChanged }: Pro
               onClick={() =>
                 run("save", async () => {
                   const saved = await api.updateCode(project.id, {
-                    git_mode: cfg.git_mode,
+                    git_mode: "gitlab",
                     git_base_url: cfg.git_base_url,
                     git_project_path: cfg.git_project_path,
                     git_default_branch: cfg.git_default_branch,
-                    ci_command: cfg.ci_command,
                     ...(token ? { git_token: token } : {}),
                   });
                   setCfg(saved);
@@ -291,39 +268,12 @@ export function CodeView({ project, activeMember, onOpenThread, onChanged }: Pro
                       <ExternalLink className="w-3.5 h-3.5" /> GitLab
                     </a>
                   )}
-                  {canMerge && (
-                    <button
-                      disabled={!!busy || !activeMember.is_maintainer || selected.pipeline !== "success" || !!specBlock(selected)}
-                      title={
-                        !activeMember.is_maintainer
-                          ? `${activeMember.name} is not a maintainer`
-                          : selected.pipeline !== "success" ? "CI must pass first"
-                          : specBlock(selected) || "Merge into the protected branch"
-                      }
-                      onClick={() =>
-                        run("merge", async () => {
-                          const merged = await api.mergeMr(project.id, selected.iid, activeMember.id);
-                          setSelected(merged);
-                          await loadMrs();
-                          onChanged();
-                          setNotice(`Merged !${merged.iid}. ${merged.issue_key || "The ticket"} now waits for QA approval in its thread.`);
-                        })
-                      }
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-violet-600 text-white px-3 py-1.5 text-xs font-semibold disabled:opacity-40 cursor-pointer"
-                    >
-                      <GitMerge className="w-3.5 h-3.5" /> {busy === "merge" ? "Merging..." : "Merge"}
-                    </button>
-                  )}
                 </div>
               </div>
               {selected.state === "opened" && (
                 <div className="text-[11px] text-[var(--text-muted)] flex items-center gap-1.5">
                   <ShieldCheck className="w-3.5 h-3.5" />
-                  {cfg.git_mode === "gitlab"
-                    ? "A maintainer merges this in GitLab; the platform notices the merge on refresh."
-                    : activeMember.is_maintainer
-                      ? `You (${activeMember.name}) are a maintainer.`
-                      : `Only a maintainer can merge. Switch to the maintainer's persona to merge.`}
+                  A maintainer merges this in GitLab; the platform notices the merge on refresh.
                 </div>
               )}
               <SpecApproval projectId={project.id} mr={selected} activeMember={activeMember}

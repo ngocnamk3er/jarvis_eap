@@ -13,7 +13,7 @@ from langchain_core.messages import BaseMessage, HumanMessage
 
 from app.config import settings
 from app.models import RoleType, ToolCallRecord
-from app.services.code_host import CodeHostError, LocalGit, RestGitLab
+from app.services.code_host import CodeHostError, RestGitLab
 from app.services.executor import run_command_on_server
 from app.services.jira_client import Issue, JiraError, MockJira, RestJira
 from app.services import spec_review, spec_tools
@@ -54,28 +54,17 @@ def choose_server_for_role(
     agent_default_server_id: str | None,
     all_servers: list[dict[str, Any]],
 ) -> dict[str, Any] | None:
-    by_id = {s["id"]: s for s in all_servers}
-    if is_handoff:
-        # Work handed to a role runs where that role works: QA on TEST, DevOps on STAGING,
-        # everyone else on the agent's own default server.
-        preferred_tier = {"TESTER": "test", "DEVOPS": "staging"}.get(role)
-        if preferred_tier:
-            for s in all_servers:
-                if s["env_tier"] == preferred_tier:
-                    return s
-        if agent_default_server_id and agent_default_server_id in by_id:
-            return by_id[agent_default_server_id]
-
-    if requested_server_id and requested_server_id in by_id:
+    """The sandbox the agent works in: its own, or (when a human asks the agent directly) the one they picked.
+    Only sandboxes are ever chosen: agents run nowhere else. Handed-over work runs in the receiving agent's own."""
+    by_id = {s["id"]: s for s in all_servers if s["exec_mode"] == "sandbox"}
+    if requested_server_id in by_id and not is_handoff:
         return by_id[requested_server_id]
-    if agent_default_server_id and agent_default_server_id in by_id:
-        return by_id[agent_default_server_id]
-    return all_servers[0] if all_servers else None
+    return by_id.get(agent_default_server_id or "")
 
 
 def needs_approval(role: str, server: dict[str, Any] | None) -> bool:
-    """Work an agent starts on its own (handoff, delegation) waits for a human when it reaches past TEST."""
-    return role == "DEVOPS" or bool(server and server.get("env_tier") in ("staging", "production"))
+    """Work an agent starts on its own (handoff, delegation) waits for a human when it is DevOps work (releases)."""
+    return role == "DEVOPS"
 
 
 ROLES: tuple[str, ...] = ("PO", "PM", "BA", "DEV", "REVIEWER", "TESTER", "DEVOPS", "PENTEST")
@@ -119,7 +108,7 @@ class TurnContext:
     human_request: str = ""  # the human's own message when a human started this turn directly
     delegate: DelegateFn | None = None
     delegations: int = 0
-    code: LocalGit | RestGitLab | None = None
+    code: RestGitLab | None = None
     issue_key: str = ""  # the ticket this thread is about, if any
     git_env: dict[str, str] = field(default_factory=dict)
     events: list[dict[str, Any]] = field(default_factory=list)  # e.g. MR reviews, reported in the thread after the turn
@@ -381,7 +370,7 @@ async def _execute_tool(name: str, args: dict[str, Any], ctx: TurnContext) -> tu
             return False, "bash not available", (f"The {ctx.role} agent has no shell and never will in this turn; "
                                                  "use only the tools you were given (mr_*, repo_read_file).")
         if not server:
-            return False, "No server attached", "No server available."
+            return False, "No sandbox", "You have no sandbox, so you cannot run commands. Ask a human to give you one."
         cmd = str(args.get("command", ""))
         outside = out_of_scope(ctx, cmd)
         if outside:
@@ -671,6 +660,10 @@ def history_messages(history: list[dict[str, Any]], my_role: str) -> list[dict[s
     return out
 
 
+NO_MODEL = ("⚠️ No model is configured, so the agent cannot work. Set LLM_API_KEY (and LLM_BASE_URL, LLM_MODEL) "
+            "in backend/.env and restart the backend.")
+
+
 async def run_agent_turn(
     *,
     project: dict[str, Any],
@@ -682,16 +675,15 @@ async def run_agent_turn(
 ) -> tuple[str, list[ToolCallRecord], str]:
     """
     Runs one agent turn in a project thread (an issue's thread when `issue` is set, else the project thread).
-    - If LLM_API_KEY is configured, calls an OpenAI-compatible API with real tool calling.
-    - Otherwise runs a built-in scripted agent that still runs real commands on the server and real Jira calls.
+    Calls the model (an OpenAI-compatible API, LLM_API_KEY) with real tool calling. There is no agent without a model.
     Returns (reply_text, tool_calls, llm_mode).
     """
+    if not settings.llm_api_key.strip():
+        return NO_MODEL, [], "no_llm"
     async with mcp_session_scope():  # one MCP session per server for the whole turn (a browser keeps its page)
-        if settings.llm_api_key.strip():
-            return await _run_llm_agent(
-                project=project, issue=issue, history=history, user_message=user_message, agent_cfg=agent_cfg, ctx=ctx
-            )
-        return await _run_builtin_tool_agent(issue=issue, user_message=user_message, agent_cfg=agent_cfg, ctx=ctx)
+        return await _run_llm_agent(
+            project=project, issue=issue, history=history, user_message=user_message, agent_cfg=agent_cfg, ctx=ctx
+        )
 
 
 async def _run_llm_agent(
@@ -717,16 +709,13 @@ async def _run_llm_agent(
     )
     srv = ctx.server
     srv_desc = (
-        f"{srv['name']} (mode={srv['exec_mode']}, host={srv['host']}, env={srv['env_tier']}, "
-        f"read_only={bool(srv['read_only'])}, stack: {srv.get('runtime_stack') or '-'}). "
+        f"your sandbox {srv['name']} (a Kata VM of your own with Node 20 and Python; read_only={bool(srv['read_only'])}). "
         f"bash starts in the workspace root {srv.get('work_dir') or '.'}; use paths relative to it and do not cd "
-        "outside it. If the workspace has a .venv, python3/pip already point to it."
-        + (" It is a sandbox VM with Node 20 and Python. To let a human see a web server (dev server, API, report), "
-           "start it in the background listening on 0.0.0.0, e.g. `npm run dev -- --host 0.0.0.0 --port 5173 "
-           "> dev.log 2>&1 &`, then tell them to open Servers → Preview → that port. Never use port 8888."
-           if srv["exec_mode"] == "sandbox" else "")
-        if srv
-        else "None"
+        "outside it. To let a human see a web server (dev server, API, report), start it in the background "
+        "listening on 0.0.0.0, e.g. `npm run dev -- --host 0.0.0.0 --port 5173 > dev.log 2>&1 &`, then tell them to "
+        "open Servers → Preview → that port. Never use port 8888."
+        if srv and srv["exec_mode"] == "sandbox"
+        else "none (no sandbox: you cannot run commands)"
     )
     jira_desc = f"{ctx.jira_key} ({project.get('jira_mode', 'mock')})" if ctx.jira else "not connected"
     me = f"{agent_cfg['display_name']} ({agent_cfg['role']} agent)"
@@ -899,94 +888,3 @@ async def _run_llm_agent(
                 f"ask the agent to continue.\n\n")
         return note + (text or "(No summary.)"), recorded_calls, "live_llm"
     return text or "(No response)", recorded_calls, "live_llm"
-
-
-async def _run_builtin_tool_agent(
-    *,
-    issue: Issue | None,
-    user_message: str,
-    agent_cfg: dict[str, Any],
-    ctx: TurnContext,
-) -> tuple[str, list[ToolCallRecord], str]:
-    """Scripted agent for when no LLM key is set. Its server commands and Jira calls are real."""
-    calls: list[ToolCallRecord] = []
-    role: RoleType = agent_cfg["role"]
-    server = ctx.server
-    name = agent_cfg["display_name"]
-
-    async def call(tool: str, args: dict[str, Any], limit: int = 2500) -> bool:
-        ok, summary, output = await _execute_tool(tool, args, ctx)
-        calls.append(ToolCallRecord(tool=tool, summary=summary, output=output[:limit], ok=ok))
-        return ok
-
-    # 1. Explicit command: `run: <cmd>` / `$ <cmd>` / a backticked shell command
-    explicit_cmd = None
-    m = re.search(r"(?:run:|exec:|\$)\s*(.+)$", user_message, flags=re.IGNORECASE)
-    if m:
-        explicit_cmd = m.group(1).strip()
-    elif "`" in user_message:
-        bt = re.findall(r"`([^`]+)`", user_message)
-        if bt and any(bt[0].startswith(p) for p in ("ls", "pwd", "cat", "git", "python", "pytest", "docker", "kubectl", "uname", "whoami", "echo")):
-            explicit_cmd = bt[0]
-
-    if explicit_cmd and server:
-        ok = await call("bash", {"command": explicit_cmd})
-        return (
-            f"Ran `{explicit_cmd}` on **{server['name']}** (`{server['exec_mode']}`) — "
-            f"{'succeeded' if ok else 'returned an error'}. See the output below or the terminal on the right.",
-            calls,
-            "builtin_tool_mode",
-        )
-
-    # 2. Project thread: list what is open in Jira
-    if issue is None:
-        await call("jira_search", {"jql": ""})
-        return (
-            f"**{name}** listed the open tickets in Jira project **{ctx.jira_key}**. "
-            "Pick one in the left column to open its thread, or mention a ticket key here.",
-            calls,
-            "builtin_tool_mode",
-        )
-
-    # 3. Ticket thread: always start from the ticket as it is in Jira now
-    await call("jira_get_issue", {"key": issue.key})
-
-    if role == "DEV" and server:
-        await call("bash", {"command": "find . -not -path '*/.*' -not -path '*/__pycache__*' | head -n 60"})
-        await call("bash", {"command": "python3 -c \"import src.refund_service as r; print(r.process_refund('RF-100', 'KEY-1'))\""})
-        tail = "Type `run: <cmd>` to run any command here, or tag `@tester` to hand off to QA on the TEST server."
-    elif role == "TESTER" and server:
-        ok = await call(
-            "bash",
-            {"command": "python3 -c \"import src.refund_service as r; res=r.process_refund('QA-412','IDEMP-99'); assert res['status']=='ok'; print('QA ASSERT PASSED:', res)\""},
-        )
-        await call("jira_comment", {"key": issue.key, "body": f"QA check on {server['name']}: {'PASSED' if ok else 'FAILED'}"})
-        tail = "Result recorded as a Jira comment. Tag `@devops` to verify STAGING and prepare the rollout."
-    elif role == "REVIEWER" and ctx.code:
-        mrs = [m for m in await ctx.code.list_mrs("opened") if m.issue_key == issue.key]
-        if not mrs:
-            calls.append(ToolCallRecord(tool="mr_list", summary="MRs (opened)", output="(none for this ticket)", ok=True))
-            tail = f"No open merge request for {issue.key} yet. DEV opens one with mr_create after pushing a branch."
-        else:
-            mr = mrs[0]
-            await call("mr_get", {"iid": mr.iid})
-            await call("mr_diff", {"iid": mr.iid})
-            verdict = "approve" if mr.pipeline == "success" else "request_changes"
-            await call("mr_review", {"iid": mr.iid, "verdict": verdict,
-                                     "body": "CI passes; scripted review found no blockers." if verdict == "approve"
-                                     else f"1. CI is {mr.pipeline}: make it pass and push again."})
-            tail = (f"MR !{mr.iid} approved; a maintainer merges it." if verdict == "approve"
-                    else f"Requested changes on MR !{mr.iid}. Tag `@dev` to hand it back.")
-    elif role == "DEVOPS" and server:
-        check_cmd = "uname -a && ls -la" if server["exec_mode"] in ("local", "sandbox") else "kubectl get pods -A | head -n 10"
-        await call("bash", {"command": check_cmd})
-        tail = "`PRODUCTION` stays behind the read-only guard until approved."
-    else:
-        tail = "Mention `@dev`, `@tester` or `@devops` to hand off (or set `LLM_API_KEY` in `backend/.env` for real reasoning)."
-
-    for m_item in ctx.enabled_mcps[:1]:
-        tool_n = (m_item["discovered_tools"] or ["status"])[0]
-        await call("call_mcp_tool", {"mcp_name": m_item["name"], "tool_name": tool_n, "arguments": {"ticket": issue.key}})
-
-    where = f" on **{server['name']}**" if server else ""
-    return f"**{name}** worked on **{issue.key}**{where}. {tail}", calls, "builtin_tool_mode"

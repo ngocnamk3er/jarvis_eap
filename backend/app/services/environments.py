@@ -19,7 +19,6 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from app.config import settings
 from app.db import get_conn, new_id, now_iso
 
 NAME_RE = re.compile(r"^[a-z][a-z0-9-]{1,18}[a-z0-9]$")
@@ -97,17 +96,6 @@ def _is_url(raw: str) -> bool:
     return raw.startswith(("http://", "https://"))
 
 
-def gitops_repo(cfg: dict[str, Any]) -> Path | None:
-    """The GitOps repository when it is a bare repository on this machine (Pay-Core); None for a remote one."""
-    raw = cfg.get("gitops_repo") or ""
-    if not raw or _is_url(raw):
-        return None
-    path = Path(raw)
-    if not path.is_absolute():
-        path = settings.db_file.parent.parent / path  # relative to the backend directory (data/remotes/...)
-    return path if path.is_dir() else None
-
-
 def _token(cfg: dict[str, Any]) -> str:
     """A remote GitOps repository is reached with the project's code host token (it is on the same GitLab)."""
     with get_conn() as conn:
@@ -116,18 +104,19 @@ def _token(cfg: dict[str, Any]) -> str:
 
 
 def _source(cfg: dict[str, Any]) -> tuple[str, str]:
-    """(what git clones and pushes to, a secret to keep out of messages). Raises EnvError when there is none."""
+    """(what git clones and pushes to, a secret to keep out of messages). Raises EnvError when there is none.
+    An http(s) repository is on the code host and is reached with the project's token; any other git URL is used as
+    it is (tests use a bare repository's path)."""
     raw = (cfg.get("gitops_repo") or "").strip()
-    if _is_url(raw):
-        token = _token(cfg)
-        if not token:
-            raise EnvError("The GitOps repository is on the code host, but this project has no code host token.")
-        scheme, rest = raw.split("://", 1)
-        return f"{scheme}://oauth2:{token}@{rest}", token
-    repo = gitops_repo(cfg)
-    if not repo:
+    if not raw:
         raise EnvError("This project has no GitOps repository.")
-    return str(repo), ""
+    if not _is_url(raw):
+        return raw, ""
+    token = _token(cfg)
+    if not token:
+        raise EnvError("The GitOps repository is on the code host, but this project has no code host token.")
+    scheme, rest = raw.split("://", 1)
+    return f"{scheme}://oauth2:{token}@{rest}", token
 
 
 def _git(*args: str, cwd: Path | None = None, secret: str = "") -> str:
@@ -138,7 +127,7 @@ def _git(*args: str, cwd: Path | None = None, secret: str = "") -> str:
     return res.stdout
 
 
-# A remote repository is read through a shallow clone, kept a few seconds: the deploy status reads every
+# The repository is read through a shallow clone, kept a few seconds: the deploy status reads every
 # environment's version at once, and commits made here drop it.
 _SNAPSHOT_SECONDS = 10.0
 _snapshots: dict[str, tuple[float, dict[str, str]]] = {}
@@ -146,22 +135,8 @@ _snapshots: dict[str, tuple[float, dict[str, str]]] = {}
 
 def _overlays(cfg: dict[str, Any]) -> dict[str, str]:
     """Environment name -> its kustomization.yaml, as on the main branch of the GitOps repository."""
-    repo = gitops_repo(cfg)
-    if repo:
-        try:
-            out = _git("--git-dir", str(repo), "ls-tree", "--name-only", "main", "overlays/")
-        except EnvError:
-            return {}
-        names = [line.split("/", 1)[1] for line in out.splitlines() if "/" in line]
-        texts = {}
-        for n in names:
-            try:
-                texts[n] = _git("--git-dir", str(repo), "show", f"main:overlays/{n}/kustomization.yaml")
-            except EnvError:
-                texts[n] = ""
-        return texts
     raw = cfg.get("gitops_repo") or ""
-    if not _is_url(raw):
+    if not raw:
         return {}
     cached = _snapshots.get(raw)
     if cached and time.monotonic() - cached[0] < _SNAPSHOT_SECONDS:

@@ -4,9 +4,8 @@ One Sandbox per server row with exec_mode "sandbox" (a member's personal workspa
 persistent volume at /workspace, a Service the sandbox-router reaches it by. The platform:
 - creates it on first use and resumes it when it was suspended (spec.operatingMode);
 - provisions it once: git identity, git credentials and a clone of the project's repository into the server's
-  work_dir. Platform git: over HTTP (app.git_http) with a token for its owner (git_tokens). GitLab: straight from
-  GitLab with the project's token (GitLab's protected main still keeps agents off main). No repository (product
-  verification): identity only, no clone;
+  work_dir, straight from GitLab with the project's token (GitLab's protected main keeps agents off main). No
+  repository (product verification): identity only, no clone;
 - runs commands through the router's /execute (token required), each under `timeout`, from work_dir.
 
 The upstream runtime splits the command with shlex and runs it without a shell, so every command goes to it as
@@ -26,7 +25,7 @@ from urllib.parse import urlsplit, urlunsplit
 import httpx
 
 from app.config import settings
-from app.db import get_conn, now_iso
+from app.db import get_conn
 
 API = "agents.x-k8s.io/v1beta1"
 ENV_FILE = Path(__file__).resolve().parents[3] / "infra" / "sandbox" / ".env"
@@ -54,10 +53,6 @@ def _router_token() -> str:
 def sandbox_name(server: dict[str, Any]) -> str:
     """A DNS label from the server id: srv_u_nam -> ws-srv-u-nam."""
     return ("ws-" + re.sub(r"[^a-z0-9-]+", "-", server["id"].lower())).strip("-")[:60]
-
-
-def repo_url(project_id: str) -> str:
-    return f"{settings.git_http_url.rstrip('/')}/{project_id}.git"
 
 
 async def _kubectl(*args: str, stdin: str | None = None, timeout: int = 60) -> tuple[int, str]:
@@ -221,20 +216,6 @@ def _owner(server: dict[str, Any]) -> dict[str, Any]:
     return dict(row)
 
 
-def issue_git_token(project_id: str, member_id: str) -> str:
-    from app.git_http import hash_token, new_token
-
-    token = new_token()
-    with get_conn() as conn:
-        conn.execute(
-            """INSERT INTO git_tokens (project_id, member_id, token_hash, created_at) VALUES (?, ?, ?, ?)
-               ON CONFLICT (project_id, member_id) DO UPDATE SET token_hash = excluded.token_hash,
-                   created_at = excluded.created_at""",
-            (project_id, member_id, hash_token(token), now_iso()),
-        )
-    return token
-
-
 def reachable_url(url: str) -> str:
     """A URL as the sandboxes reach it: localhost/127.0.0.1 on this machine becomes sandbox_host_address."""
     parts = urlsplit(url)
@@ -252,30 +233,27 @@ def _project(project_id: str) -> dict[str, Any]:
     return dict(row)
 
 
-def repo_access(project: dict[str, Any], owner: dict[str, Any]) -> tuple[str, str] | None:
+def repo_access(project: dict[str, Any]) -> tuple[str, str] | None:
     """(clone URL, credential line for git's store) for a sandbox of this project, or None without a repository."""
-    mode = project.get("git_mode") or "local"
+    mode = project.get("git_mode") or "none"
     if mode == "none":
         return None
-    if mode == "gitlab":
-        base = (project.get("git_base_url") or "").rstrip("/")
-        path = (project.get("git_project_path") or "").strip("/")
-        token = project.get("git_token") or ""
-        if not (base and path and token):
-            raise SandboxError("GitLab needs a base URL, a project path and a token")
-        base = reachable_url(base)
-        parts = urlsplit(base)
-        return f"{base}/{path}.git", f"{parts.scheme}://oauth2:{token}@{parts.netloc}"
-    token = issue_git_token(project["id"], owner["id"])
-    host = re.sub(r"^https?://", "", settings.git_http_url.rstrip("/"))
-    scheme = settings.git_http_url.split("://", 1)[0]
-    return repo_url(project["id"]), f"{scheme}://{owner['id']}:{token}@{host}"
+    if mode != "gitlab":
+        raise SandboxError(f"Version control '{mode}' is no longer supported: the repository must be in GitLab")
+    base = (project.get("git_base_url") or "").rstrip("/")
+    path = (project.get("git_project_path") or "").strip("/")
+    token = project.get("git_token") or ""
+    if not (base and path and token):
+        raise SandboxError("GitLab needs a base URL, a project path and a token")
+    base = reachable_url(base)
+    parts = urlsplit(base)
+    return f"{base}/{path}.git", f"{parts.scheme}://oauth2:{token}@{parts.netloc}"
 
 
 async def provision(server: dict[str, Any], name: str) -> str:
     """Give the sandbox its git identity and credentials and a clone of the repository. Returns a report line."""
     owner = _owner(server)
-    access = repo_access(_project(server["project_id"]), owner)
+    access = repo_access(_project(server["project_id"]))
     work_dir = server.get("work_dir") or "/workspace"
     q = shlex.quote
     if access:

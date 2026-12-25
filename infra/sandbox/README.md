@@ -9,15 +9,17 @@ first use, and the agent's `bash` tool runs inside it.
 backend ──kubectl──▶ Sandbox ws-<server id>  (ns jarvis-ws, runtimeClass kata-qemu-runtime-rs)
    │                     ▲  PVC "workspace" 5Gi at /workspace, HOME=/workspace/.home
    └──HTTP + token──▶ sandbox-router (NodePort 30880) ──▶ POST :8888/execute
-sandbox ──git over HTTP, member's own token──▶ app.git_http (192.168.67.1:8100) ──▶ data/remotes/*.git
+sandbox ──git over HTTP, the project's token──▶ GitLab (localhost becomes 192.168.67.1, sandbox_host_address)
 ```
 
 - One sandbox per **personal** server row, named `ws-<server id>` (`srv_u_nam` → `ws-srv-u-nam`).
-  A sandbox server needs an owner; the clone uses that member's git token and name/email.
+  A sandbox server needs an owner; commits carry that member's name/email.
 - Commands are sent as `timeout -k 5 N bash -c '<script>'` (the runtime runs argv, no shell).
-- First use provisions: git token (stored only as SHA-256 in `git_tokens`), credential helper,
-  `user.name`/`user.email`, clone (or fetch) of `http://192.168.67.1:8100/<project>.git` into `work_dir`.
-- Pushing to `main` over HTTP is refused by the same pre-receive hook as before: merges stay human-only.
+- First use provisions: credential helper with the project's GitLab token, `user.name`/`user.email`, clone (or
+  fetch) of the GitLab repository into `work_dir`. A project without a repository (product verification) gets no
+  clone. Creating a project from a template sets up its sandboxes at once, three at a time.
+- `main` is protected in GitLab (Developers cannot push or merge): merges stay human-only.
+- The agent's prompt says each turn whether the workspace holds the clone (origin, branch), checked then.
 - Deleting the server row **suspends** the VM and keeps the Sandbox and its volume. Removing them is a
   manual `kubectl -n jarvis-ws delete sandbox ws-…` once the member's files are no longer wanted.
 
@@ -87,15 +89,14 @@ minikube -p kata-poc image build -t jarvis-ws:0.3 -f Dockerfile.workspace .
 `.env` holds `SANDBOX_ROUTER_TOKEN=…` (mode 600); the backend reads it from here.
 Settings (`backend/app/config.py`, env prefix as for the others): `sandbox_kube_context`, `sandbox_namespace`,
 `sandbox_router_url` (`http://192.168.67.2:30880`), `sandbox_image`, `sandbox_runtime_class`,
-`sandbox_cpu`/`sandbox_memory`/`sandbox_disk`, `git_http_url` (`http://192.168.67.1:8100`).
+`sandbox_cpu`/`sandbox_memory`/`sandbox_disk`, `sandbox_host_address` (`192.168.67.1`: this machine as the
+sandboxes reach it, used for a code host at localhost).
 
 ## Run (after every reboot)
 
 ```bash
 minikube start -p kata-poc --keep-context
 minikube -p kata-poc ssh -- sudo mount -o remount,size=3G /dev/shm
-# git server for the sandboxes, bound to the kata-poc docker network gateway (exists only while kata-poc is up)
-cd backend && .venv/bin/uvicorn app.git_http:app --host 192.168.67.1 --port 8100
 # preview proxy (its own port = its own origins)
 cd backend && .venv/bin/uvicorn app.preview:app --host 127.0.0.1 --port 8102
 ```

@@ -12,8 +12,8 @@ pipeline {
   environment {
     GITLAB = 'gitlab:8929'
     DEPLOY_PATH = 'shop/shop-deploy'
-    CI_SCRIPTS = '/home/ngocnamk3er/workspace/jarvis-all/jarvis-platform-mvp/infra/deploy/jenkins'
-    TOOLS = 'pay-gitops-server:1'
+    CI_SCRIPTS = '/home/ngocnamk3er/workspace/jarvis-all/jarvis-platform-mvp/infra/ci-tools'
+    TOOLS = 'jarvis-ci-tools:1'
   }
   stages {
     stage('Promote (GitOps)') {

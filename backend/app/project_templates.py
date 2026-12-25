@@ -40,7 +40,9 @@ TICKET_SLOT = {
     "label": "Tickets",
     "required": True,
     "providers": [
-        {"id": "jira_mock", "label": "Mock Jira (built into the platform)", "type": "builtin", "fields": []},
+        # every agent gets the platform's mock Jira MCP (db.add_jira_mcp)
+        {"id": "jira_mock", "label": "Mock Jira (built into the platform)", "type": "builtin", "fields": [],
+         "agent_mcp": "Jira MCP"},
         {"id": "jira_cloud", "label": "Jira Cloud", "type": "builtin", "fields": [
             _f("base_url", "Site URL", "url", placeholder="https://your-site.atlassian.net"),
             _f("email", "Bot account email"),
@@ -62,8 +64,6 @@ DEV_TEMPLATE: dict[str, Any] = {
             "label": "Version control",
             "required": True,
             "providers": [
-                {"id": "local_git", "label": "Platform git (a repository on this platform)", "type": "builtin",
-                 "fields": [_f("default_branch", "Default branch", default="main")]},
                 {"id": "gitlab", "label": "GitLab", "type": "builtin", "fields": [
                     _f("base_url", "GitLab URL", "url", placeholder="https://gitlab.example.com"),
                     _f("project_path", "Project path", placeholder="group/project"),
@@ -77,21 +77,17 @@ DEV_TEMPLATE: dict[str, Any] = {
             "label": "CI",
             "required": True,
             "providers": [
-                {"id": "platform_ci", "label": "Platform CI (runs a command on every merge request commit)",
-                 "type": "builtin",
-                 "fields": [_f("ci_command", "Test command", default="python3 -m pytest -q")]},
                 {"id": "jenkins", "label": "Jenkins", "type": "mcp",
-                 "help": "Merge request checks still run the test command; Jenkins builds every merge to the "
-                         "default branch. Agents read Jenkins through its MCP plugin (read-only tools).",
+                 "help": "Jenkins checks every merge request commit (its status shows on the MR) and builds every "
+                         "merge to the default branch. Agents read Jenkins through its MCP plugin (read-only tools).",
                  "fields": [
                      _f("url", "Jenkins URL", "url", default="http://localhost:8080"),
                      _f("ci_job", "CI job (built after each merge)", default="{key}-ci"),
                      _f("username", "Jenkins user"),
                      _f("api_token", "Jenkins API token", "secret"),
-                     _f("ci_command", "Merge request test command", default="python3 -m pytest -q"),
                  ],
                  "mcp": {"name": "Jenkins MCP", "category": "CI", "path": "/mcp-server/mcp", "auth": "basic",
-                         "allowed_tools": JENKINS_READ_TOOLS, "roles": ["DEVOPS", "REVIEWER"],
+                         "allowed_tools": JENKINS_READ_TOOLS, "read_only": True, "roles": ["DEVOPS", "REVIEWER"],
                          "description": "Read Jenkins jobs, builds, logs and test results (read-only tools)"}},
             ],
         },
@@ -248,8 +244,14 @@ def public(template: dict[str, Any]) -> dict[str, Any]:
             out["help"] = p["help"]
         if p.get("requires"):
             out["requires"] = p["requires"]
-        if p.get("mcp"):
+        if p.get("mcp"):  # the agents that get this tool as an MCP server, and under which name
             out["roles"] = p["mcp"]["roles"]
+            out["mcp_name"] = p["mcp"]["name"]
+            out["read_only"] = bool(p["mcp"].get("read_only"))
+            out["mcp_tools"] = p["mcp"].get("allowed_tools") or []  # [] = every tool the server lists
+        elif p.get("agent_mcp"):
+            out["roles"] = [a["role"] for a in template["agents"]]
+            out["mcp_name"] = p["agent_mcp"]
         if p.get("environments"):
             out["environments"] = p["environments"]
         return out

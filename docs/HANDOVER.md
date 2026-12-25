@@ -35,7 +35,7 @@ thay pod khi đổi image nên ArgoCD báo Synced mà vẫn chạy bản cũ.
 
 ## 3. Khởi động lại sau khi tắt máy
 
-Theo thứ tự. Các container docker (Jenkins, Penpot, spec MCP/draw.io, `pay-registry`, `pay-gitops`) tự chạy lại.
+Theo thứ tự. Các container docker (Jenkins, GitLab, Penpot, spec MCP/draw.io, `pay-registry`) tự chạy lại.
 
 ```bash
 cd ~/workspace/jarvis-all/jarvis-platform-mvp
@@ -51,7 +51,6 @@ docker inspect kata-poc --format '{{json .NetworkSettings.Networks}}' | grep -q 
 # 2. các process (mỗi lệnh một terminal, hoặc chạy nền)
 (cd backend && .venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload --reload-dir app)
 (cd frontend && npm run dev)
-(cd backend && .venv/bin/uvicorn app.git_http:app --host 192.168.67.1 --port 8100)  # cần kata-poc đã lên
 (cd backend && .venv/bin/uvicorn app.preview:app --host 127.0.0.1 --port 8102)
 (cd infra/penpot/bridge && set -a && . ../.env && set +a && node bridge.mjs)
 # Playwright MCP cho TESTER: lệnh đầy đủ trong README.md, mục "Optional services"
@@ -82,6 +81,33 @@ kubectl --context kata-poc -n jarvis-ws patch sandbox ws-srv-u-nam --type merge 
 ```
 
 ## 4. Đã làm
+
+### 2026-12-25: agent chỉ chạy trong sandbox, bỏ agent kịch bản
+
+- Server chỉ còn một loại: sandbox Kata của một thành viên. Đã xoá chế độ `local` (thư mục trên máy platform),
+  `ssh`, `docker` và 4 "Project Environments" giả (10.24.10.x); môi trường thật chỉ qua Jenkins + ArgoCD.
+  Form tạo dự án không còn chọn workspace; thêm thành viên cũng tạo sandbox. Dòng server cũ vẫn hiện ở mục
+  "Retired servers" nhưng không chạy lệnh nào.
+- Token GitLab không còn đưa vào biến môi trường lệnh của agent: sandbox đã có credential từ lúc provision.
+- Bỏ agent kịch bản (khi thiếu `LLM_API_KEY`): giờ agent chỉ trả lời là chưa cấu hình model.
+- Test dùng `fake_sandboxes` (tests/test_api.py): workspace là thư mục tạm, lệnh chạy bằng bash.
+- Form tạo dự án, bước **Agents**: dưới mỗi agent hiện các MCP nó sẽ cầm (theo công cụ chọn ở bước Tools; read-only /
+  số tool được dùng). Chọn Jira Cloud thì agent chưa có Jira MCP: form cảnh báo, chưa sửa.
+- Mermaid/draw.io có `infra/spec-mcp/docker-compose.yml` (trước đây là 3 lệnh `docker run`; trên máy cũ 3 container
+  vẫn là bản `docker run`, cùng tên, nên `docker rm -f` chúng trước khi `compose up`).
+
+### 2026-12-25: bỏ hẳn git local (Platform git)
+
+- Repo chỉ còn ở GitLab (`git_mode` gitlab) hoặc không có (`none`, dự án PV). Đã xoá: `LocalGit`, `app/git_http.py`
+  (:8100), Platform CI (`ci_command`), nút Merge trong platform, repo trên đĩa `data/remotes`, pipeline Pay-Core
+  (`infra/deploy/{git-server,gitops,argocd,jenkins}`, `pay-gitops`), `infra/gitlab-jenkins/`.
+- DB mới **không tự tạo dự án nào**: màn đầu có nút "+ New project". Dữ liệu demo Pay-Core chỉ còn trong
+  `backend/tests/demo_seed.py` cho test.
+- Script chung của Jenkins chuyển sang `infra/ci-tools/` (`set-tag.sh`, `get-tag.sh`, image `jarvis-ci-tools:1`
+  thay `pay-gitops-server:1`); job SHOP đã cập nhật và chạy lại được.
+- Dự án Pay-Core trong DB cũ (`git_mode = local`) vẫn còn nhưng phần Code báo "no longer supported"; cũng còn
+  đang chạy trên máy: container `pay-gitops`, ApplicationSet `refunds` (app `refunds-*`), job Jenkins `pay-core-*`,
+  4 sandbox `ws-srv-u-*` trong `kata-poc`. Gỡ tay khi không cần.
 
 ### 2026-12-22: vòng agent chuyển sang LangGraph + deepagents (chưa commit)
 
@@ -152,9 +178,9 @@ Test backend: **38 passed** (`cd backend && .venv/bin/python -m pytest -q tests`
 |---|---|
 | `backend/app/services/agent_runner.py` | prompt, danh sách tool, `_execute_tool`, handoff/delegate, điều phối |
 | `backend/app/services/agent_graph.py` | vòng agent LangGraph: checkpoint theo role/thread, middleware, giới hạn lượt |
-| `backend/app/services/executor.py` | chạy lệnh trên server: local / ssh / docker / sandbox, guard read-only |
+| `backend/app/services/executor.py` | chạy lệnh / đọc ghi file trong sandbox của agent, guard read-only |
 | `backend/app/services/sandbox.py` | tạo/tạm dừng sandbox, chạy lệnh qua router, cấp token git, provision |
-| `backend/app/git_http.py`, `backend/app/preview.py` | hai process phụ: git server (:8100), preview proxy (:8102) |
+| `backend/app/preview.py` | process phụ: preview proxy (:8102) |
 | `backend/app/services/preview.py` | vé/cookie preview, dò cổng |
 | `backend/app/services/code_host.py` | code host local (bare repo) / GitLab, MR, merge |
 | `backend/app/services/spec_review.py`, `spec_tools.py` | Tech Lead gate; Mermaid/draw.io lưu vào repo |
@@ -163,8 +189,10 @@ Test backend: **38 passed** (`cd backend && .venv/bin/python -m pytest -q tests`
 | `backend/app/db.py` | schema, seed, migration |
 | `frontend/src/components/` | các màn hình (ServersView, CodeView, SpecView, WorkspaceView…) |
 | `infra/sandbox/` | Kata, router, namespace, image workspace — **README có toàn bộ bước cài** |
-| `infra/deploy/` | Jenkins jobs, GitOps, ArgoCD ApplicationSet, git server GitOps |
-| `infra/penpot/`, `infra/spec-mcp/`, `infra/gitlab-jenkins/` | Penpot + bridge, Mermaid/draw.io, hướng dẫn nối GitLab thật (chưa làm) |
+| `infra/deploy/` | dựng cluster deploy + registry + ArgoCD (chung, không gắn dự án nào) |
+| `infra/ci-tools/` | `set-tag.sh` / `get-tag.sh` + image `jarvis-ci-tools:1` cho job Jenkins |
+| `infra/shop/` | ví dụ đầy đủ: GitLab + Jenkins + ArgoCD cho dự án SHOP |
+| `infra/penpot/`, `infra/spec-mcp/` | Penpot + bridge, Mermaid/draw.io |
 
 Bí mật chỉ nằm trong các file `.env` (không có trong git): `backend/.env` (khoá LLM), `infra/sandbox/.env` (token
 router), `infra/penpot/.env`, `infra/spec-mcp/.env`. Token Jenkins nằm trong DB.
@@ -213,7 +241,9 @@ cd "$M/frontend" && npm ci
 
 # 4. tự dựng những gì cần: Jenkins (~/workspace/jarvis/jenkins, mạng docker citools), GitLab
 #    (~/workspace/jarvis/gitlab), cluster pay-mvp + registry + ArgoCD (infra/deploy/README.md, "Re-creating from
-#    scratch"), Penpot (infra/penpot/README.md), Mermaid/draw.io (infra/spec-mcp/)
+#    scratch"), Penpot (infra/penpot/README.md)
+#    Mermaid MCP + draw.io MCP + draw.io viewer: một lệnh (token draw.io nằm trong infra/spec-mcp/.env ở bước 2)
+cd "$M/infra/spec-mcp" && docker compose up -d     # :1122 Mermaid, :3001 draw.io MCP, :8095 viewer
 
 # 5. chạy: mục 3 ở trên (backend, frontend, ...); dự án mới tạo bằng "+ New project"
 #    (giá trị mẫu cho SHOP: infra/shop/README.md; GitLab/Jenkins/ArgoCD cho nó: infra/shop/setup-gitlab.sh)

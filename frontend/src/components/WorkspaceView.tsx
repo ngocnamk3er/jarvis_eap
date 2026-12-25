@@ -517,30 +517,19 @@ export function WorkspaceView({
       <div className="w-[38%] min-w-[340px] flex flex-col overflow-hidden bg-[var(--surface)]">
         <div className="px-3.5 py-2.5 border-b border-[var(--border)] flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <span className="text-[11px] font-bold text-[var(--text-muted)]">Server:</span>
+            <span className="text-[11px] font-bold text-[var(--text-muted)]">Sandbox:</span>
             <select
               value={selectedServer?.id || ""}
               onChange={(e) => onSelectServer(e.target.value)}
               className="rounded-lg border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-xs font-semibold max-w-[230px]"
             >
-              <optgroup label="Personal Workspaces">
-                {servers
-                  .filter((s) => s.scope === "personal")
-                  .map((s) => (
-                    <option key={s.id} value={s.id}>
-                      {s.name} ({s.exec_mode})
-                    </option>
-                  ))}
-              </optgroup>
-              <optgroup label="4 Project Environments">
-                {servers
-                  .filter((s) => s.scope === "project_env")
-                  .map((s) => (
-                    <option key={s.id} value={s.id}>
-                      [{s.env_tier.toUpperCase()}] {s.name} ({s.exec_mode})
-                    </option>
-                  ))}
-              </optgroup>
+              {servers
+                .filter((s) => s.exec_mode === "sandbox")
+                .map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.name}
+                  </option>
+                ))}
             </select>
           </div>
 
@@ -589,7 +578,7 @@ export function WorkspaceView({
             {/* Dark terminal output */}
             <div className="flex-1 bg-slate-950 text-slate-200 font-mono text-xs p-3.5 overflow-y-auto space-y-3">
               <div className="text-slate-400">
-                # Real Shell Executor — Target: {selectedServer?.name} ({selectedServer?.exec_mode} @ {selectedServer?.host})
+                # Sandbox shell — {selectedServer?.name} ({selectedServer?.host})
                 <br /># Type any command below or click a quick button above to run it live.
               </div>
               {execHistory.map((item, idx) => (

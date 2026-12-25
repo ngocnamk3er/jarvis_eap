@@ -48,20 +48,12 @@ def prepare(slug: str, tool_name: str, args: dict[str, Any]) -> tuple[dict[str, 
 
 
 def _check(server: dict[str, Any] | None, rel: str) -> None:
-    if not server or server.get("exec_mode") not in ("local", "sandbox"):
-        raise ValueError("save_as needs a workspace (a local server or a sandbox); this agent's server is neither")
+    if not server or server.get("exec_mode") != "sandbox":
+        raise ValueError("save_as needs a workspace: this agent has no sandbox")
     if not rel.endswith(".drawio"):
         raise ValueError("save_as must end with .drawio")
     if rel.startswith("/") or ".." in Path(rel).parts:
         raise ValueError("save_as must be a path inside your workspace, relative to its root")
-
-
-def _target(server: dict[str, Any], rel: str) -> Path:
-    root = Path(server["work_dir"]).expanduser().resolve()
-    path = (root / rel).resolve()
-    if rel.startswith("/") or root not in path.parents:
-        raise ValueError("save_as must be a path inside your workspace, relative to its root")
-    return path
 
 
 def drawio_file(model_xml: str, name: str) -> str:
@@ -95,14 +87,9 @@ async def finish(slug: str, tool_name: str, ok: bool, out: str, save_as: str,
         _check(server, save_as)
         assert server is not None
         text = drawio_file(xml, Path(save_as).stem)
-        if server["exec_mode"] == "sandbox":
-            from app.services import sandbox
+        from app.services import sandbox
 
-            await sandbox.write_file(server, save_as, text.encode("utf-8"))
-        else:
-            path = _target(server, save_as)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(text, encoding="utf-8")
+        await sandbox.write_file(server, save_as, text.encode("utf-8"))
     except ValueError as exc:
         return False, str(exc)
     except Exception as exc:  # noqa: BLE001 - a sandbox that cannot be written is reported to the agent

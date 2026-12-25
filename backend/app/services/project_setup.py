@@ -23,7 +23,6 @@ from app.services.mcp_client import discover_mcp_tools
 
 KEY_RE = re.compile(r"^[A-Z][A-Z0-9]{1,15}$")
 HOST_RE = re.compile(r"^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$")
-SANDBOX_ONLY_ROLES = {"PENTEST"}  # attack tooling never runs on the platform's own machine
 
 
 class SetupError(ValueError):
@@ -99,9 +98,6 @@ def plan(body: dict[str, Any]) -> dict[str, Any]:
         raise SetupError("Project name is required")
     if not KEY_RE.match(key):
         raise SetupError("Project key: 2-16 letters or digits, starting with a letter")
-    workspace = body.get("workspace") or "local"
-    if workspace not in ("local", "sandbox"):
-        raise SetupError("Agent workspaces are 'local' or 'sandbox'")
 
     fields = _values(template["fields"], body.get("fields") or {}, key, "Project")
     chosen: dict[str, tuple[dict[str, Any], dict[str, str]]] = {}
@@ -144,8 +140,6 @@ def plan(body: dict[str, Any]) -> dict[str, Any]:
             raise SetupError(f"The {a['title']} agent is required")
     if not agents:
         raise SetupError("Pick at least one agent")
-    if workspace != "sandbox" and SANDBOX_ONLY_ROLES & {a["role"] for a in agents}:
-        raise SetupError("The penetration tester runs only in a sandbox workspace: choose sandbox workspaces")
 
     people = []
     for p in template["people"]:
@@ -175,7 +169,7 @@ def plan(body: dict[str, Any]) -> dict[str, Any]:
     if "target_url" in fields:
         scope = scope_hosts(fields["target_url"], fields.get("extra_scope", ""))
     return {"template": template, "name": name, "key": key, "description": str(body.get("description") or ""),
-            "workspace": workspace, "fields": fields, "chosen": chosen, "agents": agents, "people": people,
+            "fields": fields, "chosen": chosen, "agents": agents, "people": people,
             "scope": scope, "environments": envs}
 
 
@@ -193,14 +187,10 @@ def _project_row(p: dict[str, Any]) -> dict[str, Any]:
             row.update(jira_mode="cloud", jira_base_url=v["base_url"].rstrip("/"), jira_email=v["email"],
                        jira_api_token=v["api_token"], jira_project_key=v["project_key"].upper(),
                        jira_status_map_json="{}")
-        elif pid == "local_git":
-            row.update(git_mode="local", git_default_branch=v["default_branch"])
         elif pid == "gitlab":
             row.update(git_mode="gitlab", git_base_url=v["base_url"].rstrip("/"),
                        git_project_path=v["project_path"].strip("/"), git_token=v["token"],
                        git_default_branch=v["default_branch"])
-        elif pid in ("platform_ci", "jenkins"):
-            row["ci_command"] = v["ci_command"]
     if "jenkins" == p["chosen"].get("ci", ({}, {}))[0].get("id"):
         v = p["chosen"]["ci"][1]
         deploy: dict[str, Any] = {"jenkins_url": v["url"].rstrip("/"), "ci_job": v["ci_job"]}
@@ -237,24 +227,17 @@ def _tool_rows(p: dict[str, Any], project_id: str) -> list[dict[str, Any]]:
     return rows
 
 
-def _workspace_server(conn: sqlite3.Connection, project_id: str, key: str, member_id: str, role: str,
-                      mode: str) -> str:
-    sid = new_id("srv")
-    label = f"{key.lower()}-{role.lower()}"
-    if mode == "sandbox":
-        from app.services.sandbox import sandbox_name
+def workspace_server(conn: sqlite3.Connection, project_id: str, name: str, member_id: str) -> str:
+    """The member's sandbox (a Kata VM, created when the project's workspaces start). Agents run nowhere else."""
+    from app.services.sandbox import sandbox_name
 
-        host, user, port, work_dir, stack, status = (sandbox_name({"id": sid}), "sandbox", 0, "/workspace/repo",
-                                                     "Kata sandbox", "configured")
-    else:
-        ws = settings.db_file.parent.resolve() / "workspaces" / label
-        ws.mkdir(parents=True, exist_ok=True)
-        host, user, port, work_dir, stack, status = "127.0.0.1", role.lower(), 22, str(ws), "Local workspace", "online"
+    sid = new_id("srv")
     conn.execute(
         """INSERT INTO servers (id, project_id, name, scope, env_tier, owner_member_id, exec_mode, host, port,
                                 username, ssh_key_path, docker_container, work_dir, runtime_stack, read_only, status)
-           VALUES (?, ?, ?, 'personal', 'personal', ?, ?, ?, ?, ?, '', '', ?, ?, 0, ?)""",
-        (sid, project_id, f"ws-{label}", member_id, mode, host, port, user, work_dir, stack, status),
+           VALUES (?, ?, ?, 'personal', 'personal', ?, 'sandbox', ?, 0, 'sandbox', '', '', '/workspace/repo',
+                   'Kata sandbox', 0, 'configured')""",
+        (sid, project_id, name, member_id, sandbox_name({"id": sid})),
     )
     return sid
 
@@ -281,7 +264,7 @@ def create(body: dict[str, Any]) -> str:
             mid = new_id("mem")
             conn.execute("INSERT INTO members (id, project_id, name, email, role) VALUES (?, ?, ?, ?, ?)",
                          (mid, pid, a["owner"], a["email"] or f"{a['role'].lower()}@{domain}", a["role"]))
-            srv = _workspace_server(conn, pid, p["key"], mid, a["role"], p["workspace"])
+            srv = workspace_server(conn, pid, f"ws-{p['key'].lower()}-{a['role'].lower()}", mid)
             conn.execute(
                 """INSERT INTO agent_configs (id, project_id, member_id, role, display_name, model, system_prompt,
                                               default_server_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
