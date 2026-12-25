@@ -54,7 +54,7 @@ mock, chat + checkpoint agent, luật môi trường, các lần duyệt. Tiến
 Kata bằng `runtimeClassName` trong Deployment. **Không** dùng `Sandbox` cho môi trường app: đã thử, controller không
 thay pod khi đổi image nên ArgoCD báo Synced mà vẫn chạy bản cũ.
 
-## 3. Khởi động lại sau khi tắt máy
+## 3. Khởi động lại sau khi tắt máy, tạo dự án mới
 
 Theo thứ tự. Các container docker (Postgres `jarvis-postgres`, Jenkins, GitLab, Penpot, spec MCP/draw.io,
 `pay-registry`) tự chạy lại.
@@ -105,6 +105,42 @@ kubectl --context kata-poc -n jarvis-ws get sandbox                 # tên dạn
 kubectl --context kata-poc -n jarvis-ws patch sandbox <tên> --type merge -p '{"spec":{"operatingMode":"Suspended"}}'
 kubectl --context kata-poc -n jarvis-ws patch sandbox <tên> --type merge -p '{"spec":{"operatingMode":"Running"}}'
 ```
+
+**Chỉ làm một lần** (máy này đã có; dựng máy khác xem mục 7): `backend/.env` (khoá LLM, `DATABASE_URL`,
+`SANDBOX_ROUTER_TOKEN`), user Jenkins `jarvis-agent` + API token, account ArgoCD `jarvis` với token trong
+`infra/deploy/.env` (cách tạo: `infra/deploy/README.md`, "Once: an ArgoCD account for the platform").
+
+### Tạo dự án mới
+
+**Chuẩn bị:** một **setup token GitLab** (Owner/Maintainer trên group cha, hoặc root; scope `api`). Token chỉ dùng
+lúc tạo, platform không lưu; tạo xong thì thu hồi được. Không cần dựng tay repo, job Jenkins hay ApplicationSet.
+
+Form "+ New project", template **Development project**:
+
+| Bước | Điền |
+|---|---|
+| Project | Tên, key (vd `TODO`) |
+| Version control | **GitLab: create new repositories** — URL `http://localhost:8929`, group cha (trống = group gốc tên `<key>` viết thường), setup token |
+| CI | Jenkins `http://localhost:8080`, user `jarvis-agent`, API token |
+| CD | ArgoCD `https://192.168.77.2:30443`, token trong `infra/deploy/.env`, GitLab seen from ArgoCD `http://192.168.77.1:8929`, Environment URL `http://192.168.77.2:{node_port}` |
+| Pipeline | GitLab seen from Jenkins `http://gitlab:8929` → bấm **Check** (GitLab, ArgoCD, Jenkins phải xanh) |
+| Agents | Chỉ bật agent cần dùng: node `kata-poc` 4 GB, mỗi agent một VM ~0,5 GB → 2–4 agent |
+
+Bấm **Create** → màn tiến độ 8 bước (repo + app mẫu → project → GitOps → ArgoCD → MCP → Jenkins → MR pipeline →
+sandbox); bước lỗi có Retry. Không có token ArgoCD thì bước ArgoCD bị bỏ qua, tạo Secret + ApplicationSet tay theo
+`infra/deploy/README.md`.
+
+**Sau khi tạo:**
+
+1. **Người merge MR "Add CI pipeline"** trong GitLab → `<key>-ci` build app mẫu, lên dev.
+2. **Jira Board** → tạo ticket → mở thread → `@dev ...`.
+3. DEV làm, mở MR → Jenkins test MR (`<key>-mr-ci`) → `@reviewer` review.
+4. MR có sửa `docs/spec` → **Tech Lead bấm "Approve spec"** (Code & Reviews).
+5. **Người merge** → CI deploy dev, xem ở **Deployments**.
+6. Lên test/staging/production: `@devops` release; production cần TECH_LEAD/PO Approve.
+
+**Đừng sửa code backend khi agent đang chạy:** `--reload` khởi động lại backend, UI mất kết nối tới khi lượt agent
+xong (Jira MCP đã tách ra :8011 nên agent vẫn dùng được Jira).
 
 ## 4. Đã làm
 
@@ -395,7 +431,7 @@ cd "$M/infra/spec-mcp" && docker compose up -d     # :1122 Mermaid, :3001 draw.i
 #    Postgres: infra/postgres/.env đã có từ bước 2 (backend/.env có DATABASE_URL khớp); không có thì tạo như README.md
 cd "$M/infra/postgres" && docker compose up -d     # 127.0.0.1:5433; backend tự tạo bảng khi chạy
 
-# 5. chạy: mục 3 ở trên (backend, frontend, ...); dự án mới tạo bằng "+ New project"
+# 5. chạy: mục 3 ở trên (backend, frontend, ...); dự án mới tạo bằng "+ New project" (mục 3, "Tạo dự án mới")
 #    (cần: setup token Owner/Maintainer GitLab nếu để platform tạo repo; token ArgoCD ở infra/deploy/.env — tạo lại
 #     account jarvis theo infra/deploy/README.md nếu dựng ArgoCD mới; không có thì làm tay theo README đó)
 ```
