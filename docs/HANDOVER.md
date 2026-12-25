@@ -144,12 +144,15 @@ xong (Jira MCP đã tách ra :8011 nên agent vẫn dùng được Jira).
 
 ## 4. Đã làm
 
-### 2026-12-25: Jenkins và GitLab vào infra/
+### 2026-12-25: Jenkins và GitLab vào infra/, README tổng quan infra + Postgres (commit d3a91ec, 994b2f6, 4b4df86)
 
 - `infra/jenkins/` (Dockerfile + compose, thêm plugin `mcp-server` vào image) và `infra/gitlab/` chép từ repo khác
   (`~/workspace/jarvis/{jenkins,gitlab}`). Compose ghim `name: jenkins` / `name: gitlab` nên quản lý luôn container
   và volume đang chạy (dry-run: "Running", không tạo lại). README có cách tạo user `jarvis-agent` + token, mật khẩu
   root GitLab, setup token, 4 địa chỉ GitLab. Volume GitLab/Jenkins **chưa** nằm trong `backup-data.sh`.
+- `infra/README.md`: bảng 9 thư mục (chạy gì, cổng, có tự chạy lại không), thứ tự dựng máy mới, các `.env` (chỉ tên
+  biến), dữ liệu nào backup có/không.
+- `infra/postgres/README.md`: DB giữ gì, pool + checkpoint, DB test `jarvis_test`, xem bên trong, dump/restore tay.
 
 ### 2026-12-25: màn đầu mới, Mermaid và draw.io mỗi cái một thư mục (commit 8c3e01a, 2e0f63e, 7d6cc54)
 
@@ -355,6 +358,9 @@ Test backend: **38 passed** (`cd backend && .venv/bin/python -m pytest -q tests`
 
 ## 5. Bẫy đã biết
 
+- GitLab (8929, 2224, 5050) và Jenkins (8080, 50000) nghe trên **mọi interface**, không chỉ loopback. GitLab cần
+  vì ArgoCD/sandbox gọi qua `192.168.77.1` / `192.168.67.1`; Jenkins thì không. Máy ra mạng chung thì chặn bằng
+  firewall hoặc bind vào các địa chỉ đó.
 - `/dev/shm` của node kata-poc chỉ 64 MB → qemu lỗi "kvm run failed Bad address". Phải remount sau mỗi lần restart.
 - inotify của host phải ≥ 1024 instances (đã đặt vĩnh viễn ở `/etc/sysctl.d/99-inotify.conf`), nếu không kube-proxy chết.
 - `kubectl port-forward` không vào được pod Kata; mọi lưu lượng đi qua sandbox-router (NodePort 30880, cần token).
@@ -397,7 +403,7 @@ Test backend: **38 passed** (`cd backend && .venv/bin/python -m pytest -q tests`
 | `infra/sandbox/` | Kata, router, namespace, image workspace — **README có toàn bộ bước cài** |
 | `infra/deploy/` | dựng cluster deploy + registry + ArgoCD (chung, không gắn dự án nào) |
 | `infra/penpot/`, `infra/mermaid/`, `infra/drawio/` | Penpot + bridge, Mermaid MCP, draw.io MCP + viewer |
-| `infra/README.md` | tổng quan infra: từng thư mục, thứ tự dựng máy mới, các `.env`, dữ liệu nào backup có/không |
+| `infra/README.md`, `infra/postgres/README.md` | tổng quan infra: từng thư mục, thứ tự dựng máy mới, các `.env`, dữ liệu nào backup có/không; Postgres: DB giữ gì, dump/restore |
 | `infra/jenkins/`, `infra/gitlab/` | Jenkins (image + plugin MCP Server) và GitLab CE 17.5.2, dùng chung cho mọi dự án |
 
 Bí mật chỉ nằm trong các file `.env` (không có trong git): `backend/.env` (khoá LLM, token router
