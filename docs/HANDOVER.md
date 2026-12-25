@@ -5,8 +5,8 @@ Cập nhật: **2026-12-25**. Đọc mục 1–3 là đủ để làm tiếp; c�
 ## 1. Tóm tắt
 
 - **Là gì:** prototype nền tảng agent theo vai trò (PO, PM, BA, DEV, REVIEWER, TESTER, DEVOPS + Tech Lead là người).
-  Backend FastAPI + Postgres (`jarvis-postgres`, 127.0.0.1:5433)  (:8000), frontend Next.js (:3000). Agent chỉ có một tool `bash`; MCP chỉ dùng cho dịch vụ
-  bên ngoài (Jira mock, Playwright, Penpot, Mermaid, draw.io, Jenkins). Merge luôn do người làm.
+  Backend FastAPI (:8000) + Postgres (`jarvis-postgres`, 127.0.0.1:5433), frontend Next.js (:3000). Agent chỉ có một
+  tool `bash`; MCP chỉ dùng cho dịch vụ bên ngoài (Jira mock, Playwright, Penpot, Mermaid, draw.io, Jenkins). Merge luôn do người làm.
 - **Dự án trên máy này:** chỉ còn **SHOP** (Shop Demo, template Dev): code + GitOps trong GitLab local
   (`shop/shop-demo`, `shop/shop-deploy`), Jenkins (pipeline sinh tự động), ArgoCD lên cluster minikube `pay-mvp`
   (tên cluster cũ, dùng chung). Môi trường là dữ liệu, thêm/bớt trên UI (dev → test → staging → production).
@@ -17,18 +17,35 @@ Cập nhật: **2026-12-25**. Đọc mục 1–3 là đủ để làm tiếp; c�
   `git@github.com:ngocnamk3er/jarvis_eap.git` (private). Không có trong git: mọi `.env`, `backend/data/`, video demo.
 - Mở **http://localhost:3000** → chọn vai trò ở thanh trên cùng (không có đăng nhập).
 
+### Luồng hiện tại
+
+1. **Tạo dự án** (form "+ New project"): Template → Project → Tools → **Pipeline** → Agents → Review → Create. Form
+   chuyển sang màn tiến độ: project + thành viên + agent (+ GitOps `base/`, `overlays/<env>`), liệt kê tool MCP,
+   Jenkins (credential `<key>-gitlab`, job `<key>-mr-ci` / `-ci` / `-promote` đọc Jenkinsfile từ `main`), MR "Add CI
+   pipeline" (3 Jenkinsfile), sandbox. Bước lỗi có Retry. **Người merge MR "Add CI pipeline"** thì CI mới chạy.
+2. **Làm ticket**: chat `@role` trong thread của ticket (Jira mock) → agent chạy `bash` trong sandbox của nó, push
+   nhánh, mở MR → platform (watcher 30 s, không cần webhook) chạy `<key>-mr-ci` → status `jenkins-ci` trên MR →
+   REVIEWER duyệt hoặc trả về DEV → **người merge** trong GitLab.
+3. **Sau merge**: platform chạy `<key>-ci` (test → build → push registry → sửa version trong overlay các env
+   "deployed by CI") → ArgoCD rollout lên `pay-mvp`.
+4. **Release**: DEVOPS gọi `release(<env>)` → platform kiểm luật (thứ tự promote; env được bảo vệ cần TECH_LEAD/PO
+   bấm Approve) → `<key>-promote` FROM/TO/TAG → ArgoCD rollout.
+
+Dữ liệu chỉ có ở platform (Postgres): cấu hình dự án + token (dạng chữ thường), thành viên/agent/MCP, ticket Jira
+mock, chat + checkpoint agent, luật môi trường, các lần duyệt. Tiến độ setup chỉ nằm trong RAM (mất khi restart).
+
 ## 2. Việc đang chờ quyết định
 
 | # | Việc | Ai | Ghi chú |
 |---|---|---|---|
-| 0 | **MR !2 "Add CI pipeline" trên `shop/shop-demo`**: merge | maintainer | Đã có status `jenkins-ci` xanh. Merge xong platform chạy `shop-ci` (deploy dev). Gỡ luôn webhook cũ `.../project/shop-mr-ci` (Settings → Webhooks, cần Maintainer; nó vẫn gọi Jenkins nhưng không chạy gì) và API token Jenkins `shop-gitlab-webhook`. |
-| 4 | Agent làm quá phần được hỏi ("@ba hi" chạy cả chuỗi BA→PO→PM, sửa ticket) | anh | Đề xuất: chỉ làm đúng việc được hỏi; tự handoff chỉ DEV↔REVIEWER, TESTER→DEV. Chưa trả lời. |
-| 5 | Đăng nhập Keycloak thay cho nút chuyển vai trò | anh | Chưa trả lời. |
-| 6 | Deploy Jarvis lên server/cluster chung để người khác dùng | anh | Hiện chỉ chạy trên máy này; preview cần tên miền wildcard (`preview_domain`). |
-| 7 | Cho TESTER mở Preview (kiểm thử nhánh trước khi merge) | anh | Cần cấp vé cho agent + thêm origin vào Playwright MCP. |
+| 1 | **MR !2 "Add CI pipeline" trên `shop/shop-demo`**: merge | maintainer | Đã có status `jenkins-ci` xanh. Merge xong platform chạy `shop-ci` (deploy dev). Gỡ luôn webhook cũ `.../project/shop-mr-ci` (Settings → Webhooks, cần Maintainer; nó vẫn gọi Jenkins nhưng không chạy gì) và API token Jenkins `shop-gitlab-webhook`. |
+| 2 | Agent làm quá phần được hỏi ("@ba hi" chạy cả chuỗi BA→PO→PM, sửa ticket) | anh | Đề xuất: chỉ làm đúng việc được hỏi; tự handoff chỉ DEV↔REVIEWER, TESTER→DEV. Chưa trả lời. |
+| 3 | Đăng nhập Keycloak thay cho nút chuyển vai trò | anh | Chưa trả lời. |
+| 4 | Deploy Jarvis lên server/cluster chung để người khác dùng | anh | Hiện chỉ chạy trên máy này; preview cần tên miền wildcard (`preview_domain`). |
+| 5 | Cho TESTER mở Preview (kiểm thử nhánh trước khi merge) | anh | Cần cấp vé cho agent + thêm origin vào Playwright MCP. |
+| 6 | Chạy `infra/backup/backup-data.sh` lần đầu sau khi chuyển Postgres | anh | Nhánh `backup-data` còn là bản SQLite trước 2026-12-25; script đẩy lên GitHub. |
 
-Đã quyết, không làm nữa: 4 server môi trường (DEV/TEST/STAGING/PRODUCTION) **để `local` trên máy**, không đưa vào
-sandbox (2026-12-21). Các hướng đã bàn nếu làm sau: ops console dạng sandbox + RBAC theo namespace; pod app chạy
+Đã quyết: môi trường app chỉ qua Jenkins + ArgoCD (không còn server môi trường giả). Các hướng đã bàn nếu làm sau: ops console dạng sandbox + RBAC theo namespace; pod app chạy
 Kata bằng `runtimeClassName` trong Deployment. **Không** dùng `Sandbox` cho môi trường app: đã thử, controller không
 thay pod khi đổi image nên ArgoCD báo Synced mà vẫn chạy bản cũ.
 
@@ -83,7 +100,7 @@ kubectl --context kata-poc -n jarvis-ws patch sandbox ws-srv-u-nam --type merge 
 
 ## 4. Đã làm
 
-### 2026-12-25: SQLite → Postgres (chưa commit)
+### 2026-12-25: SQLite → Postgres (commit 9c8a587)
 
 - DB của platform và checkpoint LangGraph của agent giờ ở **Postgres** `infra/postgres` (container `jarvis-postgres`,
   `postgres:16-alpine`, chỉ mở `127.0.0.1:5433`, volume `jarvis-pgdata`, `restart: unless-stopped`; mật khẩu trong
@@ -98,7 +115,7 @@ kubectl --context kata-poc -n jarvis-ws patch sandbox ws-srv-u-nam --type merge 
 - Backup (`infra/backup/backup-data.sh`) lấy `pg_dump` (`data/platform.pgdump`) thay cho file SQLite.
   Khôi phục: `createdb` rỗng rồi `pg_restore -d <db> platform.pgdump`.
 
-### 2026-12-25: bỏ phụ thuộc máy/thư mục, gỡ Pay-Core (chưa commit)
+### 2026-12-25: bỏ phụ thuộc máy/thư mục, gỡ Pay-Core (commit 9c8a587)
 
 - Server cũ kiểu `local`/`ssh`/`docker` có chủ (một thành viên) tự chuyển thành sandbox Kata của người đó khi backend
   khởi động (`db._servers_to_sandboxes`, giữ id). 7 server SHOP đã chuyển; sandbox DEV đã thử: lên, clone shop-demo.
@@ -114,7 +131,7 @@ kubectl --context kata-poc -n jarvis-ws patch sandbox ws-srv-u-nam --type merge 
   `d578fe0` chỉ có ở workspace local cũ (bundle), DB trước khi xoá. Image `pay-refunds` vẫn còn trong registry.
   MR !8/!9/!10 của Pay-Core (git local) không còn chỗ để merge: nằm trong repo bare của file lưu trữ.
 
-### 2026-12-25: form tạo dự án sinh pipeline Jenkins, có màn tiến độ (chưa commit)
+### 2026-12-25: form tạo dự án sinh pipeline Jenkins, có màn tiến độ (commit 9c8a587)
 
 - Template Dev có thêm bước **Pipeline** (sau Tools): URL GitLab nhìn từ Jenkins, tên job test MR, image + lệnh test,
   Dockerfile; có CD thì thêm registry đẩy/kéo, cổng app, đường health. Bên dưới là xem trước các file sẽ sinh
@@ -166,7 +183,7 @@ kubectl --context kata-poc -n jarvis-ws patch sandbox ws-srv-u-nam --type merge 
   đang chạy trên máy: container `pay-gitops`, ApplicationSet `refunds` (app `refunds-*`), job Jenkins `pay-core-*`,
   4 sandbox `ws-srv-u-*` trong `kata-poc`. (Đã gỡ hết cùng ngày, xem mục trên.)
 
-### 2026-12-22: vòng agent chuyển sang LangGraph + deepagents (chưa commit)
+### 2026-12-22: vòng agent chuyển sang LangGraph + deepagents
 
 - `backend/app/services/agent_graph.py` (mới): mỗi lượt là một graph `create_agent` của LangChain trên LangGraph,
   model qua `ChatOpenAI` trỏ vào OpenRouter. Thay vòng `httpx` tự viết trong `agent_runner.py`; prompt, danh sách
@@ -224,7 +241,8 @@ Test backend: **38 passed** (`cd backend && .venv/bin/python -m pytest -q tests`
 - `kubectl port-forward` không vào được pod Kata; mọi lưu lượng đi qua sandbox-router (NodePort 30880, cần token).
 - Router: không nhận HEAD/OPTIONS, giải nén gzip mà vẫn để header `Content-Encoding`, bỏ header `Authorization` của
   app. Preview proxy đã xử lý hai cái đầu; cái thứ ba là giới hạn (cookie thì vẫn qua).
-- Node kata-poc có 4 GB; 4 VM đang dùng ~2.1 GB. Chưa có tự tạm dừng VM khi rảnh, chưa có chặn egress.
+- Node kata-poc có 4 GB, mỗi VM ~0,5 GB: SHOP có 7 sandbox, đừng bật hết cùng lúc. Chưa có tự tạm dừng VM khi
+  rảnh, chưa có chặn egress.
 - Backend chạy `--reload`: sửa `backend/app/db.py` là nó khởi động lại và chạy `init_db` ngay trên DB thật.
 - Postgres phải chạy trước backend và trước khi chạy test (`docker ps | grep jarvis-postgres`).
 - `*.localhost` chỉ mở được trên chính máy này.
@@ -262,9 +280,10 @@ Bí mật chỉ nằm trong các file `.env` (không có trong git): `backend/.e
 
 - `backend/data/backup-2026-12-21-before-rename/`: DB, 2 bare repo, 2 job Jenkins trước khi đổi tên.
 - `backend/data/platform.db.bak-2026-12-21-before-sandbox*`, `…-before-spec`, các bản 2026-12-19: DB trước từng bước.
-- Code: GitHub `jarvis_eap`, nhánh `main`.
+- Code: GitHub `jarvis_eap`, nhánh đang làm `project-templates`.
 - **Dữ liệu**: bản mã hoá gpg AES-256 ở nhánh **`backup-data`** của `jarvis_eap`; chỉ giữ bản mới nhất. Hai file:
-  - `jarvis-mvp-data-*.tar.gz.gpg`: `backend/data/` (DB, repo Pay-Core, workspace, ảnh), trừ `.venv`/`node_modules`;
+  - `jarvis-mvp-data-*.tar.gz.gpg`: `data/platform.pgdump` (`pg_dump` của Postgres, cả checkpoint agent) + phần còn
+    lại của `backend/data/` (ảnh, `preview.key`, `archive/`, các bản sao lưu SQLite cũ);
   - `jarvis-mvp-extras-*.tar.gz.gpg`: mọi file `.env` của repo.
   - GitLab, Jenkins, ArgoCD, Penpot và plugin **không** sao lưu: dựng lại trên máy mới.
   - Chạy lại (nên chạy sau mỗi buổi làm): `infra/backup/backup-data.sh`.
