@@ -197,8 +197,7 @@ DEV_TEMPLATE: dict[str, Any] = {
             "providers": [
                 {"id": "drawio", "label": "draw.io MCP", "type": "mcp", "fields": [
                     _f("url", "MCP URL", "url", default="http://127.0.0.1:3001/mcp"),
-                    _f("token", "Bearer token", "secret", required=False),
-                ], "mcp": {"name": "draw.io MCP", "category": "Design", "auth": "bearer", "roles": ["BA", "DEV"],
+                ], "mcp": {"name": "draw.io MCP", "category": "Design", "roles": ["BA", "DEV"],
                            "allowed_tools": ["create_diagram", "search_shapes", "get_drawio_reference"],
                            "description": "Make editable .drawio diagrams from Mermaid or draw.io XML"}},
             ],

@@ -6,7 +6,7 @@ listen on loopback only and restart by themselves (`restart: unless-stopped`). T
 
 | Container | Image | Port | Used by |
 |---|---|---|---|
-| `drawio-mcp` | `jgraph/drawio-mcp` | `127.0.0.1:3001/mcp` (Bearer token) | BA and DEV agents: make `.drawio` files |
+| `drawio-mcp` | `jgraph/drawio-mcp` | `127.0.0.1:3001/mcp` | BA and DEV agents: make `.drawio` files |
 | `drawio-web` | `jgraph/drawio` | `127.0.0.1:8095` | The Specification page: draw.io viewer and "Open a copy in draw.io" |
 
 Nothing is sent to diagrams.net: the viewer and editor come from `drawio-web`.
@@ -15,20 +15,21 @@ Nothing is sent to diagrams.net: the viewer and editor come from `drawio-web`.
 
 ```bash
 cd infra/drawio
-# once: a token for the draw.io MCP (kept in .env, mode 600, gitignored)
-[ -f .env ] || { umask 077; echo "DRAWIO_MCP_TOKEN=$(openssl rand -hex 24)" > .env; }
 docker compose up -d
 ```
 
+No token: the MCP listens on loopback only, keeps no data and writes no files (the platform writes the `.drawio`
+file itself), so a bearer token would protect nothing worth it. Until 2026-12-25 it had one (`DRAWIO_MCP_TOKEN` in
+`.env` here); a backup from before then may still carry that `.env`, which is no longer read.
+
 Before 2026-12-25 this folder was `infra/spec-mcp` and the containers were `spec-drawio-mcp` and `spec-drawio-web`
 (earlier still, started with `docker run`). Remove those first if they are still there: `docker rm -f
-spec-drawio-mcp spec-drawio-web` (they keep no data). A backup from before then has the token at
-`infra/spec-mcp/.env`: move it here.
+spec-drawio-mcp spec-drawio-web` (they keep no data).
 
 ## In a project
 
 A Dev project gets it when it is created: on the **Tools** step, *Editable diagrams* → *draw.io MCP*, URL
-`http://127.0.0.1:3001/mcp` and the token from `.env`. The BA and the DEV agents hold it (the **Agents** step shows
+`http://127.0.0.1:3001/mcp`. The BA and the DEV agents hold it (the **Agents** step shows
 it).
 
 The frontend loads the viewer from `NEXT_PUBLIC_DRAWIO_URL` (default `http://127.0.0.1:8095`).

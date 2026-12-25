@@ -33,7 +33,7 @@ In this order (each README has the commands):
    its token in `deploy/.env`.
 4. **sandbox**: minikube `kata-poc` with Kata, agent-sandbox, the router (token in `sandbox/.env` and
    `backend/.env`), the workspace image; connect `kata-poc` to the `pay-mvp` network.
-5. **mermaid**, **drawio** (token in `drawio/.env`), and **penpot** if the projects use it.
+5. **mermaid**, **drawio**, and **penpot** if the projects use it.
 6. The platform: `backend/.env` (model key, `DATABASE_URL`, `SANDBOX_ROUTER_TOKEN`), backend, Jira MCP, frontend:
    `README.md` at the top and `docs/HANDOVER.md`, section 3, which also has the order after every reboot.
 
@@ -48,8 +48,9 @@ Never in git (`.gitignore`), mode 600, copied encrypted by `backup/backup-data.s
 | `postgres/.env` | `POSTGRES_PASSWORD` |
 | `deploy/.env` | `ARGOCD_TOKEN` (account `jarvis`: may create applicationsets and repositories) |
 | `sandbox/.env` | `SANDBOX_ROUTER_TOKEN` (the same value is in `backend/.env`) |
-| `drawio/.env` | `DRAWIO_MCP_TOKEN` |
 | `penpot/.env` | `PENPOT_SECRET_KEY`, the bot account and its MCP key |
+
+How to generate or change each self-made one: `docs/HANDOVER.md`, section 7, "Secret tự sinh".
 
 Tokens kept elsewhere: the Jenkins `jarvis-agent` token lives in Jenkins (and in each project's settings once used);
 a GitLab setup token is used once at project creation and should be revoked after.

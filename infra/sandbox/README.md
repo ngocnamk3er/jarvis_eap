@@ -72,6 +72,7 @@ helm --kube-context kata-poc install kata-deploy kata-deploy-4.5.0.tgz -n kube-s
 kubectl --context kata-poc apply -f sandbox.yaml -f extensions.yaml
 
 # 4. router (token in .env, never commit it), namespace + NetworkPolicy
+[ -f .env ] || (umask 077; echo "SANDBOX_ROUTER_TOKEN=$(openssl rand -hex 32)" > .env)   # once
 set -a && . ./.env && set +a
 kubectl --context kata-poc -n agent-sandbox-system create secret generic sandbox-router-auth \
   --from-literal=auth-token="$SANDBOX_ROUTER_TOKEN"

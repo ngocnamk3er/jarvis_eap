@@ -26,8 +26,11 @@ Tools: `high_level_overview`, `execute_code` (JavaScript against the Penpot plug
 
 ## Accounts and secrets (`.env`, mode 600, not to be committed)
 
-- `PENPOT_SECRET_KEY`: random, generated at install.
-- `PENPOT_BOT_EMAIL` / `PENPOT_BOT_PASSWORD`: the "Jarvis Design Bot" account (random password).
+- `PENPOT_SECRET_KEY`: random, generated once before the first start:
+  `python3 -c 'import secrets; print(secrets.token_urlsafe(64))'`. Changing it later logs everyone out and probably
+  voids the bot's MCP key: avoid.
+- `PENPOT_BOT_EMAIL` / `PENPOT_BOT_PASSWORD`: the "Jarvis Design Bot" account (random password, `openssl rand -hex
+  16`; register the bot at http://localhost:9001 with it).
 - `PENPOT_BOT_MCP_KEY`: the bot's MCP key (Penpot access token of type `mcp`). It is also stored in the platform DB
   as the BA's "Penpot MCP" credential (Agent Studio → URL param `userToken`), shown masked.
 

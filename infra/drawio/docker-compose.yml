@@ -1,13 +1,11 @@
 # draw.io: the MCP the BA and DEV agents use to make .drawio files, and the viewer/editor of the Specification page.
-# Loopback only. The MCP's token comes from .env next to this file (DRAWIO_MCP_TOKEN). See README.md.
+# Loopback only, no token (the MCP keeps no data and writes no files). See README.md.
 name: drawio
 
 services:
   drawio-mcp:
     image: jgraph/drawio-mcp
     container_name: drawio-mcp
-    environment:
-      AUTH_TOKEN: ${DRAWIO_MCP_TOKEN:?run the one-time token step in README.md first}
     ports: ["127.0.0.1:3001:3001"]
     restart: unless-stopped
 

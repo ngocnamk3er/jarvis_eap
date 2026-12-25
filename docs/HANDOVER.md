@@ -161,7 +161,7 @@ xong (Jira MCP đã tách ra :8011 nên agent vẫn dùng được Jira).
   **Project** với template đã chọn (prop `initialTemplate` của `NewProjectWizard`). Máy này có dự án TODO nên không
   thấy màn này; ảnh chụp bằng Playwright trả `GET /api/projects` rỗng.
 - `infra/mermaid/` (container `mermaid-mcp`, :1122) và `infra/drawio/` (`drawio-mcp` :3001 + `drawio-web` :8095,
-  token trong `infra/drawio/.env`) thay cho `infra/spec-mcp/`. Cổng và URL trong form không đổi. Ghi chú Tech Lead
+  không token) thay cho `infra/spec-mcp/`. Cổng và URL trong form không đổi. Ghi chú Tech Lead
   duyệt spec + CODEOWNERS chuyển sang `README.md`.
 - HANDOVER mục 3 có thêm phần "Tạo dự án mới" (commit 70b3410).
 
@@ -407,7 +407,7 @@ Test backend: **38 passed** (`cd backend && .venv/bin/python -m pytest -q tests`
 | `infra/jenkins/`, `infra/gitlab/` | Jenkins (image + plugin MCP Server) và GitLab CE 17.5.2, dùng chung cho mọi dự án |
 
 Bí mật chỉ nằm trong các file `.env` (không có trong git): `backend/.env` (khoá LLM, token router
-`SANDBOX_ROUTER_TOKEN`), `infra/sandbox/.env` (cùng token, để tạo Secret của router), `infra/penpot/.env`, `infra/drawio/.env` (backup trước 2026-12-25: `infra/spec-mcp/.env`, chuyển sang đây), `infra/deploy/.env` (token ArgoCD của account `jarvis`), `infra/postgres/.env` (mật khẩu DB; `DATABASE_URL` trong
+`SANDBOX_ROUTER_TOKEN`), `infra/sandbox/.env` (cùng token, để tạo Secret của router), `infra/penpot/.env`, `infra/deploy/.env` (token ArgoCD của account `jarvis`), `infra/postgres/.env` (mật khẩu DB; `DATABASE_URL` trong
 `backend/.env` chứa nó). Token GitLab/Jenkins của dự án nằm trong DB, dạng chữ thường.
 
 ## 7. Sao lưu
@@ -422,6 +422,69 @@ Bí mật chỉ nằm trong các file `.env` (không có trong git): `backend/.e
   - Mật khẩu: `~/.config/jarvis-mvp/backup-passphrase` (mode 600). **Phải chép sang trình quản lý mật khẩu**, nếu
     không thì mất máy là mất luôn chìa để mở backup.
   - Khi clone code, dùng `git clone --single-branch -b <nhánh> …` để không tải nhánh backup.
+
+### Secret tự sinh: lệnh sinh (lần đầu) và đổi (khi đã chạy)
+
+Các secret dưới đây là chuỗi ngẫu nhiên tự đặt, không lấy từ dịch vụ nào. Lệnh nào cũng chỉ ghi vào file, không in
+giá trị ra màn hình; chạy ở thư mục gốc repo. Secret phải **lấy từ công cụ** (khoá LLM, token ArgoCD, token Jenkins
+`jarvis-agent`, setup token GitLab, MCP key của bot Penpot) xem `infra/README.md` và README của từng công cụ.
+draw.io MCP không còn token (bỏ 2026-12-25).
+
+| Secret | Ở đâu | Phải khớp với |
+|---|---|---|
+| `POSTGRES_PASSWORD` | `infra/postgres/.env` | mật khẩu trong `DATABASE_URL` của `backend/.env` |
+| `SANDBOX_ROUTER_TOKEN` | `infra/sandbox/.env` | `backend/.env` + Secret `sandbox-router-auth` trong cluster `kata-poc` |
+| `PENPOT_SECRET_KEY` | `infra/penpot/.env` | chỉ Penpot |
+| `PENPOT_BOT_PASSWORD` | `infra/penpot/.env` | mật khẩu tài khoản bot trong Penpot |
+| mật khẩu backup | `~/.config/jarvis-mvp/backup-passphrase` | trình quản lý mật khẩu (để mở backup) |
+| `preview.key` | `backend/data/preview.key` | backend tự sinh lần chạy đầu, không cần làm gì |
+
+**Postgres.** Lần đầu (volume chưa có):
+
+```bash
+(cd infra/postgres && umask 077 && echo "POSTGRES_PASSWORD=$(openssl rand -hex 24)" > .env)
+set -a; . infra/postgres/.env; set +a
+umask 077; echo "DATABASE_URL=postgresql://jarvis:$POSTGRES_PASSWORD@127.0.0.1:5433/jarvis" >> backend/.env   # nếu chưa có dòng này
+```
+
+Đổi khi DB đã có dữ liệu: biến môi trường chỉ có tác dụng lúc tạo volume, phải đổi trong Postgres:
+
+```bash
+(cd infra/postgres && umask 077 && echo "POSTGRES_PASSWORD=$(openssl rand -hex 24)" > .env)
+set -a; . infra/postgres/.env; set +a
+docker exec jarvis-postgres psql -U jarvis -d jarvis -qc "ALTER USER jarvis PASSWORD '$POSTGRES_PASSWORD'"
+sed -i "s|^DATABASE_URL=.*|DATABASE_URL=postgresql://jarvis:$POSTGRES_PASSWORD@127.0.0.1:5433/jarvis|" backend/.env
+# rồi khởi động lại backend (:8000) và Jira MCP (:8011)
+```
+
+**Router sandbox.** Lần đầu và khi đổi (giống nhau):
+
+```bash
+(cd infra/sandbox && umask 077 && echo "SANDBOX_ROUTER_TOKEN=$(openssl rand -hex 32)" > .env)
+set -a; . infra/sandbox/.env; set +a
+kubectl --context kata-poc -n agent-sandbox-system create secret generic sandbox-router-auth \
+  --from-literal=auth-token="$SANDBOX_ROUTER_TOKEN" --dry-run=client -o yaml | kubectl --context kata-poc apply -f -
+kubectl --context kata-poc -n agent-sandbox-system rollout restart deployment/sandbox-router-deployment
+sed -i "s|^SANDBOX_ROUTER_TOKEN=.*|SANDBOX_ROUTER_TOKEN=$SANDBOX_ROUTER_TOKEN|" backend/.env   # lần đầu: thêm dòng
+# rồi khởi động lại backend
+```
+
+**Penpot.** Chỉ sinh **trước** lần đầu `docker compose -p penpot up`:
+
+```bash
+cd infra/penpot && umask 077
+echo "PENPOT_SECRET_KEY=$(python3 -c 'import secrets; print(secrets.token_urlsafe(64))')" >> .env
+echo "PENPOT_BOT_PASSWORD=$(openssl rand -hex 16)" >> .env    # rồi đăng ký bot ở http://localhost:9001 bằng mật khẩu này
+```
+
+Đổi `PENPOT_SECRET_KEY` khi Penpot đã có dữ liệu thì mọi người bị đăng xuất và MCP key của bot nhiều khả năng mất
+hiệu lực (phải tạo lại và cập nhật ở My Agent & MCPs): tránh đổi. Đổi mật khẩu bot: đổi trong Penpot (đăng nhập
+bằng bot → Your account → Password) rồi sửa `.env` cho bridge.
+
+**Mật khẩu backup.** `infra/backup/backup-data.sh` tự sinh nếu chưa có
+(`python3 -c 'import secrets; print(secrets.token_urlsafe(32))'` vào `~/.config/jarvis-mvp/backup-passphrase`, mode
+600). Đổi mật khẩu thì các bản backup cũ chỉ mở được bằng mật khẩu cũ; vì nhánh `backup-data` chỉ giữ bản mới nhất,
+chạy lại script ngay sau khi đổi.
 
 ### Dựng lại trên máy khác (khung trống)
 
@@ -454,7 +517,7 @@ cd "$M/frontend" && npm ci
 # 4. tự dựng những gì cần: Jenkins (infra/jenkins/README.md: user jarvis-agent + token), GitLab
 #    (infra/gitlab/README.md), cluster pay-mvp + registry + ArgoCD (infra/deploy/README.md, "Re-creating from
 #    scratch"), Penpot (infra/penpot/README.md)
-#    Mermaid MCP; draw.io MCP + draw.io viewer (token draw.io nằm trong infra/drawio/.env ở bước 2)
+#    Mermaid MCP; draw.io MCP + draw.io viewer (không cần token)
 cd "$M/infra/mermaid" && docker compose up -d      # :1122 Mermaid
 cd "$M/infra/drawio" && docker compose up -d       # :3001 draw.io MCP, :8095 viewer
 #    Postgres: infra/postgres/.env đã có từ bước 2 (backend/.env có DATABASE_URL khớp); không có thì tạo như README.md
