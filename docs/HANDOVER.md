@@ -56,8 +56,8 @@ thay pod khi đổi image nên ArgoCD báo Synced mà vẫn chạy bản cũ.
 
 ## 3. Khởi động lại sau khi tắt máy, tạo dự án mới
 
-Theo thứ tự. Các container docker (Postgres `jarvis-postgres`, Jenkins, GitLab, Penpot, spec MCP/draw.io,
-`pay-registry`) tự chạy lại.
+Theo thứ tự. Các container docker (Postgres `jarvis-postgres`, Jenkins, GitLab, Penpot, `mermaid-mcp`,
+`drawio-mcp`, `drawio-web`, `pay-registry`) tự chạy lại.
 
 ```bash
 cd ~/workspace/jarvis-all/jarvis-platform-mvp
@@ -143,6 +143,17 @@ sandbox); bước lỗi có Retry. Không có token ArgoCD thì bước ArgoCD b
 xong (Jira MCP đã tách ra :8011 nên agent vẫn dùng được Jira).
 
 ## 4. Đã làm
+
+### 2026-12-25: màn đầu mới, Mermaid và draw.io mỗi cái một thư mục (commit 8c3e01a, 2e0f63e, 7d6cc54)
+
+- Chưa có dự án nào thì trang chủ là `frontend/src/components/EmptyPlatform.tsx`: nền chuyển màu + lưới, 2 thẻ
+  template (Development project, Product verification), dải luồng ticket → deploy. Bấm thẻ thì form mở ở bước
+  **Project** với template đã chọn (prop `initialTemplate` của `NewProjectWizard`). Máy này có dự án TODO nên không
+  thấy màn này; ảnh chụp bằng Playwright trả `GET /api/projects` rỗng.
+- `infra/mermaid/` (container `mermaid-mcp`, :1122) và `infra/drawio/` (`drawio-mcp` :3001 + `drawio-web` :8095,
+  token trong `infra/drawio/.env`) thay cho `infra/spec-mcp/`. Cổng và URL trong form không đổi. Ghi chú Tech Lead
+  duyệt spec + CODEOWNERS chuyển sang `README.md`.
+- HANDOVER mục 3 có thêm phần "Tạo dự án mới" (commit 70b3410).
 
 ### 2026-12-25: platform tự tạo repo GitLab + app mẫu, chạy thử TODO (commit 120f8d6)
 
@@ -276,7 +287,7 @@ xong (Jira MCP đã tách ra :8011 nên agent vẫn dùng được Jira).
 - Repo chỉ còn ở GitLab (`git_mode` gitlab) hoặc không có (`none`, dự án PV). Đã xoá: `LocalGit`, `app/git_http.py`
   (:8100), Platform CI (`ci_command`), nút Merge trong platform, repo trên đĩa `data/remotes`, pipeline Pay-Core
   (`infra/deploy/{git-server,gitops,argocd,jenkins}`, `pay-gitops`), `infra/gitlab-jenkins/`.
-- DB mới **không tự tạo dự án nào**: màn đầu có nút "+ New project". Dữ liệu demo Pay-Core chỉ còn trong
+- DB mới **không tự tạo dự án nào**: màn đầu có nút "+ New project" (sau đó thay bằng màn `EmptyPlatform`, xem trên). Dữ liệu demo Pay-Core chỉ còn trong
   `backend/tests/demo_seed.py` cho test.
 - Script chung của Jenkins chuyển sang `infra/ci-tools/` (sau đó, cũng 2026-12-25, bị thay bằng pipeline sinh tự động
   và xoá).
