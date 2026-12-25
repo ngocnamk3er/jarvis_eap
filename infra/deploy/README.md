@@ -1,6 +1,6 @@
 # Deploy cluster: minikube `pay-mvp` + registry + ArgoCD
 
-Where the projects' environments run. Each project brings its own pipeline (see `infra/shop/` for one): code and
+Where the projects' environments run. Each project brings its own pipeline: code and
 GitOps repository in GitLab, Jenkins jobs that test, build and bump versions (generated with the project:
 `backend/app/services/pipeline.py`), an ArgoCD
 ApplicationSet that turns each `overlays/<env>` of the GitOps repository into an app. The environments are data: people
@@ -73,6 +73,61 @@ kubectl --context pay-mvp -n argocd patch svc argocd-server -p \
 kubectl --context pay-mvp -n argocd rollout restart deploy argocd-server statefulset argocd-application-controller
 ```
 
-Then set up each project's GitLab repositories and ApplicationSet (for SHOP: `infra/shop/setup-gitlab.sh`); the
-platform makes its Jenkins jobs when the project is created.
+## Per project, before "+ New project"
+
+The platform makes the Jenkins jobs, the pipeline merge request and the GitOps base and overlays when the project is
+created. Made by hand beforehand, once per project (`<key>` is the project key in lower case, `<group>` its GitLab
+group):
+
+1. In GitLab: the code repository and an empty GitOps repository (`main` protected), and a project or group access
+   token with role Developer (scopes `api`, `read_repository`, `write_repository`). The token goes on the form.
+2. ArgoCD reads the GitOps repository with that token (the cluster reaches GitLab at `192.168.77.1:8929`):
+
+```bash
+kubectl --context pay-mvp -n argocd apply -f - <<EOF
+apiVersion: v1
+kind: Secret
+metadata:
+  name: repo-<key>-deploy
+  namespace: argocd
+  labels: {argocd.argoproj.io/secret-type: repository}
+stringData:
+  type: git
+  url: http://192.168.77.1:8929/<group>/<key>-deploy.git
+  username: oauth2
+  password: "<Developer token>"
+EOF
+```
+
+3. An ApplicationSet that makes app `<key>-<env>` in namespace `<key>-<env>` for each `overlays/<env>` directory:
+
+```yaml
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata: {name: <key>, namespace: argocd}
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  generators:
+    - git:
+        repoURL: http://192.168.77.1:8929/<group>/<key>-deploy.git
+        revision: main
+        directories: [{path: overlays/*}]
+        requeueAfterSeconds: 15
+  template:
+    metadata:
+      name: '<key>-{{.path.basename}}'
+      finalizers: [resources-finalizer.argocd.argoproj.io]
+    spec:
+      project: default
+      source:
+        repoURL: http://192.168.77.1:8929/<group>/<key>-deploy.git
+        targetRevision: main
+        path: '{{.path.path}}'
+      destination: {server: https://kubernetes.default.svc, namespace: '<key>-{{.path.basename}}'}
+      syncPolicy:
+        automated: {prune: true, selfHeal: true}
+        syncOptions: [CreateNamespace=true]
+```
+
 Jenkins must run as uid 1000: the jobs run tools in `docker run` containers with that uid.
