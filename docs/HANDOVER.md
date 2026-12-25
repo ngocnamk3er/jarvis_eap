@@ -6,12 +6,15 @@ Cập nhật: **2026-12-25**. Đọc mục 1–3 là đủ để làm tiếp; c�
 
 - **Là gì:** prototype nền tảng agent theo vai trò (PO, PM, BA, DEV, REVIEWER, TESTER, DEVOPS + Tech Lead là người).
   Backend FastAPI (:8000) + Postgres (`jarvis-postgres`, 127.0.0.1:5433), frontend Next.js (:3000). Agent chỉ có một
-  tool `bash`; MCP chỉ dùng cho dịch vụ bên ngoài (Jira mock, Playwright, Penpot, Mermaid, draw.io, Jenkins). Merge luôn do người làm.
-- **Dự án trên máy này:** không có (DB rỗng từ 2026-12-25; SHOP và Pay-Core đã gỡ hẳn, không giữ lưu trữ). Dự án
-  mới tạo bằng "+ New project": code + GitOps trong GitLab local, Jenkins (pipeline sinh tự động), ArgoCD lên cluster
-  minikube `pay-mvp` (tên cluster cũ, dùng chung). Môi trường là dữ liệu, thêm/bớt trên UI.
-- **Workspace của từng agent** là **microVM Kata** trên cluster minikube `kata-poc` (agent-sandbox), tạo khi dùng
-  lần đầu, clone code từ GitLab, xem web app trong VM bằng **Preview**.
+  tool `bash`; MCP chỉ dùng cho dịch vụ bên ngoài (Jira mock — process riêng :8011, Playwright, Penpot, Mermaid,
+  draw.io, Jenkins). Merge luôn do người làm.
+- **Dự án trên máy này:** chỉ có **Todo List** (`TODO`), dự án chạy thử 2026-12-25 (mục 4): group `todo` trên
+  GitLab local (`todo/todo`, `todo/todo-deploy`), job `todo-*`, ApplicationSet `todo`, dev chạy app todo ở
+  `http://192.168.77.2:30100`. SHOP và Pay-Core đã gỡ hẳn. Dự án mới tạo bằng "+ New project": platform có thể tự
+  tạo repo GitLab (kèm app mẫu), job Jenkins, MR pipeline, ApplicationSet ArgoCD trên cluster minikube `pay-mvp` (tên
+  cluster cũ, dùng chung). Môi trường là dữ liệu, thêm/bớt trên UI.
+- **Workspace của từng agent** là **microVM Kata** trên cluster minikube `kata-poc` (agent-sandbox), tạo ngay khi
+  tạo dự án (mỗi agent một VM), clone code từ GitLab, xem web app trong VM bằng **Preview**.
 - **Code:** `~/workspace/jarvis-all/jarvis-platform-mvp`, git, remote `origin` =
   `git@github.com:ngocnamk3er/jarvis_eap.git` (private). Không có trong git: mọi `.env`, `backend/data/`, video demo.
 - Mở **http://localhost:3000** → chọn vai trò ở thanh trên cùng (không có đăng nhập).
@@ -44,7 +47,8 @@ mock, chat + checkpoint agent, luật môi trường, các lần duyệt. Tiến
 | 3 | Đăng nhập Keycloak thay cho nút chuyển vai trò | anh | Chưa trả lời. |
 | 4 | Deploy Jarvis lên server/cluster chung để người khác dùng | anh | Hiện chỉ chạy trên máy này; preview cần tên miền wildcard (`preview_domain`). |
 | 5 | Cho TESTER mở Preview (kiểm thử nhánh trước khi merge) | anh | Cần cấp vé cho agent + thêm origin vào Playwright MCP. |
-| 6 | Chạy `infra/backup/backup-data.sh` lần đầu sau khi chuyển Postgres | anh | Nhánh `backup-data` còn là bản SQLite trước 2026-12-25 (bản cuối có SHOP + Pay-Core); chạy lại sẽ thay bằng DB rỗng. Script đẩy lên GitHub. |
+| 6 | Chạy `infra/backup/backup-data.sh` lần đầu sau khi chuyển Postgres | anh | Nhánh `backup-data` còn là bản SQLite trước 2026-12-25 (bản cuối có SHOP + Pay-Core); chạy lại sẽ thay bằng DB hiện tại (chỉ có TODO). Script đẩy lên GitHub. |
+| 7 | Penpot cho dự án mới | anh | Bridge (`infra/penpot/bridge`) đang tắt và `target.json` vẫn trỏ file thiết kế thời Pay-Core: dự án chọn Penpot cần một file của nó và bridge mở file đó. Dự án TODO không dùng Penpot. |
 
 Đã quyết: môi trường app chỉ qua Jenkins + ArgoCD (không còn server môi trường giả). Các hướng đã bàn nếu làm sau: ops console dạng sandbox + RBAC theo namespace; pod app chạy
 Kata bằng `runtimeClassName` trong Deployment. **Không** dùng `Sandbox` cho môi trường app: đã thử, controller không
@@ -80,6 +84,7 @@ Kiểm tra nhanh:
 ```bash
 docker exec jarvis-postgres pg_isready -U jarvis               # accepting connections
 curl -s localhost:8000/api/health
+curl -s localhost:8011/health                                   # Jira MCP giả lập (agent mất Jira nếu nó tắt)
 kubectl --context kata-poc -n jarvis-ws get sandbox            # sandbox tạo khi agent dùng lần đầu
 kubectl --context pay-mvp -n argocd get applications           # <key>-<env> Synced (khi đã có dự án)
 curl -s -X POST localhost:8000/api/servers/<server id>/exec -H 'content-type: application/json' \
@@ -96,13 +101,14 @@ Nếu sandbox không READY (thường do quên remount `/dev/shm` trước khi p
 nó. Ổ dữ liệu được giữ.
 
 ```bash
-kubectl --context kata-poc -n jarvis-ws patch sandbox ws-srv-u-nam --type merge -p '{"spec":{"operatingMode":"Suspended"}}'
-kubectl --context kata-poc -n jarvis-ws patch sandbox ws-srv-u-nam --type merge -p '{"spec":{"operatingMode":"Running"}}'
+kubectl --context kata-poc -n jarvis-ws get sandbox                 # tên dạng ws-srv-<id>, vd ws-srv-836b8e520b (DEV của TODO)
+kubectl --context kata-poc -n jarvis-ws patch sandbox <tên> --type merge -p '{"spec":{"operatingMode":"Suspended"}}'
+kubectl --context kata-poc -n jarvis-ws patch sandbox <tên> --type merge -p '{"spec":{"operatingMode":"Running"}}'
 ```
 
 ## 4. Đã làm
 
-### 2026-12-25: platform tự tạo repo GitLab + app mẫu
+### 2026-12-25: platform tự tạo repo GitLab + app mẫu, chạy thử TODO (commit 120f8d6)
 
 - Version control có thêm lựa chọn **"GitLab: create new repositories"**: GitLab URL, group cha (để trống = group
   gốc `<key>`), **setup token** của Owner/Maintainer group cha (scope `api`, dùng một lần, **không lưu**). Khi bấm
@@ -135,7 +141,7 @@ kubectl --context kata-poc -n jarvis-ws patch sandbox ws-srv-u-nam --type merge 
   `/mcp/jira`; khi khởi động nó tự chuyển URL Jira MCP cũ của agent sang server mới (`db._point_jira_mcps`).
   Phải chạy process này cùng backend (mục 3).
 
-### 2026-12-25: platform tự tạo ApplicationSet
+### 2026-12-25: platform tự tạo ApplicationSet (commit 120f8d6)
 
 - Form CD có thêm **ArgoCD API token** (không bắt buộc) và **GitLab URL seen from ArgoCD** (máy này:
   `http://192.168.77.1:8929`). Có token thì bước setup mới **"ArgoCD: repository and ApplicationSet"** (Retry được)
@@ -145,7 +151,7 @@ kubectl --context kata-poc -n jarvis-ws patch sandbox ws-srv-u-nam --type merge 
 - ArgoCD trên `pay-mvp`: thêm account `jarvis` (chỉ có apiKey) + role `jarvis-platform` (applicationsets trong
   project `default`, repositories). Token ở `infra/deploy/.env` (`ARGOCD_TOKEN`). Cách làm lại:
   `infra/deploy/README.md`, mục "Once: an ArgoCD account for the platform".
-- Đã thử với ArgoCD thật (tạo, cập nhật, xoá một ApplicationSet tạm); chưa chạy trọn với một dự án GitLab thật.
+- Đã thử với ArgoCD thật (tạo, cập nhật, xoá một ApplicationSet tạm), rồi chạy trọn với dự án TODO.
   ArgoCD thử kết nối repo khi đăng ký: token hoặc URL sai thì bước báo lỗi ngay ("authentication required").
 - Token ArgoCD giữ giống token MCP (`project_tools.headers_json`, che khi liệt kê); đổi được qua API credentials
   của tool rồi Retry bước ArgoCD.
@@ -300,7 +306,12 @@ Test backend: **38 passed** (`cd backend && .venv/bin/python -m pytest -q tests`
   app. Preview proxy đã xử lý hai cái đầu; cái thứ ba là giới hạn (cookie thì vẫn qua).
 - Node kata-poc có 4 GB, mỗi VM ~0,5 GB: một dự án Dev có ~7 sandbox, đừng bật hết cùng lúc. Chưa có tự tạm dừng VM khi
   rảnh, chưa có chặn egress.
-- Backend chạy `--reload`: sửa `backend/app/db.py` là nó khởi động lại và chạy `init_db` ngay trên DB thật.
+- Backend chạy `--reload`: sửa `backend/app/db.py` là nó khởi động lại và chạy `init_db` ngay trên DB thật. Sửa
+  file backend **khi agent đang chạy**: uvicorn đóng cổng 8000 ngay nhưng đợi lượt agent xong mới lên lại (có thể
+  ~10 phút), trong lúc đó UI không gọi được API. Jira MCP đã tách ra :8011 nên agent không còn mất Jira vì chuyện này.
+- GitLab 17.5.2: `GET /merge_requests/<iid>/diffs` có `per_page` trả 500 (lỗi của GitLab); platform tự chuyển sang
+  `/changes`.
+- Trang Deployments coi môi trường là "up" khi health path của form trả 200 + JSON (có `status` thì phải là `ok`).
 - Postgres phải chạy trước backend và trước khi chạy test (`docker ps | grep jarvis-postgres`).
 - `*.localhost` chỉ mở được trên chính máy này.
 - Agent-sandbox: với sandbox được *claim* thì xoá SandboxClaim, không xoá Sandbox (ở MVP không dùng claim).
@@ -385,11 +396,15 @@ cd "$M/infra/spec-mcp" && docker compose up -d     # :1122 Mermaid, :3001 draw.i
 cd "$M/infra/postgres" && docker compose up -d     # 127.0.0.1:5433; backend tự tạo bảng khi chạy
 
 # 5. chạy: mục 3 ở trên (backend, frontend, ...); dự án mới tạo bằng "+ New project"
-#    (làm tay trước cho mỗi dự án: repo GitLab + token, secret + ApplicationSet ArgoCD — infra/deploy/README.md)
+#    (cần: setup token Owner/Maintainer GitLab nếu để platform tạo repo; token ArgoCD ở infra/deploy/.env — tạo lại
+#     account jarvis theo infra/deploy/README.md nếu dựng ArgoCD mới; không có thì làm tay theo README đó)
 ```
 
 Nhánh `backup-data` giữ bản backup mới nhất: `data/platform.pgdump` (`pg_restore` vào DB rỗng) nếu cần lấy lại dữ liệu.
 
 ## 8. Dọn dẹp
 
-Đã làm 2026-12-25 (mục 4, "Dọn hết dữ liệu dựng sẵn"). Còn group `shop` (repo `shop-demo`, `shop-deploy`) trên GitLab local: xoá cần token admin.
+Đã làm 2026-12-25 (mục 4, "Dọn hết dữ liệu dựng sẵn"). Còn group `shop` (repo `shop-demo`, `shop-deploy`) trên
+GitLab local: xoá cần token admin. Gỡ dự án TODO (nếu không giữ): group `todo` trên GitLab, job + credential
+`todo-*` trong Jenkins, ApplicationSet `todo` (+ secret repo) và namespace `todo-*` trên `pay-mvp`, 2 sandbox
+`ws-srv-836b8e520b`/`ws-srv-ea64fdfbac` (+ PVC) trên `kata-poc`, image `todo-app` trong registry, dòng DB + checkpoint.
