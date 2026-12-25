@@ -7,7 +7,7 @@ and sandboxes itself when the project is created.
 
 | Folder | What | Where it runs | Restarts by itself |
 |---|---|---|---|
-| [postgres](postgres/docker-compose.yml) | The platform's database and the agents' checkpoints (`jarvis-postgres`) | `127.0.0.1:5433` | yes |
+| [postgres](postgres/README.md) | The platform's database and the agents' checkpoints (`jarvis-postgres`) | `127.0.0.1:5433` | yes |
 | [gitlab](gitlab/README.md) | GitLab CE 17.5.2: code and GitOps repositories | `localhost:8929` (SSH 2224) | yes |
 | [jenkins](jenkins/README.md) | Jenkins + MCP Server plugin: MR CI, CI, release jobs | `localhost:8080` | yes |
 | [deploy](deploy/README.md) | minikube `pay-mvp` with ArgoCD, and the image registry `pay-registry` | ArgoCD `https://192.168.77.2:30443`, registry push `127.0.0.1:5001` | registry yes; cluster `minikube start` |

@@ -32,7 +32,7 @@ cd jarvis-platform-mvp/infra/postgres
 docker compose up -d
 # backend/.env: DATABASE_URL=postgresql://jarvis:<that password>@127.0.0.1:5433/jarvis
 ```
-The backend creates its tables on start. Tests use their own database `jarvis_test` on the same server.
+The backend creates its tables on start. Tests use their own database `jarvis_test` on the same server. More (backup, restore, looking inside): [infra/postgres/README.md](infra/postgres/README.md).
 
 ### 1. Backend (FastAPI — port 8000)
 ```bash
