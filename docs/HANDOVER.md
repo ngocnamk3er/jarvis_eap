@@ -268,6 +268,8 @@ xong (Jira MCP đã tách ra :8011 nên agent vẫn dùng được Jira).
   số tool được dùng). Chọn Jira Cloud thì agent chưa có Jira MCP: form cảnh báo, chưa sửa.
 - Mermaid/draw.io có `infra/spec-mcp/docker-compose.yml` (trước đây là 3 lệnh `docker run`; trên máy cũ 3 container
   vẫn là bản `docker run`, cùng tên, nên `docker rm -f` chúng trước khi `compose up`).
+  Sau đó (cùng ngày) tách thành `infra/mermaid/` (container `mermaid-mcp`) và `infra/drawio/` (`drawio-mcp`,
+  `drawio-web`); cổng giữ nguyên :1122, :3001, :8095.
 
 ### 2026-12-25: bỏ hẳn git local (Platform git)
 
@@ -376,10 +378,10 @@ Test backend: **38 passed** (`cd backend && .venv/bin/python -m pytest -q tests`
 | `frontend/src/components/` | các màn hình (ServersView, CodeView, SpecView, WorkspaceView…) |
 | `infra/sandbox/` | Kata, router, namespace, image workspace — **README có toàn bộ bước cài** |
 | `infra/deploy/` | dựng cluster deploy + registry + ArgoCD (chung, không gắn dự án nào) |
-| `infra/penpot/`, `infra/mermaid/`, `infra/spec-mcp/` | Penpot + bridge, Mermaid MCP, draw.io MCP + viewer |
+| `infra/penpot/`, `infra/mermaid/`, `infra/drawio/` | Penpot + bridge, Mermaid MCP, draw.io MCP + viewer |
 
 Bí mật chỉ nằm trong các file `.env` (không có trong git): `backend/.env` (khoá LLM, token router
-`SANDBOX_ROUTER_TOKEN`), `infra/sandbox/.env` (cùng token, để tạo Secret của router), `infra/penpot/.env`, `infra/spec-mcp/.env`, `infra/deploy/.env` (token ArgoCD của account `jarvis`), `infra/postgres/.env` (mật khẩu DB; `DATABASE_URL` trong
+`SANDBOX_ROUTER_TOKEN`), `infra/sandbox/.env` (cùng token, để tạo Secret của router), `infra/penpot/.env`, `infra/drawio/.env` (backup trước 2026-12-25: `infra/spec-mcp/.env`, chuyển sang đây), `infra/deploy/.env` (token ArgoCD của account `jarvis`), `infra/postgres/.env` (mật khẩu DB; `DATABASE_URL` trong
 `backend/.env` chứa nó). Token GitLab/Jenkins của dự án nằm trong DB, dạng chữ thường.
 
 ## 7. Sao lưu
@@ -426,9 +428,9 @@ cd "$M/frontend" && npm ci
 # 4. tự dựng những gì cần: Jenkins (~/workspace/jarvis/jenkins, mạng docker citools), GitLab
 #    (~/workspace/jarvis/gitlab), cluster pay-mvp + registry + ArgoCD (infra/deploy/README.md, "Re-creating from
 #    scratch"), Penpot (infra/penpot/README.md)
-#    Mermaid MCP; draw.io MCP + draw.io viewer (token draw.io nằm trong infra/spec-mcp/.env ở bước 2)
+#    Mermaid MCP; draw.io MCP + draw.io viewer (token draw.io nằm trong infra/drawio/.env ở bước 2)
 cd "$M/infra/mermaid" && docker compose up -d      # :1122 Mermaid
-cd "$M/infra/spec-mcp" && docker compose up -d     # :3001 draw.io MCP, :8095 viewer
+cd "$M/infra/drawio" && docker compose up -d       # :3001 draw.io MCP, :8095 viewer
 #    Postgres: infra/postgres/.env đã có từ bước 2 (backend/.env có DATABASE_URL khớp); không có thì tạo như README.md
 cd "$M/infra/postgres" && docker compose up -d     # 127.0.0.1:5433; backend tự tạo bảng khi chạy
 

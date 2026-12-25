@@ -4,7 +4,7 @@ One container, `mermaid-mcp` (image `susuperli/mcp-mermaid`), on `127.0.0.1:1122
 it to render a ```mermaid block from `docs/spec/` and check it before committing. It renders inside the container:
 nothing is sent to mermaid.ink. No token, no data; it restarts by itself (`restart: unless-stopped`).
 
-The draw.io MCP and the draw.io viewer are separate: [../spec-mcp/README.md](../spec-mcp/README.md).
+The draw.io MCP and the draw.io viewer are separate: [../drawio/README.md](../drawio/README.md).
 
 ## Start
 

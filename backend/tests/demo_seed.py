@@ -245,14 +245,14 @@ def _add_tech_lead(conn: Conn) -> None:
 
 
 def _add_spec_tools(conn: Conn) -> None:
-    """Demo BA + DEV: the Mermaid (infra/mermaid) and draw.io (infra/spec-mcp) MCPs for diagrams in docs/spec."""
+    """Demo BA + DEV: the Mermaid (infra/mermaid) and draw.io (infra/drawio) MCPs for diagrams in docs/spec."""
     token = ""  # draw.io MCP's bearer token: set through Agent Studio on a real install
     presets = [
         ("Mermaid MCP", MERMAID_MCP_URL, {}, ["generate_mermaid_diagram"],
-         "Render a Mermaid diagram to an image to check it (self-hosted mcp-mermaid, infra/spec-mcp)"),
+         "Render a Mermaid diagram to an image to check it (self-hosted mcp-mermaid, infra/mermaid)"),
         ("draw.io MCP", DRAWIO_MCP_URL, {"Authorization": f"Bearer {token}"} if token else {},
          ["create_diagram", "search_shapes", "get_drawio_reference"],
-         "Make editable .drawio diagrams from Mermaid or draw.io XML (self-hosted jgraph/drawio-mcp, infra/spec-mcp)"),
+         "Make editable .drawio diagrams from Mermaid or draw.io XML (self-hosted jgraph/drawio-mcp, infra/drawio)"),
     ]
     for member in ("mem_ba", "mem_dev"):
         if not conn.execute("SELECT 1 FROM members WHERE id = ?", (member,)).fetchone():

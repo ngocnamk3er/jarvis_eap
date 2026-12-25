@@ -7,7 +7,7 @@ import { Code2, ExternalLink, FileText, GitBranch, Loader2, Network, RefreshCw }
 import { api, type Member, type MergeRequest, type Project, type SpecTree } from "@/lib/api";
 import { SpecApproval } from "@/components/SpecApproval";
 
-/** Self-hosted draw.io (docker spec-drawio-web): the viewer script and the editor come from here, never from diagrams.net. */
+/** Self-hosted draw.io (docker drawio-web, infra/drawio): the viewer script and the editor come from here, never from diagrams.net. */
 const DRAWIO_URL = process.env.NEXT_PUBLIC_DRAWIO_URL || "http://127.0.0.1:8095";
 const README = "README.md";
 
@@ -93,7 +93,7 @@ function loadViewer(): Promise<void> {
     s.onload = () => resolve();
     s.onerror = () => {
       viewerLoad = null;
-      reject(new Error(`The draw.io viewer did not load from ${DRAWIO_URL}. Is the spec-drawio-web container running?`));
+      reject(new Error(`The draw.io viewer did not load from ${DRAWIO_URL}. Is the drawio-web container running (infra/drawio)?`));
     };
     document.head.appendChild(s);
   });
