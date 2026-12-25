@@ -19,7 +19,9 @@ Cập nhật: **2026-12-25**. Đọc mục 1–3 là đủ để làm tiếp; c�
 ### Luồng hiện tại
 
 1. **Tạo dự án** (form "+ New project"): Template → Project → Tools → **Pipeline** → Agents → Review → Create. Form
-   chuyển sang màn tiến độ: project + thành viên + agent (+ GitOps `base/`, `overlays/<env>`), liệt kê tool MCP,
+   chuyển sang màn tiến độ: (nếu chọn "GitLab: create new repositories") group + 2 repo + app mẫu + token Developer,
+   project + thành viên + agent (+ GitOps `base/`, `overlays/<env>`), ArgoCD (đăng ký repo
+   GitOps + tạo ApplicationSet `<key>` qua API, nếu form có ArgoCD API token), liệt kê tool MCP,
    Jenkins (credential `<key>-gitlab`, job `<key>-mr-ci` / `-ci` / `-promote` đọc Jenkinsfile từ `main`), MR "Add CI
    pipeline" (3 Jenkinsfile), sandbox. Bước lỗi có Retry. **Người merge MR "Add CI pipeline"** thì CI mới chạy.
 2. **Làm ticket**: chat `@role` trong thread của ticket (Jira mock) → agent chạy `bash` trong sandbox của nó, push
@@ -37,7 +39,7 @@ mock, chat + checkpoint agent, luật môi trường, các lần duyệt. Tiến
 
 | # | Việc | Ai | Ghi chú |
 |---|---|---|---|
-| 1 | Tạo dự án thật đầu tiên bằng "+ New project" | anh | Làm tay trước: repo GitLab + token, secret + ApplicationSet ArgoCD (`infra/deploy/README.md`). Luồng pipeline mới mới chạy thử trên SHOPX/SHOP (đã gỡ), job promote chưa chạy lần nào. |
+| 1 | Dự án TODO (chạy thử 2026-12-25) đang để lại: giữ làm mẫu hay gỡ | anh | Đã chạy trọn form → repo mới → CI → ArgoCD → agent DEV viết app → review → merge → dev (mục 4). Chưa thử: release test/staging/production qua `todo-promote`, TESTER, dự án PV. |
 | 2 | Agent làm quá phần được hỏi ("@ba hi" chạy cả chuỗi BA→PO→PM, sửa ticket) | anh | Đề xuất: chỉ làm đúng việc được hỏi; tự handoff chỉ DEV↔REVIEWER, TESTER→DEV. Chưa trả lời. |
 | 3 | Đăng nhập Keycloak thay cho nút chuyển vai trò | anh | Chưa trả lời. |
 | 4 | Deploy Jarvis lên server/cluster chung để người khác dùng | anh | Hiện chỉ chạy trên máy này; preview cần tên miền wildcard (`preview_domain`). |
@@ -66,6 +68,7 @@ docker inspect kata-poc --format '{{json .NetworkSettings.Networks}}' | grep -q 
 
 # 2. các process (mỗi lệnh một terminal, hoặc chạy nền)
 (cd backend && .venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload --reload-dir app)
+(cd backend && .venv/bin/uvicorn app.jira_mcp_server:app --host 127.0.0.1 --port 8011)   # Jira MCP giả lập cho agent
 (cd frontend && npm run dev)
 (cd backend && .venv/bin/uvicorn app.preview:app --host 127.0.0.1 --port 8102)
 (cd infra/penpot/bridge && set -a && . ../.env && set +a && node bridge.mjs)
@@ -98,6 +101,54 @@ kubectl --context kata-poc -n jarvis-ws patch sandbox ws-srv-u-nam --type merge 
 ```
 
 ## 4. Đã làm
+
+### 2026-12-25: platform tự tạo repo GitLab + app mẫu
+
+- Version control có thêm lựa chọn **"GitLab: create new repositories"**: GitLab URL, group cha (để trống = group
+  gốc `<key>`), **setup token** của Owner/Maintainer group cha (scope `api`, dùng một lần, **không lưu**). Khi bấm
+  Create, trước khi ghi gì vào DB, platform tạo group `<cha>/<key>`, repo `<key>` (commit đầu là app mẫu) và
+  `<key>-deploy` (README), bảo vệ `main` (code: không ai push, Maintainer merge; GitOps: Developer push), tạo group
+  access token Developer `jarvis-<key>` (364 ngày) và dự án giữ token này như khi làm tay. Ô "GitOps repository"
+  không còn hỏi (tự điền). Chạy lại thì dùng lại cái đã có, `main` có rồi thì để nguyên. Màn tiến độ có bước đầu
+  "GitLab: group, repositories and starter app".
+- App mẫu (`backend/app/services/starter.py`): Python thuần, `GET /` và health path của form trả env + version
+  (`APP_ENV`, `APP_VERSION` do overlay đặt), 2 test pytest, `Dockerfile` — khớp pipeline sinh ra nên merge MR
+  "Add CI pipeline" xong là CI build + deploy được dev ngay.
+- Code: `backend/app/services/repo_setup.py`; "Check" trên form thử setup token (quyền Maintainer/Owner trên group
+  cha, group đã có thì báo "reuses"). Test bằng GitLab giả lập.
+- **Đã chạy thử trọn với dự án thật "Todo List" (key `TODO`)**: form (repo mới, Jenkins, ArgoCD) → 8 bước setup xanh
+  ngay lần đầu → merge MR !1 "Add CI pipeline" → `todo-ci` #1 deploy app mẫu lên dev → ticket TODO-1, agent DEV
+  viết app todo (stdlib, 17 test) và mở MR !2 → `todo-mr-ci` xanh → REVIEWER yêu cầu Tech Lead duyệt spec → duyệt
+  trên UI → merge → `todo-ci` #2 → dev chạy `405a630` ở `http://192.168.77.2:30100`. Dự án TODO **vẫn để lại**
+  (group `todo` trên GitLab, job `todo-*`, ApplicationSet `todo`, 2 sandbox). Setup token là PAT tạm của root, đã
+  thu hồi sau khi chạy.
+- Sửa trong lúc chạy thử: (1) GitLab 17.5.2 trả 500 cho `/merge_requests/<iid>/diffs?per_page=…` (NoMethodError):
+  `code_host._diff_files` chuyển sang `/changes` khi gặp 500 (trước đó trang Code & Reviews và REVIEWER không đọc
+  được diff); (2) Deployments báo "down" với app không có `"status"` trong health: giờ chỉ cần 200 + JSON (có
+  `status` thì phải là `ok`), và đọc health path của form thay cho `/health` cứng; app mẫu trả thêm
+  `"status": "ok"`; (3) banner setup tự bỏ dòng "Merge MR !1" khi watcher thấy pipeline đã vào `main`.
+- Còn thấy: agent DEV chạm giới hạn 24 lượt gọi tool (vẫn xong việc); app agent viết chỉ thêm việc bằng nút Add
+  (Enter không được); backend `--reload` khởi động lại khi sửa code lúc agent đang chạy làm Jira MCP (khi đó chạy
+  trong backend) lỗi suốt lượt chạy của DEV.
+- Vì vậy **Jira MCP giả lập tách ra process riêng** `app/jira_mcp_server.py` (`127.0.0.1:8011`, setting
+  `JIRA_MCP_URL`; thay `PLATFORM_BASE_URL`), dùng chung Postgres với bảng Jira của platform. Backend không còn
+  `/mcp/jira`; khi khởi động nó tự chuyển URL Jira MCP cũ của agent sang server mới (`db._point_jira_mcps`).
+  Phải chạy process này cùng backend (mục 3).
+
+### 2026-12-25: platform tự tạo ApplicationSet
+
+- Form CD có thêm **ArgoCD API token** (không bắt buộc) và **GitLab URL seen from ArgoCD** (máy này:
+  `http://192.168.77.1:8929`). Có token thì bước setup mới **"ArgoCD: repository and ApplicationSet"** (Retry được)
+  gọi API ArgoCD: đăng ký repo GitOps bằng token GitLab của dự án, tạo/cập nhật ApplicationSet `<key>` (mỗi
+  `overlays/<env>` → app `<prefix><env>`, namespace `<prefix><env>`). Không có token thì bước đó "skipped" và làm
+  tay như cũ. "Check GitLab & Jenkins" thử luôn token ArgoCD và quyền của nó. Code: `backend/app/services/argocd.py`.
+- ArgoCD trên `pay-mvp`: thêm account `jarvis` (chỉ có apiKey) + role `jarvis-platform` (applicationsets trong
+  project `default`, repositories). Token ở `infra/deploy/.env` (`ARGOCD_TOKEN`). Cách làm lại:
+  `infra/deploy/README.md`, mục "Once: an ArgoCD account for the platform".
+- Đã thử với ArgoCD thật (tạo, cập nhật, xoá một ApplicationSet tạm); chưa chạy trọn với một dự án GitLab thật.
+  ArgoCD thử kết nối repo khi đăng ký: token hoặc URL sai thì bước báo lỗi ngay ("authentication required").
+- Token ArgoCD giữ giống token MCP (`project_tools.headers_json`, che khi liệt kê); đổi được qua API credentials
+  của tool rồi Retry bước ArgoCD.
 
 ### 2026-12-25: SQLite → Postgres (commit 9c8a587)
 
@@ -269,6 +320,9 @@ Test backend: **38 passed** (`cd backend && .venv/bin/python -m pytest -q tests`
 | `backend/app/services/deploy.py` | gọi Jenkins (CI, release), trạng thái môi trường, luật release |
 | `backend/app/services/pipeline.py` | sinh Jenkinsfile + `base/` GitOps, tạo job/credential Jenkins |
 | `backend/app/services/setup_run.py`, `mr_ci.py` | các bước sau Create (Retry); tự chạy job test MR / CI không cần webhook |
+| `backend/app/services/argocd.py` | đăng ký repo GitOps + tạo ApplicationSet qua API ArgoCD |
+| `backend/app/jira_mcp_server.py` | Jira MCP giả lập, process riêng :8011 (router `app/api/mock_jira_mcp.py`) |
+| `backend/app/services/repo_setup.py`, `starter.py` | tạo group + repo + token Developer trên GitLab, app mẫu |
 | `backend/app/services/environments.py` | bảng môi trường, ghi overlay GitOps, duyệt release |
 | `backend/app/db.py` | schema, pool Postgres, `get_conn()` |
 | `infra/postgres/` | compose của Postgres; `backend/scripts/sqlite_to_postgres.py` chép DB SQLite cũ sang |
@@ -278,7 +332,7 @@ Test backend: **38 passed** (`cd backend && .venv/bin/python -m pytest -q tests`
 | `infra/penpot/`, `infra/spec-mcp/` | Penpot + bridge, Mermaid/draw.io |
 
 Bí mật chỉ nằm trong các file `.env` (không có trong git): `backend/.env` (khoá LLM, token router
-`SANDBOX_ROUTER_TOKEN`), `infra/sandbox/.env` (cùng token, để tạo Secret của router), `infra/penpot/.env`, `infra/spec-mcp/.env`, `infra/postgres/.env` (mật khẩu DB; `DATABASE_URL` trong
+`SANDBOX_ROUTER_TOKEN`), `infra/sandbox/.env` (cùng token, để tạo Secret của router), `infra/penpot/.env`, `infra/spec-mcp/.env`, `infra/deploy/.env` (token ArgoCD của account `jarvis`), `infra/postgres/.env` (mật khẩu DB; `DATABASE_URL` trong
 `backend/.env` chứa nó). Token GitLab/Jenkins của dự án nằm trong DB, dạng chữ thường.
 
 ## 7. Sao lưu

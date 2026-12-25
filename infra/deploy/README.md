@@ -73,15 +73,44 @@ kubectl --context pay-mvp -n argocd patch svc argocd-server -p \
 kubectl --context pay-mvp -n argocd rollout restart deploy argocd-server statefulset argocd-application-controller
 ```
 
+Jenkins must run as uid 1000: the jobs run tools in `docker run` containers with that uid.
+
+## Once: an ArgoCD account for the platform
+
+The platform registers each project's GitOps repository and creates its ApplicationSet through ArgoCD's API
+(`backend/app/services/argocd.py`, setup step "ArgoCD: repository and ApplicationSet"). It signs in with the API token
+of a local account `jarvis` that may only create and update applicationsets (project `default`) and repositories:
+
+```bash
+kubectl --context pay-mvp -n argocd patch cm argocd-cm --type merge -p '{"data":{"accounts.jarvis":"apiKey"}}'
+kubectl --context pay-mvp -n argocd patch cm argocd-rbac-cm --type merge -p '{"data":{"policy.csv":"p, role:jarvis-platform, applicationsets, *, default/*, allow\np, role:jarvis-platform, repositories, *, *, allow\ng, jarvis, role:jarvis-platform\n"}}'
+# a token for it (signed in as admin; the password is in secret argocd-initial-admin-secret)
+argocd account generate-token --account jarvis --id jarvis-platform
+```
+
+On this machine the token is in `infra/deploy/.env` (`ARGOCD_TOKEN`, mode 600, not in git). It goes on the project
+form (CD → "ArgoCD API token"), with "GitLab URL seen from ArgoCD" `http://192.168.77.1:8929` (the cluster does not
+reach `localhost`). The form's "Check" signs in with it and checks both permissions.
+
 ## Per project, before "+ New project"
 
-The platform makes the Jenkins jobs, the pipeline merge request and the GitOps base and overlays when the project is
-created. Made by hand beforehand, once per project (`<key>` is the project key in lower case, `<group>` its GitLab
-group):
+The platform makes the Jenkins jobs, the pipeline merge request, the GitOps base and overlays and (with the ArgoCD
+token) the repository registration and the ApplicationSet. For the repositories, pick one on the form (Version
+control):
 
-1. In GitLab: the code repository and an empty GitOps repository (`main` protected), and a project or group access
-   token with role Developer (scopes `api`, `read_repository`, `write_repository`). The token goes on the form.
-2. ArgoCD reads the GitOps repository with that token (the cluster reaches GitLab at `192.168.77.1:8929`):
+- **GitLab: create new repositories** (nothing to do beforehand): give a parent group (or none: a top-level group)
+  and a setup token of an Owner or Maintainer of it (scope `api`). On Create the platform makes group
+  `<parent>/<key>` with `<key>` (code: a starter app the pipeline tests, builds and deploys as it is) and
+  `<key>-deploy` (GitOps), protects `main` (code: push no one, merge Maintainer; GitOps: Developers push) and makes a
+  group access token with role Developer that the project keeps. The setup token is used once and not stored
+  (`backend/app/services/repo_setup.py`, `starter.py`).
+- **GitLab** (existing repositories), made by hand: the code repository (`main` protected: push no one, merge
+  Maintainer; "pipelines must succeed" off until the "Add CI pipeline" merge request is merged), an empty GitOps
+  repository on the same GitLab (`main` takes pushes from Developers), and a project or group access token with role
+  Developer (scopes `api`, `write_repository`) that reaches both.
+
+Without the ArgoCD token, make the repository secret and ApplicationSet by hand (`<key>` is the project key in lower
+case, `<group>` its GitLab group):
 
 ```bash
 kubectl --context pay-mvp -n argocd apply -f - <<EOF
@@ -98,8 +127,6 @@ stringData:
   password: "<Developer token>"
 EOF
 ```
-
-3. An ApplicationSet that makes app `<key>-<env>` in namespace `<key>-<env>` for each `overlays/<env>` directory:
 
 ```yaml
 apiVersion: argoproj.io/v1alpha1
@@ -129,5 +156,3 @@ spec:
         automated: {prune: true, selfHeal: true}
         syncOptions: [CreateNamespace=true]
 ```
-
-Jenkins must run as uid 1000: the jobs run tools in `docker run` containers with that uid.

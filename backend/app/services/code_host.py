@@ -262,17 +262,27 @@ class RestGitLab:
         ms = await self._req("GET", "/merge_requests", params={"state": state, "per_page": 20}) or []
         return list(await asyncio.gather(*(self._to_mr(m, detail=False) for m in ms)))
 
-    async def diff(self, iid: int) -> str:
-        files = await self._req("GET", f"/merge_requests/{iid}/diffs", params={"per_page": 50})
+    async def _diff_files(self, iid: int, per_page: int) -> list[dict[str, Any]]:
+        """The merge request's changed files with their diffs. GitLab 17.5 answers 500 to /diffs with per_page
+        (NoMethodError in its paginated diff collection): then the older /changes, which lists them all."""
+        try:
+            files = await self._req("GET", f"/merge_requests/{iid}/diffs", params={"per_page": per_page})
+        except CodeHostError as exc:
+            if "→ 500" not in str(exc):
+                raise
+            changes = await self._req("GET", f"/merge_requests/{iid}/changes")
+            files = None if changes is None else changes.get("changes", [])
         if files is None:
             raise CodeHostError(f"MR !{iid} does not exist")
+        return files
+
+    async def diff(self, iid: int) -> str:
+        files = await self._diff_files(iid, 50)
         parts = [f"--- {f['old_path']}\n+++ {f['new_path']}\n{f['diff']}" for f in files]
         return "\n".join(parts)[:14000] or "(no changes)"
 
     async def changed_files(self, iid: int) -> list[str]:
-        files = await self._req("GET", f"/merge_requests/{iid}/diffs", params={"per_page": 100})
-        if files is None:
-            raise CodeHostError(f"MR !{iid} does not exist")
+        files = await self._diff_files(iid, 100)
         return sorted({p for f in files for p in (f.get("old_path"), f.get("new_path")) if p})
 
     async def read_file(self, path: str, ref: str, limit: int = 14000) -> str:

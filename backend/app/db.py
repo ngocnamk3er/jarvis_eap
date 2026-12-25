@@ -425,7 +425,7 @@ def add_jira_mcp(conn: Conn, member_id: str) -> None:
         "WHERE m.id = ?", (member_id,)).fetchone()
     if not row or conn.execute("SELECT 1 FROM mcp_servers WHERE member_id = ? AND name = 'Jira MCP'", (member_id,)).fetchone():
         return
-    url = f"{settings.platform_base_url.rstrip('/')}/mcp/jira/{row[0]}"
+    url = f"{settings.jira_mcp_url.rstrip('/')}/mcp/jira/{row[0]}"
     conn.execute(
         """INSERT INTO mcp_servers (id, member_id, name, category, transport, url, description, enabled, headers_json,
                                     discovered_tools_json, allowed_tools_json, tool_schemas_json)
@@ -433,6 +433,16 @@ def add_jira_mcp(conn: Conn, member_id: str) -> None:
         (new_id("mcp"), member_id, url, "The project's Jira (mock Jira MCP; same tool names as Atlassian Rovo MCP)",
          json.dumps({"X-Jira-User": row[1] or "jarvis-bot"}), json.dumps([t["name"] for t in TOOLS]), json.dumps(TOOLS)),
     )
+
+
+def _point_jira_mcps(conn: Conn) -> None:
+    """Agents' mock Jira MCPs go to the Jira MCP server (settings.jira_mcp_url): those made when it lived inside the
+    backend, or at another address, are moved there."""
+    base = settings.jira_mcp_url.rstrip("/")
+    for mid, url in conn.execute("SELECT id, url FROM mcp_servers WHERE url LIKE '%/mcp/jira/%'").fetchall():
+        moved = base + url[url.index("/mcp/jira/"):]
+        if moved != url:
+            conn.execute("UPDATE mcp_servers SET url = ? WHERE id = ?", (moved, mid))
 
 
 def _add_jira_mcps(conn: Conn) -> None:
@@ -447,4 +457,5 @@ def init_db() -> None:
     """Create or upgrade the schema. A new platform starts without projects: they are made from a template."""
     with get_conn() as conn:
         conn.execute(SCHEMA_SQL)
+        _point_jira_mcps(conn)
 

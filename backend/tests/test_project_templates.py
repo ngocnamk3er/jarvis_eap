@@ -61,7 +61,8 @@ def test_templates_are_listed_without_mcp_wiring(client):
     ts = {t["id"]: t for t in client.get("/api/projects/templates").json()}
     assert set(ts) == {"dev", "pv"}
     slots = {s["id"]: s for s in ts["dev"]["slots"]}
-    assert [p["id"] for p in slots["vcs"]["providers"]] == ["gitlab"]  # no repository kept by the platform
+    # both on GitLab (no repository kept by the platform): existing ones, or made by the platform there
+    assert [p["id"] for p in slots["vcs"]["providers"]] == ["gitlab", "gitlab_new"]
     assert [p["id"] for p in slots["ci"]["providers"]] == ["jenkins"]
     jenkins = slots["ci"]["providers"][0]
     assert jenkins["type"] == "mcp" and "mcp" not in jenkins and jenkins["roles"] == ["DEVOPS", "REVIEWER"]
@@ -339,6 +340,7 @@ def test_new_project_is_set_up_step_by_step(client, monkeypatch, gitops):
     steps = {s["id"]: s for s in status["steps"]}
     assert status["state"] == "done", status
     assert steps["gitops"]["detail"].startswith("base/ and overlays dev, test")
+    assert steps["argocd"]["state"] == "skipped" and "by hand" in steps["argocd"]["detail"]  # no ArgoCD token
     assert "MR !7" in steps["pipeline_mr"]["detail"] and steps["pipeline_mr"]["link"].endswith("/7")
     assert status["todo"][0]["text"].startswith("Merge MR !7")
     assert ("credential", "shop-gitlab", "glpat-secret") in calls
@@ -518,3 +520,236 @@ def test_old_workspaces_become_sandboxes_and_overlays_need_their_image(client, g
     assert rows["srv_old_env"][0] == "local"  # no owner: stays retired
     with pytest.raises(environments.EnvError, match="image, image_registry, app_name"):
         environments.overlay_yaml({}, {"name": "dev", "replicas": 1, "node_port": 30100}, "abc1234")
+
+
+def _fake_argocd(monkeypatch, *, allowed=True):
+    """ArgoCD's API, answered in memory. Returns the requests made."""
+    import httpx
+
+    from app.services import argocd
+
+    seen: list[tuple] = []
+    appsets: dict[str, dict] = {}
+
+    async def call(method, url, auth, path, **kw):
+        seen.append((method, url, auth, path, kw.get("json")))
+        if path == "/api/v1/session/userinfo":
+            return httpx.Response(200, json={"loggedIn": auth == "Bearer argo-secret", "username": "jarvis"})
+        if path.startswith("/api/v1/account/can-i/"):
+            return httpx.Response(200, json={"value": "yes" if allowed else "no"})
+        if path.startswith("/api/v1/repositories"):
+            return httpx.Response(200, json={})
+        if method == "GET" and path.startswith("/api/v1/applicationsets/"):
+            name = path.rsplit("/", 1)[1]
+            return httpx.Response(200 if name in appsets else 404, json=appsets.get(name, {}))
+        if method == "POST" and path.startswith("/api/v1/applicationsets"):
+            appsets[kw["json"]["metadata"]["name"]] = kw["json"]
+            return httpx.Response(200, json=kw["json"])
+        return httpx.Response(404, json={"message": "not found"})
+
+    monkeypatch.setattr(argocd, "_call", call)
+    return seen
+
+
+def test_the_platform_makes_the_argocd_applicationset(client, monkeypatch, gitops):
+    from app.services import setup_run
+
+    seen = _fake_argocd(monkeypatch)
+
+    async def nothing(pid):
+        return "skipped in this test", ""
+
+    for step in ("tools", "jenkins", "pipeline_mr"):
+        monkeypatch.setitem(setup_run.RUNNERS, step, nothing)
+    cd = {**DEV_BODY["slots"]["cd"]["values"], "token": "argo-secret"}
+    body = {**DEV_BODY, "slots": {**DEV_BODY["slots"], "cd": {"provider": "argocd", "values": cd}}}
+    proj = client.post("/api/projects/from-template", json=body).json()
+    status = _wait_setup(client, proj["id"])
+    step = next(s for s in status["steps"] if s["id"] == "argocd")
+    assert step["state"] == "done", step
+    assert "ApplicationSet shop created" in step["detail"] and step["link"] == "https://argo.local/applications"
+
+    repo = next(r for r in seen if r[3].startswith("/api/v1/repositories"))
+    assert repo[4] == {"type": "git", "repo": str(gitops), "username": "oauth2", "password": "glpat-secret"}
+    spec = next(r for r in seen if r[0] == "POST" and r[3].startswith("/api/v1/applicationsets"))[4]
+    assert spec["metadata"] == {"name": "shop", "namespace": "argocd",
+                                "labels": {"app.kubernetes.io/managed-by": "jarvis"}}
+    gen = spec["spec"]["generators"][0]["git"]
+    assert gen["repoURL"] == str(gitops) and gen["directories"] == [{"path": "overlays/*"}]
+    tpl = spec["spec"]["template"]
+    assert tpl["metadata"]["name"] == "shop-{{.path.basename}}"
+    assert tpl["spec"]["destination"]["namespace"] == "shop-{{.path.basename}}"
+    assert tpl["spec"]["syncPolicy"]["automated"] == {"prune": True, "selfHeal": True}
+    assert {r[2] for r in seen} == {"Bearer argo-secret"}
+
+    # the token is kept like an MCP's: masked when listed, never in the tool's config
+    tools = client.get(f"/api/projects/{proj['id']}/tools").json()
+    argo = next(t for t in tools if t["provider"] == "argocd")
+    assert argo["has_credentials"] and argo["headers"] == {"Authorization": "••••"}
+    assert "argo-secret" not in json.dumps(tools)
+
+    # running it again updates the same ApplicationSet
+    client.post(f"/api/projects/{proj['id']}/setup/argocd/retry")
+    status = _wait_setup(client, proj["id"])
+    assert "ApplicationSet shop updated" in next(s for s in status["steps"] if s["id"] == "argocd")["detail"]
+
+
+def test_argocd_sees_gitlab_at_its_own_address_and_the_token_is_checked(client, monkeypatch):
+    from app.services import argocd
+
+    cfg = {"gitops_repo": "http://localhost:8929/shop/shop-deploy.git", "argocd_gitlab_url": "http://192.168.77.1:8929/"}
+    assert argocd.repo_url(cfg, "http://localhost:8929") == "http://192.168.77.1:8929/shop/shop-deploy.git"
+    assert argocd.repo_url({**cfg, "argocd_gitlab_url": ""}, "http://localhost:8929") == cfg["gitops_repo"]
+
+    _fake_argocd(monkeypatch, allowed=False)
+    cd = {**DEV_BODY["slots"]["cd"]["values"], "token": "argo-secret"}
+    body = {**DEV_BODY, "slots": {**DEV_BODY["slots"], "cd": {"provider": "argocd", "values": cd}}}
+    checks = {c["name"]: c for c in client.post("/api/projects/check-tools", json=body).json()["checks"]}
+    assert not checks["ArgoCD"]["ok"] and "may not create applicationsets" in checks["ArgoCD"]["detail"]
+
+    _fake_argocd(monkeypatch)
+    checks = {c["name"]: c for c in client.post("/api/projects/check-tools", json=body).json()["checks"]}
+    assert checks["ArgoCD"] == {"name": "ArgoCD", "ok": True, "detail": "signed in as jarvis"}
+
+
+class _FakeGitLab:
+    """GitLab's REST API for repo_setup, in memory."""
+
+    def __init__(self, level=50, admin=False):
+        self.level, self.admin = level, admin
+        self.groups = {"projects": {"id": 1, "full_path": "projects"}}
+        self.projects: dict[str, dict] = {}
+        self.branches: set[tuple[int, str]] = set()
+        self.commits: list[tuple[int, dict]] = []
+        self.protected: dict[int, dict] = {}
+        self.tokens: list[dict] = []
+
+    async def req(self, method, path, **kw):
+        from urllib.parse import unquote
+
+        body = kw.get("json") or {}
+        parts = path.strip("/").split("/")
+        if path == "/user":
+            return {"id": 9, "username": "owner", "is_admin": self.admin, "can_create_group": self.admin}
+        if parts[0] == "groups" and method == "GET" and len(parts) == 2:
+            return self.groups.get(unquote(parts[1]))
+        if parts[0] == "groups" and "members" in parts:
+            return {"access_level": self.level}
+        if path == "/groups" and method == "POST":
+            parent = next((g for g in self.groups.values() if g["id"] == body.get("parent_id")), None)
+            full = f"{parent['full_path']}/{body['path']}" if parent else body["path"]
+            self.groups[full] = {"id": len(self.groups) + 1, "full_path": full}
+            return self.groups[full]
+        if parts[0] == "groups" and parts[-1] == "access_tokens":
+            self.tokens.append({"group": int(parts[1]), **body})
+            return {"token": f"glpat-new-{len(self.tokens)}"}
+        if parts[0] == "projects" and method == "GET" and len(parts) == 2:
+            return self.projects.get(unquote(parts[1]))
+        if path == "/projects" and method == "POST":
+            group = next(g for g in self.groups.values() if g["id"] == body["namespace_id"])
+            full = f"{group['full_path']}/{body['path']}"
+            self.projects[full] = {"id": 100 + len(self.projects), "path_with_namespace": full}
+            return self.projects[full]
+        if "branches" in parts:
+            return {"name": parts[-1]} if (int(parts[1]), unquote(parts[-1])) in self.branches else None
+        if parts[-1] == "commits" and method == "POST":
+            self.commits.append((int(parts[1]), body))
+            self.branches.add((int(parts[1]), body["branch"]))
+            return {"id": "abc"}
+        if "protected_branches" in parts:
+            if method == "POST":
+                self.protected[int(parts[1])] = body
+            return {}
+        raise AssertionError(f"unexpected GitLab call {method} {path}")
+
+
+NEW_REPOS_BODY = {
+    "template": "dev", "name": "Shop", "key": "SHOP",
+    "slots": {
+        "ticket": {"provider": "jira_mock"},
+        "vcs": {"provider": "gitlab_new", "values": {"base_url": "http://127.0.0.1:9", "parent_group": "projects",
+                                                     "setup_token": "glpat-owner-setup"}},
+        "ci": {"provider": "jenkins", "values": {"username": "bot", "api_token": "jk-secret"}},
+    },
+    "agents": [{"role": r} for r in ("BA", "DEV", "REVIEWER")],
+}
+
+
+def test_the_platform_makes_the_repositories_with_a_starter_app(client, monkeypatch):
+    from app.db import get_conn
+    from app.services import repo_setup, setup_run
+
+    gl = _FakeGitLab()
+    monkeypatch.setattr(repo_setup._GitLab, "req", lambda self, *a, **kw: gl.req(*a, **kw))
+
+    async def nothing(pid):
+        return "skipped in this test", ""
+
+    for step in ("tools", "jenkins", "pipeline_mr"):
+        monkeypatch.setitem(setup_run.RUNNERS, step, nothing)
+    proj = client.post("/api/projects/from-template", json=NEW_REPOS_BODY).json()
+    assert proj.get("id"), proj
+    status = _wait_setup(client, proj["id"])
+    repos = next(s for s in status["steps"] if s["id"] == "repos")
+    assert repos["state"] == "done" and "group projects/shop, projects/shop/shop, projects/shop/shop-deploy" in repos["detail"]
+
+    code, deploy = gl.projects["projects/shop/shop"]["id"], gl.projects["projects/shop/shop-deploy"]["id"]
+    starter_files = {a["file_path"]: a["content"] for pid, c in gl.commits if pid == code for a in c["actions"]}
+    assert {"app.py", "test_app.py", "Dockerfile", "README.md"} <= set(starter_files)
+    assert "EXPOSE 8080" in starter_files["Dockerfile"] and '"/health"' in starter_files["app.py"]
+    assert gl.protected[code] == {"name": "main", "push_access_level": 0, "merge_access_level": 40}
+    assert gl.protected[deploy] == {"name": "main", "push_access_level": 30, "merge_access_level": 30}
+    assert gl.tokens[0]["group"] == gl.groups["projects/shop"]["id"] and gl.tokens[0]["access_level"] == 30
+
+    # the project keeps the new Developer token, never the setup token
+    with get_conn() as conn:
+        row = dict(conn.execute("SELECT * FROM projects WHERE id = ?", (proj["id"],)).fetchone())
+        tools = [dict(r) for r in conn.execute("SELECT * FROM project_tools WHERE project_id = ?", (proj["id"],))]
+    assert row["git_token"] == "glpat-new-1" and row["git_project_path"] == "projects/shop/shop"
+    assert "glpat-owner-setup" not in json.dumps([row, tools], default=str)
+    ctx = json.loads(row["deploy_json"])["pipeline"]["ctx"]
+    assert ctx["app_path"] == "projects/shop/shop"
+
+    # made again (a retry after a failure): what is there is reused, main is left alone
+    from app.services.repo_setup import provision
+
+    import asyncio
+
+    again = asyncio.run(provision("http://127.0.0.1:9", "glpat-owner-setup", "projects", "SHOP", "Shop", "main",
+                                  {"app.py": "x"}, {"README.md": "x"}))
+    assert again["detail"].startswith("reused what was there") and len(gl.commits) == 2
+
+
+def test_the_starter_app_passes_its_own_tests(tmp_path):
+    import sys
+
+    from app.services import starter
+
+    for path, text in starter.files('Shop "Demo"', "SHOP", 8080, "health").items():
+        (tmp_path / path).write_text(text)
+    run = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"], cwd=tmp_path,
+                         capture_output=True, text=True)
+    assert run.returncode == 0, run.stdout + run.stderr
+    other = starter.files("Shop", "SHOP", 9000, "/ready")  # the port and health path on the form
+    assert "EXPOSE 9000" in other["Dockerfile"] and '"/ready"' in other["app.py"] and '"9000"' in other["app.py"]
+
+
+def test_new_repositories_on_the_form(client, monkeypatch):
+    from app.services import repo_setup
+
+    # the GitOps repository is not asked for: it is made with the code one
+    with_cd = {**NEW_REPOS_BODY, "slots": {**NEW_REPOS_BODY["slots"], "cd": {"provider": "argocd", "values": {
+        "argocd_url": "https://argo.local", "env_url_template": "http://10.0.0.1:{node_port}"}}}}
+    preview = client.post("/api/projects/pipeline-preview", json=with_cd).json()
+    assert "projects/shop/shop-deploy" in json.dumps(preview), preview
+    bad = {**NEW_REPOS_BODY, "slots": {**NEW_REPOS_BODY["slots"], "vcs": {"provider": "gitlab_new", "values": {
+        **NEW_REPOS_BODY["slots"]["vcs"]["values"], "parent_group": "bad group!"}}}}
+    assert "not a GitLab group path" in client.post("/api/projects/from-template", json=bad).json()["detail"]
+
+    gl = _FakeGitLab(level=40)
+    monkeypatch.setattr(repo_setup._GitLab, "req", lambda self, *a, **kw: gl.req(*a, **kw))
+    checks = {c["name"]: c for c in client.post("/api/projects/check-tools", json=NEW_REPOS_BODY).json()["checks"]}
+    assert checks["GitLab"]["ok"] and "makes group projects/shop" in checks["GitLab"]["detail"]
+    gl.level = 30
+    checks = {c["name"]: c for c in client.post("/api/projects/check-tools", json=NEW_REPOS_BODY).json()["checks"]}
+    assert not checks["GitLab"]["ok"] and "needs Maintainer or Owner" in checks["GitLab"]["detail"]

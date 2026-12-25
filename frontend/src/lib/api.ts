@@ -28,6 +28,7 @@ export interface TemplateField {
   placeholder: string;
   help: string;
   cd_only?: boolean; // pipeline fields that matter only when a CD tool is picked
+  skip_when?: Record<string, string>; // slot -> provider: not asked when that provider is picked (the platform fills it in)
 }
 
 /** One environment of a new project's pipeline, as the creation form sends it. */

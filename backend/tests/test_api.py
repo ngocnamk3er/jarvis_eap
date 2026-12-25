@@ -797,9 +797,9 @@ def test_mcp_client_handles_sessions_and_event_streams(monkeypatch):
 
 
 def test_agents_work_jira_through_the_mock_jira_mcp(client, monkeypatch):
-    """The agent's Jira MCP preset points at the platform's own mock Jira MCP server; calls go over real HTTP."""
+    """The agent's Jira MCP preset points at the mock Jira MCP server (its own app); calls go over real HTTP."""
     import httpx
-    from app.main import app
+    from app.jira_mcp_server import app
     from app.services import mcp_client
 
     real = httpx.AsyncClient
@@ -1015,3 +1015,25 @@ def test_previews_need_a_members_ticket_and_never_expose_the_runtime_port(client
     assert up.headers["origin"] == "http://10.0.0.9:5173" and preview.COOKIE not in up.headers.get("cookie", "")
     assert web.post("/api/x", content=b"{}", headers={"Origin": "http://evil.example"}).status_code == 403
     assert TestClient(proxy.app, base_url=f"http://8888--{preview.label(srv)}.localhost:8102").get("/").status_code == 403
+
+
+def test_the_mock_jira_mcp_runs_apart_from_the_backend(client):
+    """A backend restart must not cut agents off from Jira: the mock Jira MCP is its own app, and agents' presets
+    made when it lived in the backend are moved to it."""
+    from fastapi.testclient import TestClient
+
+    from app.config import settings
+    from app.db import _point_jira_mcps, get_conn
+    from app.jira_mcp_server import app as jira_app
+
+    pid, members, _ = _seed(client)
+    assert client.post(f"/mcp/jira/{pid}", json={}).status_code == 404  # no longer in the backend
+    with TestClient(jira_app) as jc:
+        assert jc.get("/health").json() == {"status": "ok"}
+    dev = members["DEV"]["id"]
+    with get_conn() as conn:
+        conn.execute("UPDATE mcp_servers SET url = ? WHERE member_id = ? AND name = 'Jira MCP'",
+                     (f"http://127.0.0.1:8000/mcp/jira/{pid}", dev))
+        _point_jira_mcps(conn)
+        url = conn.execute("SELECT url FROM mcp_servers WHERE member_id = ? AND name = 'Jira MCP'", (dev,)).fetchone()[0]
+    assert url == f"{settings.jira_mcp_url}/mcp/jira/{pid}"

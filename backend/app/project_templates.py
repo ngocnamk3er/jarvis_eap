@@ -17,13 +17,17 @@ from app.db import JENKINS_READ_TOOLS, PLAYWRIGHT_BLOCKED_TOOLS
 
 
 def _f(key: str, label: str, kind: str = "text", *, required: bool = True, default: str = "",
-       placeholder: str = "", help: str = "", cd_only: bool = False) -> dict[str, Any]:
+       placeholder: str = "", help: str = "", cd_only: bool = False,
+       skip_when: dict[str, str] | None = None) -> dict[str, Any]:
     """A field the creator fills in. kind: text | url | secret. Defaults may use {key} (the project key,
-    lower case). cd_only: a pipeline field that matters only when the project deploys (a CD tool is picked)."""
+    lower case). cd_only: a pipeline field that matters only when the project deploys (a CD tool is picked).
+    skip_when: {slot: provider}: the field is not asked when that provider is picked (the platform fills it in)."""
     out = {"key": key, "label": label, "kind": kind, "required": required, "default": default,
            "placeholder": placeholder, "help": help}
     if cd_only:
         out["cd_only"] = True
+    if skip_when:
+        out["skip_when"] = skip_when
     return out
 
 
@@ -95,6 +99,19 @@ DEV_TEMPLATE: dict[str, Any] = {
                     _f("token", "Access token (api scope)", "secret"),
                     _f("default_branch", "Default branch", default="main"),
                 ]},
+                {"id": "gitlab_new", "label": "GitLab: create new repositories", "type": "builtin",
+                 "help": "The platform makes group <parent>/<key> with <key> (code, with a starter app that the "
+                         "pipeline builds and deploys as it is) and <key>-deploy (GitOps), protects main (people "
+                         "merge, agents cannot) and makes a Developer token for that group, which the project "
+                         "keeps. The setup token is used once and not stored.",
+                 "fields": [
+                    _f("base_url", "GitLab URL", "url", placeholder="https://gitlab.example.com"),
+                    _f("parent_group", "Parent group", required=False, placeholder="projects",
+                       help="An existing group to put the project's group in; empty: a top-level group <key>"),
+                    _f("setup_token", "Setup token (Owner or Maintainer of the parent group, api scope)", "secret",
+                       help="Used once to make the group and repositories; not stored"),
+                    _f("default_branch", "Default branch", default="main"),
+                ]},
             ],
         },
         {
@@ -123,12 +140,22 @@ DEV_TEMPLATE: dict[str, Any] = {
             "providers": [
                 {"id": "argocd", "label": "ArgoCD (GitOps; releases through a Jenkins job)", "type": "builtin",
                  "requires": {"ci": "jenkins"},
-                 "help": "Environments are added later in Deployments; each is an overlay in the GitOps repository.",
+                 "help": "Each environment is an overlay in the GitOps repository; the project's ApplicationSet "
+                         "turns each overlay into an ArgoCD app. With an API token the platform registers the "
+                         "repository and creates the ApplicationSet itself.",
+                 "auth": "bearer",
                  "fields": [
                      _f("argocd_url", "ArgoCD URL", "url"),
+                     _f("token", "ArgoCD API token", "secret", required=False,
+                        help="An ArgoCD account's token that may create applicationsets and repositories "
+                             "(infra/deploy/README.md). Without it, make the repository and ApplicationSet by hand."),
+                     _f("argocd_gitlab_url", "GitLab URL seen from ArgoCD", "url", required=False,
+                        placeholder="same as the GitLab URL",
+                        help="Where ArgoCD reaches GitLab, if not at the same address (e.g. http://192.168.77.1:8929 "
+                             "when ArgoCD runs in minikube)"),
                      _f("gitops_repo", "GitOps repository", placeholder="http://localhost:8929/root/{key}-deploy.git",
                         help="On the same GitLab as the code (read and written with its token), or a path on "
-                             "this machine"),
+                             "this machine", skip_when={"vcs": "gitlab_new"}),
                      _f("promote_job", "Jenkins release job", default="{key}-promote"),
                      _f("namespace_prefix", "Namespace prefix", default="{key}-"),
                      _f("env_url_template", "Environment URL", placeholder="http://<node-ip>:{node_port}",

@@ -103,6 +103,15 @@ export function NewProjectWizard({ onClose, onCreated }: Props) {
   const steps: StepId[] = ["template", "project", "tools", ...(hasPipeline ? (["pipeline"] as StepId[]) : []), "agents", "review"];
   const cur: StepId = steps[Math.min(step, steps.length - 1)];
   const pipeFields = (template?.pipeline?.fields ?? []).filter((f) => !f.cd_only || !!providers.cd);
+  /** A provider's fields the form asks for: not those the platform fills in for the providers picked (skip_when). */
+  const asked = (fs: TemplateField[]) =>
+    fs.filter((f) => !Object.entries(f.skip_when ?? {}).some(([slot, pid]) => providers[slot] === pid));
+  const newRepos = providers.vcs === "gitlab_new";
+  const repoGroup = () => {
+    const parent = (values.vcs?.parent_group ?? "").trim().replace(/^\/+|\/+$/g, "");
+    const k = key.toLowerCase() || "<key>";
+    return parent ? `${parent}/${k}` : k;
+  };
 
   /** The MCP servers an agent of this role gets from the tools picked so far. */
   function mcpsFor(role: string): AgentMcp[] {
@@ -145,7 +154,7 @@ export function NewProjectWizard({ onClose, onCreated }: Props) {
           if (slot.required) return `${slot.label}: pick a tool`;
           continue;
         }
-        const f = p.fields.find((f) => f.required && !val(f, values[slot.id]?.[f.key]));
+        const f = asked(p.fields).find((f) => f.required && !val(f, values[slot.id]?.[f.key]));
         if (f) return `${slot.label}: ${f.label} is required`;
         for (const [needSlot, needProvider] of Object.entries(p.requires ?? {})) {
           if (providers[needSlot] !== needProvider) return `${p.label} needs ${needProvider} as ${needSlot.toUpperCase()}`;
@@ -188,7 +197,7 @@ export function NewProjectWizard({ onClose, onCreated }: Props) {
             s.id,
             {
               provider: providers[s.id],
-              values: withDefaults(chosen(s.id)!.fields, values[s.id]),
+              values: withDefaults(asked(chosen(s.id)!.fields), values[s.id]),
               ...(envsFor(s.id) ? { environments: envsFor(s.id) } : {}),
             },
           ]),
@@ -500,9 +509,14 @@ export function NewProjectWizard({ onClose, onCreated }: Props) {
                         MCP for: <span className="font-semibold">{p.roles.join(", ")}</span>
                       </p>
                     )}
+                    {slot.id === "cd" && p && newRepos && (
+                      <p className="text-[10px] text-[var(--text-muted)]">
+                        GitOps repository: made by the platform as <span className="font-mono">{repoGroup()}/{key.toLowerCase() || "<key>"}-deploy</span>
+                      </p>
+                    )}
                     {p && p.fields.length > 0 && (
                       <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-                        {p.fields.map((f) =>
+                        {asked(p.fields).map((f) =>
                           fieldInput(f, values[slot.id]?.[f.key], (v) =>
                             setValues((prev) => ({ ...prev, [slot.id]: { ...(prev[slot.id] || {}), [f.key]: v } })),
                           ),
@@ -724,6 +738,13 @@ export function NewProjectWizard({ onClose, onCreated }: Props) {
                   <div key={s.id}>
                     {s.label}: <span className="font-semibold">{chosen(s.id)?.label ?? "none"}</span>
                     {chosen(s.id)?.roles && <span className="text-[var(--text-muted)]"> → {chosen(s.id)!.roles!.join(", ")}</span>}
+                    {s.id === "vcs" && newRepos && (
+                      <div className="pl-3 text-[var(--text-muted)]">
+                        Made on Create: group <span className="font-mono text-[var(--text)]">{repoGroup()}</span> with{" "}
+                        <span className="font-mono text-[var(--text)]">{key.toLowerCase()}</span> (starter app) and{" "}
+                        <span className="font-mono text-[var(--text)]">{key.toLowerCase()}-deploy</span>; the setup token is not kept
+                      </div>
+                    )}
                     {envsFor(s.id)?.length ? (
                       <div className="pl-3 text-[var(--text-muted)]">
                         Environments:{" "}

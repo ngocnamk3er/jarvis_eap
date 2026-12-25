@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api import agents, code, deploy, mock_jira_mcp, projects, servers, spec, workspace
+from app.api import agents, code, deploy, projects, servers, spec, workspace
 from app.config import settings
 from app.db import close_pool, init_db
 from app.services import agent_graph, mr_ci
@@ -43,7 +43,6 @@ app.include_router(workspace.router)
 app.include_router(code.router)
 app.include_router(deploy.router)
 app.include_router(spec.router)
-app.include_router(mock_jira_mcp.router)
 
 
 @app.get("/api/health")

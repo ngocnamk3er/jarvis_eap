@@ -18,8 +18,9 @@ class Settings(BaseSettings):
     database_url: str = ""
     # Files the platform keeps: screenshots the agents took, the preview signing key. Relative to backend/.
     data_dir: str = "./data"
-    # How the platform reaches its own endpoints (the mock Jira MCP server lives at {base}/mcp/jira/{project_id}).
-    platform_base_url: str = "http://127.0.0.1:8000"
+    # The mock Jira MCP server (app/jira_mcp_server.py, its own process so a backend restart does not cut agents off
+    # from Jira): each agent's Jira MCP is {jira_mcp_url}/mcp/jira/{project_id}.
+    jira_mcp_url: str = "http://127.0.0.1:8011"
     cors_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
 
     # Workspace sandboxes (exec_mode "sandbox"): kubernetes-sigs/agent-sandbox on Kata. See infra/sandbox/README.md.
@@ -40,6 +41,8 @@ class Settings(BaseSettings):
     # Projects with a generated pipeline: how often the platform looks for new merge request heads and merges
     # (it starts the Jenkins jobs itself; services/mr_ci.py). 0 turns the watcher off.
     mr_watch_seconds: int = 30
+    # ArgoCD's API (services/argocd.py): its certificate is usually self-signed, so it is not checked unless this is on
+    argocd_verify_tls: bool = False
     # Previews of web servers in sandboxes (app.preview): http://<port>--<sandbox>.<preview_domain>:<preview_port>
     preview_domain: str = "localhost"
     preview_port: int = 8102

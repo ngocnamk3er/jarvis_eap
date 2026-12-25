@@ -1,0 +1,96 @@
+"""The starter app a new code repository gets when the platform creates it: a small Python web service with no
+dependencies that fits the generated pipeline as it comes (tests with pytest in python:3.13-slim, a Dockerfile at the
+root, the port and health check path of the form). Each environment sets APP_ENV and APP_VERSION (the GitOps
+overlay), which the service shows, so a deploy can be checked at a glance. The team replaces it with the real
+product.
+"""
+from __future__ import annotations
+
+import json
+
+
+def files(name: str, key: str, port: int, health_path: str) -> dict[str, str]:
+    title = json.dumps(name)  # a Python string literal, safe for any project name
+    k = key.lower()
+    health = "/" + health_path.lstrip("/")
+    return {
+        "app.py": f'''"""{name.replace('"', "'")}: starter service made by Jarvis with the project. GET {health} tells which
+environment and version run. Replace it with the real product."""
+import html
+import json
+import os
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+NAME = {title}
+HEALTH_PATH = {json.dumps(health)}
+
+
+def health() -> dict:
+    return {{"status": "ok", "env": os.environ.get("APP_ENV", "local"), "version": os.environ.get("APP_VERSION", "dev")}}
+
+
+def page() -> str:
+    h = health()
+    return (f"<!doctype html><title>{{html.escape(NAME)}}</title><h1>{{html.escape(NAME)}}</h1>"
+            f"<p>Environment <b>{{html.escape(h['env'])}}</b>, version <code>{{html.escape(h['version'])}}</code></p>")
+
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self) -> None:
+        if self.path == HEALTH_PATH:
+            body, kind = json.dumps(health()).encode(), "application/json"
+        elif self.path == "/":
+            body, kind = page().encode(), "text/html; charset=utf-8"
+        else:
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+if __name__ == "__main__":
+    HTTPServer(("0.0.0.0", int(os.environ.get("PORT", "{port}"))), Handler).serve_forever()
+''',
+        "test_app.py": '''import app
+
+
+def test_health_reports_env_and_version(monkeypatch):
+    monkeypatch.setenv("APP_ENV", "dev")
+    monkeypatch.setenv("APP_VERSION", "abc1234")
+    assert app.health() == {"status": "ok", "env": "dev", "version": "abc1234"}
+
+
+def test_page_shows_the_version(monkeypatch):
+    monkeypatch.setenv("APP_VERSION", "abc1234")
+    assert "abc1234" in app.page()
+''',
+        "Dockerfile": f'''FROM python:3.13-slim
+WORKDIR /app
+COPY app.py .
+EXPOSE {port}
+CMD ["python", "-u", "app.py"]
+''',
+        ".dockerignore": ".git\n__pycache__\n.pytest_cache\ntest_*.py\n",
+        ".gitignore": "__pycache__/\n.pytest_cache/\n",
+        "README.md": f'''# {name}
+
+Starter service made by Jarvis with the project: `python app.py` serves on :{port}; `GET {health}` returns
+`{{"status", "env", "version"}}` (the platform's Deployments page reads it). Tests: `python -m pytest -q`.
+
+Every merge request commit is tested by Jenkins (`{k}-mr-ci`, status `jenkins-ci` on the commit); every merge to
+`main` is built and deployed by `{k}-ci` once the merge request "Add CI pipeline" is merged.
+''',
+    }
+
+
+def gitops_readme(name: str, key: str) -> str:
+    k = key.lower()
+    return f"""# {name}: GitOps
+
+`base/` is the service; each `overlays/<env>/` is one environment, written by the Jarvis platform (Deployments →
+Environments). Jenkins (`{k}-ci`, `{k}-promote`) changes only the version lines. ArgoCD's ApplicationSet `{k}`
+turns every overlay into an app.
+"""

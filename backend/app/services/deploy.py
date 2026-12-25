@@ -97,12 +97,19 @@ async def trigger_ci(project: dict[str, Any], sha: str) -> tuple[bool, str]:
     return True, f"{cfg['jenkins_url'].rstrip('/')}/job/{cfg['ci_job']}/"
 
 
-async def _health(client: httpx.AsyncClient, env: dict[str, Any]) -> dict[str, Any]:
+def health_path(cfg: dict[str, Any]) -> str:
+    """The app's health check path: the one on the creation form (the GitOps readiness probe uses it too)."""
+    return ((cfg.get("pipeline") or {}).get("ctx") or {}).get("health_path") or "/health"
+
+
+async def _health(client: httpx.AsyncClient, env: dict[str, Any], path: str = "/health") -> dict[str, Any]:
     out = {"name": env["name"], "url": env["url"], "ok": False, "version": "", "detail": ""}
     try:
-        resp = await client.get(env["url"].rstrip("/") + "/health")
+        resp = await client.get(env["url"].rstrip("/") + path)
         data = resp.json()
-        out.update(ok=resp.status_code == 200 and data.get("status") == "ok", version=str(data.get("version", "")))
+        # up: answers 200 with JSON; a "status" field, when the app gives one, must say ok
+        ok = resp.status_code == 200 and isinstance(data, dict) and str(data.get("status", "ok")).lower() == "ok"
+        out.update(ok=ok, version=str(data.get("version", "")) if isinstance(data, dict) else "")
     except (httpx.HTTPError, ValueError) as exc:
         out["detail"] = str(exc)[:200] or exc.__class__.__name__
     return out
@@ -130,7 +137,7 @@ async def status(project: dict[str, Any]) -> dict[str, Any]:
     auth = jenkins_auth(project["id"])
     async with httpx.AsyncClient(timeout=4) as client:
         health, ci, rel = await asyncio.gather(
-            asyncio.gather(*(_health(client, e) for e in cfg["envs"])),
+            asyncio.gather(*(_health(client, e, health_path(cfg)) for e in cfg["envs"])),
             _builds(client, cfg, cfg["ci_job"], auth),
             _builds(client, cfg, cfg["promote_job"], auth),
         )
@@ -202,5 +209,5 @@ async def release(cfg: dict[str, Any] | None, env_name: str, role: str, already:
     return True, f"Release {tag}: {env['promote_from']} → {env_name}{by}", (
         f"Jenkins job {cfg['promote_job']} started: {tag} from {env['promote_from']} to {env_name}{by}. It changes "
         f"overlays/{env_name} in Git and ArgoCD rolls it out. Check the build with jenkins__getBuild "
-        f"(job {cfg['promote_job']}), then wait until {env['url']}/health shows version {tag}, smoke-test it, report "
+        f"(job {cfg['promote_job']}), then wait until {env['url']}{health_path(cfg)} shows version {tag}, smoke-test it, report "
         "and stop.")

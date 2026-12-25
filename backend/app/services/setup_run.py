@@ -1,8 +1,8 @@
 """Setting up a new project after its rows are written, step by step, so the creation form can show each one.
 
 The project, its people and agents (and with CD its GitOps base and environments) are made before the request
-returns. The rest runs here: listing the MCP tools, the Jenkins credential and jobs, the merge request that brings
-the Jenkinsfiles into the repository, and the sandboxes. Each step has a state (pending, running, done, failed,
+returns. The rest runs here: ArgoCD's repository and ApplicationSet, listing the MCP tools, the Jenkins credential
+and jobs, the merge request that brings the Jenkinsfiles into the repository, and the sandboxes. Each step has a state (pending, running, done, failed,
 skipped), a line saying what happened, sometimes a link, and can be run again. What only a person can do (merge the
 pipeline merge request) is listed as "todo".
 
@@ -21,14 +21,16 @@ from app.db import get_conn, now_iso
 log = logging.getLogger(__name__)
 
 STEPS = [
+    ("repos", "GitLab: group, repositories and starter app"),
     ("project", "Project, members and agents"),
     ("gitops", "GitOps repository: base and environments"),
+    ("argocd", "ArgoCD: repository and ApplicationSet"),
     ("tools", "MCP tools: list their functions"),
     ("jenkins", "Jenkins: credential and jobs"),
     ("pipeline_mr", "GitLab: merge request with the Jenkinsfiles"),
     ("sandboxes", "Sandboxes: one Kata VM per agent"),
 ]
-RETRYABLE = {"tools", "jenkins", "pipeline_mr", "sandboxes"}
+RETRYABLE = {"argocd", "tools", "jenkins", "pipeline_mr", "sandboxes"}
 
 _runs: dict[str, dict[str, Any]] = {}
 _tasks: set[asyncio.Task] = set()
@@ -66,6 +68,12 @@ def _set(project_id: str, step_id: str, state: str, detail: str = "", link: str 
              **({"finished_at": now_iso()} if state in ("done", "failed", "skipped") else {}))
 
 
+def done_todo(project_id: str, key: str) -> None:
+    """Something left for a person was done (seen elsewhere, e.g. the pipeline merge request merged)."""
+    if project_id in _runs:
+        _todo(project_id, key, None)
+
+
 def _todo(project_id: str, key: str, text: str | None, link: str = "") -> None:
     todo = [t for t in _runs[project_id]["todo"] if t["key"] != key]
     if text:
@@ -74,6 +82,33 @@ def _todo(project_id: str, key: str, text: str | None, link: str = "") -> None:
 
 
 # ------------------------------------------------------------------------------------------------- the steps
+
+def argocd_auth(project_id: str) -> str:
+    """The Authorization header of the project's ArgoCD API token, if it was given."""
+    with get_conn() as conn:
+        tool = conn.execute("SELECT headers_json FROM project_tools WHERE project_id = ? AND provider = 'argocd'",
+                            (project_id,)).fetchone()
+    return json.loads(tool[0] or "{}").get("Authorization", "") if tool else ""
+
+
+async def _argocd(project_id: str) -> tuple[str, str]:
+    from app.services import argocd
+
+    project = _project(project_id)
+    cfg = _cfg(project)
+    auth = argocd_auth(project_id)
+    if not auth:
+        raise RuntimeError("no ArgoCD API token on the project")
+    url = cfg["argocd_url"]
+    name = argocd.appset_name(cfg, project["key"])
+    await argocd.check(url, auth, name)
+    repo = argocd.repo_url(cfg, project.get("git_base_url") or "")
+    await argocd.put_repository(url, auth, repo, project["git_token"])
+    how = await argocd.put_appset(url, auth, argocd.appset(name, repo, cfg.get("namespace_prefix", "")))
+    prefix = cfg.get("namespace_prefix", "")
+    return (f"repository {repo} registered; ApplicationSet {name} {how}: one app per overlay "
+            f"({prefix}<env> in namespace {prefix}<env>)"), f"{url}/applications"
+
 
 async def _tools(project_id: str) -> tuple[str, str]:
     from app.services import project_setup
@@ -139,7 +174,7 @@ async def _sandboxes(project_id: str) -> tuple[str, str]:
     return "; ".join(report) or "no sandboxes", ""
 
 
-RUNNERS = {"tools": _tools, "jenkins": _jenkins, "pipeline_mr": _pipeline_mr, "sandboxes": _sandboxes}
+RUNNERS = {"argocd": _argocd, "tools": _tools, "jenkins": _jenkins, "pipeline_mr": _pipeline_mr, "sandboxes": _sandboxes}
 
 
 async def run_step(project_id: str, step_id: str) -> None:
@@ -158,23 +193,28 @@ def _background(coro: Any) -> None:
     task.add_done_callback(_tasks.discard)
 
 
-def start(project_id: str, gitops_detail: str) -> dict[str, Any]:
-    """Called right after the project is written: the first two steps are done, the rest start now."""
+def start(project_id: str, gitops_detail: str, repos_detail: str = "") -> dict[str, Any]:
+    """Called right after the project is written: the first steps are done, the rest start now."""
     project = _project(project_id)
     has_pipeline = bool(_cfg(project).get("pipeline"))
-    applies = {"tools": True, "jenkins": has_pipeline, "pipeline_mr": has_pipeline,
-               "sandboxes": settings.start_workspaces_on_create}
+    has_argocd = bool(gitops_detail and _cfg(project).get("argocd_url"))
+    applies = {"argocd": has_argocd and bool(argocd_auth(project_id)), "tools": True, "jenkins": has_pipeline,
+               "pipeline_mr": has_pipeline, "sandboxes": settings.start_workspaces_on_create}
     _runs[project_id] = {"state": "running", "started_at": now_iso(), "todo": [], "steps": [
         {"id": sid, "label": label, "state": "pending", "detail": "", "link": ""} for sid, label in STEPS]}
+    _set(project_id, "repos", "done" if repos_detail else "skipped", repos_detail or "existing repositories")
     _set(project_id, "project", "done", f"{project['name']} ({project['key']})")
     _set(project_id, "gitops", "done" if gitops_detail else "skipped", gitops_detail or "no CD tool")
     for sid, on in applies.items():
         if not on:
-            _set(project_id, sid, "skipped", "not part of this project" if sid != "sandboxes"
-                 else "sandboxes start on first use")
+            _set(project_id, sid, "skipped", {
+                "sandboxes": "sandboxes start on first use",
+                "argocd": "no ArgoCD API token: make the repository and ApplicationSet by hand "
+                          "(infra/deploy/README.md)" if has_argocd else "no CD tool",
+            }.get(sid, "not part of this project"))
 
     async def pipeline_steps() -> None:
-        for sid in ("tools", "jenkins", "pipeline_mr"):
+        for sid in ("argocd", "tools", "jenkins", "pipeline_mr"):
             if applies[sid]:
                 await run_step(project_id, sid)
 

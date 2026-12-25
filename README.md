@@ -40,6 +40,8 @@ cd jarvis-platform-mvp/backend
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 .venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload --reload-dir app   # not data/: agents edit files there
+# the mock Jira MCP the agents use, in its own process (a backend restart does not cut agents off from Jira)
+.venv/bin/uvicorn app.jira_mcp_server:app --host 127.0.0.1 --port 8011
 ```
 
 ### 2. Frontend (Next.js — port 3000)

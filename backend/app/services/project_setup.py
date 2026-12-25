@@ -17,7 +17,7 @@ from urllib.parse import urlparse
 from app.config import settings
 from app.db import DEFAULT_MOCK_STATUS_MAP, Conn, Row, add_jira_mcp, get_conn, new_id, now_iso
 from app.project_templates import AGENT_PROMPTS, TEMPLATES
-from app.services import environments, pipeline
+from app.services import environments, pipeline, repo_setup, starter
 from app.services.mcp_client import discover_mcp_tools
 
 KEY_RE = re.compile(r"^[A-Z][A-Z0-9]{1,15}$")
@@ -33,6 +33,22 @@ def _fill(text: str, key: str, values: dict[str, str] | None = None) -> str:
     for k, v in (values or {}).items():
         out = out.replace("{" + k + "}", v)
     return out
+
+
+def _asked(fields: list[dict[str, Any]], picks: dict[str, str]) -> list[dict[str, Any]]:
+    """The fields the form asks for, given the provider picked in each slot (skip_when)."""
+    return [f for f in fields if not any(picks.get(s) == pid for s, pid in (f.get("skip_when") or {}).items())]
+
+
+def _new_repos(key: str, chosen: dict[str, Any]) -> None:
+    """With "GitLab: create new repositories" the paths are known before anything is made: fill them in."""
+    if chosen.get("vcs", ({}, {}))[0].get("id") != "gitlab_new":
+        return
+    v = chosen["vcs"][1]
+    p = repo_setup.paths(v["base_url"], v.get("parent_group") or "", key)
+    v.update(project_path=p["code"], token=v.get("token", ""))
+    if "cd" in chosen:
+        chosen["cd"][1]["gitops_repo"] = p["gitops_repo"]
 
 
 def _values(fields: list[dict[str, Any]], given: dict[str, Any], key: str, where: str) -> dict[str, str]:
@@ -101,6 +117,7 @@ def plan(body: dict[str, Any]) -> dict[str, Any]:
     fields = _values(template["fields"], body.get("fields") or {}, key, "Project")
     chosen: dict[str, tuple[dict[str, Any], dict[str, str]]] = {}
     given_slots = body.get("slots") or {}
+    picks = {sid: str((pick or {}).get("provider") or "") for sid, pick in given_slots.items()}
     for slot in template["slots"]:
         pick = given_slots.get(slot["id"]) or {}
         pid = pick.get("provider") or ""
@@ -111,7 +128,7 @@ def plan(body: dict[str, Any]) -> dict[str, Any]:
         provider = next((p for p in slot["providers"] if p["id"] == pid), None)
         if not provider:
             raise SetupError(f"{slot['label']}: unknown tool '{pid}'")
-        vals = _values(provider["fields"], pick.get("values") or {}, key, slot["label"])
+        vals = _values(_asked(provider["fields"], picks), pick.get("values") or {}, key, slot["label"])
         if provider.get("environments") is not None:
             # "_environments" travels with the provider's values; the list on the form, else the template's.
             vals["_environments"] = pick.get("environments", provider["environments"])  # type: ignore[assignment]
@@ -123,6 +140,11 @@ def plan(body: dict[str, Any]) -> dict[str, Any]:
     unknown = set(given_slots) - {s["id"] for s in template["slots"]}
     if unknown:
         raise SetupError(f"This template has no slot {', '.join(sorted(unknown))}")
+    try:
+        repo_setup.check_parent(chosen.get("vcs", ({}, {}))[1].get("parent_group") or "")
+    except repo_setup.RepoSetupError as exc:
+        raise SetupError(f"Version control: {exc}") from exc
+    _new_repos(key, chosen)
 
     by_role = {a["role"]: a for a in template["agents"]}
     agents: list[dict[str, str]] = []
@@ -248,6 +270,11 @@ def _lenient(template: dict[str, Any], body: dict[str, Any], key: str) -> tuple[
             chosen[slot["id"]] = (provider, {f["key"]: str(given.get(f["key"]) or "").strip()
                                              or _fill(f["default"], key) or f"<{f['label']}>"
                                              for f in provider["fields"]})
+    if chosen.get("vcs", ({}, {}))[0].get("id") == "gitlab_new":
+        v = chosen["vcs"][1]
+        if v.get("parent_group", "").startswith("<"):
+            v["parent_group"] = ""  # empty: a top-level group
+        _new_repos(key, chosen)
     spec = template.get("pipeline") or {"fields": []}
     given = (body.get("pipeline") or {}).get("values") or {}
     values = {f["key"]: str(given.get(f["key"]) or "").strip() or _fill(f["default"], key) for f in spec["fields"]}
@@ -286,7 +313,14 @@ async def check_tools(body: dict[str, Any]) -> list[dict[str, Any]]:
         return [{"name": "Template", "ok": False, "detail": "Pick a template"}]
     chosen, values = _lenient(template, body, key)
     out: list[dict[str, Any]] = []
-    if "vcs" in chosen:
+    if chosen.get("vcs", ({}, {}))[0].get("id") == "gitlab_new":
+        v = chosen["vcs"][1]
+        try:
+            line = await repo_setup.check(v["base_url"], v["setup_token"], v.get("parent_group") or "", key)
+            out.append({"name": "GitLab", "ok": True, "detail": line})
+        except repo_setup.RepoSetupError as exc:
+            out.append({"name": "GitLab", "ok": False, "detail": str(exc)})
+    elif "vcs" in chosen:
         v = chosen["vcs"][1]
         fake = {"id": "", "git_base_url": v["base_url"], "git_project_path": v["project_path"], "git_token": v["token"],
                 "git_default_branch": v["default_branch"]}
@@ -308,6 +342,15 @@ async def check_tools(body: dict[str, Any]) -> list[dict[str, Any]]:
                 out.append({"name": "GitOps repository", "ok": True, "detail": await deploy.whoami()})
             except CodeHostError as exc:
                 out.append({"name": "GitOps repository", "ok": False, "detail": str(exc)})
+    if chosen.get("cd", ({}, {}))[0].get("id") == "argocd" and chosen["cd"][1].get("token"):
+        from app.services import argocd
+
+        cd = chosen["cd"][1]
+        try:
+            line = await argocd.check(cd["argocd_url"], _headers("bearer", cd)["Authorization"], key.lower())
+            out.append({"name": "ArgoCD", "ok": True, "detail": line})
+        except argocd.ArgoError as exc:
+            out.append({"name": "ArgoCD", "ok": False, "detail": str(exc)})
     if chosen.get("ci", ({}, {}))[0].get("id") == "jenkins":
         v = chosen["ci"][1]
         auth = _headers("basic", v).get("Authorization", "")
@@ -336,7 +379,7 @@ def _project_row(p: dict[str, Any]) -> dict[str, Any]:
             row.update(jira_mode="cloud", jira_base_url=v["base_url"].rstrip("/"), jira_email=v["email"],
                        jira_api_token=v["api_token"], jira_project_key=v["project_key"].upper(),
                        jira_status_map_json="{}")
-        elif pid == "gitlab":
+        elif pid in ("gitlab", "gitlab_new"):
             row.update(git_mode="gitlab", git_base_url=v["base_url"].rstrip("/"),
                        git_project_path=v["project_path"].strip("/"), git_token=v["token"],
                        git_default_branch=v["default_branch"])
@@ -348,6 +391,7 @@ def _project_row(p: dict[str, Any]) -> dict[str, Any]:
             deploy.update(argocd_url=cd["argocd_url"].rstrip("/"), gitops_repo=cd["gitops_repo"],
                           promote_job=cd["promote_job"], namespace_prefix=cd["namespace_prefix"],
                           env_url_template=cd["env_url_template"], node_ports=_node_ports(cd["node_ports"]),
+                          argocd_gitlab_url=(cd.get("argocd_gitlab_url") or "").rstrip("/"),
                           # the names in the GitOps base: Deployment/Service <app_name>, image <image>
                           app_name=p["key"].lower(), image=f"{p['key'].lower()}-app")
         if p.get("pipeline"):
@@ -366,10 +410,13 @@ def _tool_rows(p: dict[str, Any], project_id: str) -> list[dict[str, Any]]:
     for slot, (provider, v) in p["chosen"].items():
         mcp = provider.get("mcp")
         config = {k: val for k, val in v.items() if k not in secret_keys and not k.startswith("_")}
+        auth = (mcp or provider).get("auth", "")  # a builtin tool with a token (ArgoCD) keeps it like an MCP's
         row = {"id": new_id("ptool"), "project_id": project_id, "slot": slot, "provider": provider["id"],
                "kind": "mcp" if mcp else "builtin", "name": provider["label"], "category": "", "description": "",
                "url": "", "roles_json": "[]", "config_json": json.dumps(config), "headers_json": "{}",
                "allowed_tools_json": "[]", "blocked_tools_json": "[]", "created_at": now_iso()}
+        if auth and not mcp:
+            row["headers_json"] = json.dumps(_headers(auth, v))
         if mcp:
             url = v["url"].rstrip("/") + mcp.get("path", "")
             row.update(name=_fill(mcp["name"], p["key"], v), category=mcp["category"],
@@ -396,9 +443,34 @@ def workspace_server(conn: Conn, project_id: str, name: str, member_id: str) -> 
     return sid
 
 
-def create(body: dict[str, Any]) -> str:
-    """Create the project. Returns its id. Raises SetupError."""
+async def make_repositories(body: dict[str, Any]) -> tuple[str, str] | None:
+    """With "GitLab: create new repositories": check the request, then make the group, the repositories (the code one
+    with the starter app) and the project's Developer token. Returns (token, what was done), None for repositories
+    made by hand. Raises SetupError; nothing of the project is written yet."""
     p = plan(body)
+    if p["chosen"].get("vcs", ({}, {}))[0].get("id") != "gitlab_new":
+        return None
+    with get_conn() as conn:
+        if conn.execute("SELECT 1 FROM projects WHERE key = ?", (p["key"],)).fetchone():
+            raise SetupError(f"A project with key {p['key']} exists")
+    v = p["chosen"]["vcs"][1]
+    ctx = (p.get("pipeline") or {}).get("ctx") or {}
+    code = starter.files(p["name"], p["key"], ctx.get("app_port") or 8080, ctx.get("health_path") or "/health")
+    try:
+        made = await repo_setup.provision(v["base_url"], v["setup_token"], v.get("parent_group") or "", p["key"],
+                                          p["name"], v["default_branch"] or "main", code,
+                                          {"README.md": starter.gitops_readme(p["name"], p["key"])})
+    except repo_setup.RepoSetupError as exc:
+        raise SetupError(f"GitLab: {exc}") from exc
+    return made["token"], made["detail"]
+
+
+def create(body: dict[str, Any], git_token: str | None = None) -> str:
+    """Create the project. Returns its id. Raises SetupError. git_token: the Developer token of repositories the
+    platform has just made (make_repositories)."""
+    p = plan(body)
+    if git_token is not None:
+        p["chosen"]["vcs"][1]["token"] = git_token
     pid = new_id("proj")
     row = _project_row(p)
     with get_conn() as conn:
@@ -499,10 +571,11 @@ def set_credentials(project_id: str, tool_id: str, values: dict[str, str]) -> di
                                               (project_id,)).fetchone()[0])
         slot = next((s for s in (template or {}).get("slots", []) if s["id"] == r["slot"]), None)
         provider = next((p for p in (slot or {}).get("providers", []) if p["id"] == r["provider"]), None)
-        if not provider or r["kind"] != "mcp":
+        auth = (provider.get("mcp") or provider).get("auth", "") if provider else ""
+        if not auth:
             raise SetupError("This tool's credentials are set in its own settings page")
         cfg = json.loads(r["config_json"])
-        headers = _headers(provider["mcp"].get("auth", ""), {**cfg, **{k: str(v) for k, v in values.items()}})
+        headers = _headers(auth, {**cfg, **{k: str(v) for k, v in values.items()}})
         if not headers:
             raise SetupError("Fill in the credentials")
         conn.execute("UPDATE project_tools SET headers_json = ? WHERE id = ?", (json.dumps(headers), tool_id))

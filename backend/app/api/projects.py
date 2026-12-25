@@ -46,12 +46,15 @@ async def check_tools(body: dict[str, Any]):
 
 @router.post("/from-template", response_model=ProjectOut)
 async def create_from_template(body: ProjectFromTemplate):
+    data = body.model_dump()
     try:
-        pid = project_setup.create(body.model_dump())
+        repos = await project_setup.make_repositories(data)
+        pid = project_setup.create(data, git_token=repos[0] if repos else None)
     except project_setup.SetupError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     envs = environments.list_envs(pid)
-    setup_run.start(pid, f"base/ and overlays {', '.join(e['name'] for e in envs)} committed" if envs else "")
+    setup_run.start(pid, f"base/ and overlays {', '.join(e['name'] for e in envs)} committed" if envs else "",
+                    repos_detail=repos[1] if repos else "")
     with get_conn() as conn:
         return _out(conn.execute("SELECT * FROM projects WHERE id = ?", (pid,)).fetchone())
 

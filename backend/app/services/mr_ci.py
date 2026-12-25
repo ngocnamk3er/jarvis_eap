@@ -37,6 +37,9 @@ async def _pipeline_merged(project: dict[str, Any]) -> bool:
     except CodeHostError:
         return False
     _merged.add(project["id"])
+    from app.services import setup_run
+
+    setup_run.done_todo(project["id"], "pipeline_mr")  # the setup screen no longer asks for the merge
     return True
 
 
