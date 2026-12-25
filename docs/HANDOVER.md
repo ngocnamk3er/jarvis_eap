@@ -397,6 +397,7 @@ Test backend: **38 passed** (`cd backend && .venv/bin/python -m pytest -q tests`
 | `infra/sandbox/` | Kata, router, namespace, image workspace — **README có toàn bộ bước cài** |
 | `infra/deploy/` | dựng cluster deploy + registry + ArgoCD (chung, không gắn dự án nào) |
 | `infra/penpot/`, `infra/mermaid/`, `infra/drawio/` | Penpot + bridge, Mermaid MCP, draw.io MCP + viewer |
+| `infra/README.md` | tổng quan infra: từng thư mục, thứ tự dựng máy mới, các `.env`, dữ liệu nào backup có/không |
 | `infra/jenkins/`, `infra/gitlab/` | Jenkins (image + plugin MCP Server) và GitLab CE 17.5.2, dùng chung cho mọi dự án |
 
 Bí mật chỉ nằm trong các file `.env` (không có trong git): `backend/.env` (khoá LLM, token router
