@@ -27,6 +27,7 @@ import {
   PROJECT_THREAD,
 } from "@/lib/api";
 import { HomeGuide } from "@/components/HomeGuide";
+import { WorkspaceSetupBanner } from "@/components/WorkspaceSetupBanner";
 import { JiraBoard } from "@/components/JiraBoard";
 import { JiraSettings } from "@/components/JiraSettings";
 import { WorkspaceView } from "@/components/WorkspaceView";
@@ -307,6 +308,7 @@ export default function PlatformPage() {
 
         {/* Main Content */}
         <main className="flex-1 overflow-y-auto bg-[var(--bg)]">
+          {projectId && <WorkspaceSetupBanner projectId={projectId} />}
           {shown === "home" && (
             <HomeGuide
               project={activeProject}

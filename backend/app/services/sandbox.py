@@ -3,8 +3,10 @@
 One Sandbox per server row with exec_mode "sandbox" (a member's personal workspace): its own VM (Kata), a
 persistent volume at /workspace, a Service the sandbox-router reaches it by. The platform:
 - creates it on first use and resumes it when it was suspended (spec.operatingMode);
-- provisions it once: a git token for its owner (git_tokens), git identity, and a clone of the project's
-  repository over HTTP (app.git_http) into the server's work_dir;
+- provisions it once: git identity, git credentials and a clone of the project's repository into the server's
+  work_dir. Platform git: over HTTP (app.git_http) with a token for its owner (git_tokens). GitLab: straight from
+  GitLab with the project's token (GitLab's protected main still keeps agents off main). No repository (product
+  verification): identity only, no clone;
 - runs commands through the router's /execute (token required), each under `timeout`, from work_dir.
 
 The upstream runtime splits the command with shlex and runs it without a shell, so every command goes to it as
@@ -19,6 +21,7 @@ import re
 import shlex
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
@@ -232,33 +235,80 @@ def issue_git_token(project_id: str, member_id: str) -> str:
     return token
 
 
-async def provision(server: dict[str, Any], name: str) -> str:
-    """Give the sandbox its owner's git token and identity and a clone of the repository. Returns a report line."""
-    owner = _owner(server)
-    url = repo_url(server["project_id"])
-    token = issue_git_token(server["project_id"], owner["id"])
+def reachable_url(url: str) -> str:
+    """A URL as the sandboxes reach it: localhost/127.0.0.1 on this machine becomes sandbox_host_address."""
+    parts = urlsplit(url)
+    if parts.hostname not in ("localhost", "127.0.0.1"):
+        return url
+    netloc = settings.sandbox_host_address + (f":{parts.port}" if parts.port else "")
+    return urlunsplit(parts._replace(netloc=netloc))
+
+
+def _project(project_id: str) -> dict[str, Any]:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+    if not row:
+        raise SandboxError(f"No project {project_id}")
+    return dict(row)
+
+
+def repo_access(project: dict[str, Any], owner: dict[str, Any]) -> tuple[str, str] | None:
+    """(clone URL, credential line for git's store) for a sandbox of this project, or None without a repository."""
+    mode = project.get("git_mode") or "local"
+    if mode == "none":
+        return None
+    if mode == "gitlab":
+        base = (project.get("git_base_url") or "").rstrip("/")
+        path = (project.get("git_project_path") or "").strip("/")
+        token = project.get("git_token") or ""
+        if not (base and path and token):
+            raise SandboxError("GitLab needs a base URL, a project path and a token")
+        base = reachable_url(base)
+        parts = urlsplit(base)
+        return f"{base}/{path}.git", f"{parts.scheme}://oauth2:{token}@{parts.netloc}"
+    token = issue_git_token(project["id"], owner["id"])
     host = re.sub(r"^https?://", "", settings.git_http_url.rstrip("/"))
     scheme = settings.git_http_url.split("://", 1)[0]
+    return repo_url(project["id"]), f"{scheme}://{owner['id']}:{token}@{host}"
+
+
+async def provision(server: dict[str, Any], name: str) -> str:
+    """Give the sandbox its git identity and credentials and a clone of the repository. Returns a report line."""
+    owner = _owner(server)
+    access = repo_access(_project(server["project_id"]), owner)
     work_dir = server.get("work_dir") or "/workspace"
     q = shlex.quote
+    if access:
+        url, credential = access
+        repo = (
+            "umask 077; "
+            f"printf '%s\\n' {q(credential)} > \"$HOME/.git-credentials\"; "
+            "git config --global credential.helper store; umask 022; "
+            f"if [ -d {q(work_dir)}/.git ]; then git -C {q(work_dir)} remote set-url origin {q(url)}; "
+            f"git -C {q(work_dir)} fetch -q origin; echo already-cloned; "
+            f"else mkdir -p {q(work_dir)}; git clone -q {q(url)} {q(work_dir)}; echo cloned; fi; "
+        )
+    else:
+        repo = f"mkdir -p {q(work_dir)}; "
     script = (
-        "set -e; mkdir -p \"$HOME\"; umask 077; "
-        f"printf '%s\\n' {q(f'{scheme}://{owner['id']}:{token}@{host}')} > \"$HOME/.git-credentials\"; "
-        "git config --global credential.helper store; "
+        "set -e; mkdir -p \"$HOME\"; "
         f"git config --global user.name {q(owner['name'])}; "
         f"git config --global user.email {q(owner['email'] or owner['id'] + '@localhost')}; "
-        "git config --global init.defaultBranch main; git config --global pull.rebase false; umask 022; "
-        f"if [ -d {q(work_dir)}/.git ]; then git -C {q(work_dir)} remote set-url origin {q(url)}; "
-        f"git -C {q(work_dir)} fetch -q origin; echo already-cloned; "
-        f"else mkdir -p {q(work_dir)}; git clone -q {q(url)} {q(work_dir)}; echo cloned; fi; "
+        "git config --global init.defaultBranch main; git config --global pull.rebase false; "
+        + repo +
         f"echo {q(server['project_id'])} > \"$HOME/.jarvis-provisioned\""
     )
     argv = f"timeout -k 5 120 bash -c {q(script)}"
     d = await _execute(name, argv, 120)
     if d.get("exit_code"):
-        raise SandboxError(f"Provisioning {name} failed: {(d.get('stderr') or d.get('stdout') or '').strip()[-400:]}")
+        err = (d.get("stderr") or d.get("stdout") or "").strip()[-400:]
+        if access:
+            err = err.replace(access[1], "<credentials>")
+        raise SandboxError(f"Provisioning {name} failed: {err}")
+    if not access:
+        return f"{server['name']}: sandbox {name} (Kata) ready, no repository (workspace {work_dir}) as {owner['name']}"
     how = "already had the clone, fetched" if "already-cloned" in (d.get("stdout") or "") else "cloned"
-    return f"{server['name']}: sandbox {name} (Kata) ready, {how} {url} into {work_dir} as {owner['name']}"
+    return f"{server['name']}: sandbox {name} (Kata) ready, {how} {access[0]} into {work_dir} as {owner['name']}"
 
 
 async def _prepared(server: dict[str, Any]) -> str:

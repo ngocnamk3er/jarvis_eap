@@ -27,6 +27,11 @@ class Settings(BaseSettings):
     sandbox_disk: str = "5Gi"
     # The git server (app.git_http) as the sandboxes reach it
     git_http_url: str = "http://192.168.67.1:8100"
+    # This machine as the sandboxes reach it: a code host at localhost/127.0.0.1 (the local GitLab) is cloned from
+    # here instead. A code host with a real name (gitlab.company.com) is used as it is.
+    sandbox_host_address: str = "192.168.67.1"
+    # A project made from a template gets its workspaces at once (local clones, sandboxes), in the background.
+    start_workspaces_on_create: bool = True
     # Previews of web servers in sandboxes (app.preview): http://<port>--<sandbox>.<preview_domain>:<preview_port>
     preview_domain: str = "localhost"
     preview_port: int = 8102

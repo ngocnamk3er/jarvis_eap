@@ -268,6 +268,44 @@ def _openai_tool_specs(enabled_mcps: list[dict[str, Any]], jira_key: str = "", m
     return [*shell, *code, *ops, handoff, *mcp]
 
 
+# origin, then the current branch (also when it has no commit yet: a clone of an empty repository), or the
+# commit when HEAD is detached
+REPO_CHECK = ("git rev-parse --is-inside-work-tree >/dev/null 2>&1 && git remote get-url origin "
+              "&& { git symbolic-ref --short -q HEAD || git rev-parse --short HEAD; }")
+
+
+def _without_userinfo(url: str) -> str:
+    return re.sub(r"://[^/@\s]+@", "://", url)
+
+
+async def repo_note(ctx: TurnContext) -> str:
+    """What the agent's workspace holds, looked at now rather than assumed: the clone (origin, current branch) and
+    the rules for working with it, or that there is no clone yet and the human has to set it up."""
+    if not (ctx.code and ctx.server) or ctx.role in NO_SHELL_ROLES:
+        return ""
+    try:
+        res = await run_command_on_server(ctx.server, REPO_CHECK, timeout_seconds=20, extra_env=ctx.git_env)
+        code, out, err = res.exit_code, res.stdout.split(), (res.stderr or "").strip()
+    except Exception as exc:  # noqa: BLE001 - the turn goes on; the agent is told what is known
+        code, out, err = 1, [], f"{type(exc).__name__}: {exc}"
+    root = ctx.server.get("work_dir") or "."
+    if code != 0 or len(out) < 2:
+        reason = err.splitlines()[-1][:200] if err else "it is not a git repository"
+        return (f"Repository: the workspace ({root}) does not hold a clone of the project repository yet ({reason}). "
+                "Do not clone it or set up git credentials yourself: tell the human to press Code → Set up, and "
+                "do the parts of the task that need no code until then.\n")
+    origin, branch = _without_userinfo(out[0]), out[1]
+    where = f" ({ctx.code.web_url})" if getattr(ctx.code, "web_url", "") else ""
+    return (
+        f"Repository: the workspace root {root} is already a clone of the project repository{where}: origin "
+        f"{origin}, now on branch {branch}, default branch {ctx.code.default_branch}. git is set up to fetch and "
+        "to push branches with the project's credentials: do not configure credentials, and never read, print or "
+        "copy ~/.git-credentials or any token. Work on merge requests only through the mr_* tools, not by calling "
+        "the code host's API (curl) yourself. For links in Jira or in your reply, use the URLs mr_create and mr_get "
+        "return: the origin address may be one only the workspace can reach.\n"
+    )
+
+
 def spec_flow(role: str, branch_hint: str, ctx: TurnContext) -> str:
     """How a role uses the project specification in the repository (docs/spec)."""
     slugs = {mcp_slug(m) for m in ctx.enabled_mcps}
@@ -717,8 +755,8 @@ async def _run_llm_agent(
         code_flow = ""
         if ctx.code and agent_cfg["role"] == "DEV":
             code_flow = (
-                f"Code flow: the workspace is a clone of the project repository (default branch "
-                f"{ctx.code.default_branch}, which is protected: never push to it). Start from an up-to-date "
+                f"Code flow: the default branch {ctx.code.default_branch} is protected: never push to it. Start "
+                f"from an up-to-date "
                 f"{ctx.code.default_branch} on a branch named like {branch_hint} "
                 f"(git fetch origin && git checkout -B <branch> origin/{ctx.code.default_branch}, or keep using the "
                 "ticket's branch if it exists). Commit, `git push -u origin <branch>`, open a merge request with "
@@ -800,6 +838,7 @@ async def _run_llm_agent(
             f"Project: {project['name']} · Linked Jira project: {jira_desc}\n"
             f"{focus}"
             f"Attached server: {srv_desc if agent_cfg['role'] not in NO_SHELL_ROLES else 'none (no shell)'}\n"
+            f"{await repo_note(ctx)}"
             f"{code_flow}"
             f"Enabled MCP servers: {mcp_list}\n"
             "Messages marked [colleague] come from other role agents working on this project; they are not yours. "

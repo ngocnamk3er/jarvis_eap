@@ -67,6 +67,13 @@ export interface ProjectTemplate {
   people: { role: RoleType; title: string; maintainer?: boolean }[];
 }
 
+export interface WorkspaceSetupStatus {
+  state: "none" | "running" | "done";
+  report: string[];
+  started_at?: string;
+  finished_at?: string;
+}
+
 export interface ProjectFromTemplate {
   template: string;
   name: string;
@@ -361,6 +368,8 @@ export const api = {
       method: "PUT",
       body: JSON.stringify({ values }),
     }),
+  workspaceSetupStatus: (projectId: string) =>
+    req<WorkspaceSetupStatus>(`/api/projects/${projectId}/workspaces/status`),
   discoverTool: (projectId: string, toolId: string) =>
     req<{ ok: boolean; tools: string[]; detail: string }>(`/api/projects/${projectId}/tools/${toolId}/discover`, {
       method: "POST",

@@ -14,6 +14,7 @@ def client(tmp_path: Path):
 
     settings.database_path = str(tmp_path / "test_platform.db")
     settings.llm_api_key = ""
+    settings.start_workspaces_on_create = False  # no clones or sandboxes from the API tests
     from app.main import app
 
     with TestClient(app) as c:
@@ -255,3 +256,73 @@ def test_environments_on_the_form_are_checked(client, gitops):
     res = client.post("/api/projects/from-template", json=body)
     assert res.status_code == 400 and "Environments" in res.text
     assert not any(p["key"] == "SHOP" for p in client.get("/api/projects").json())
+
+
+def test_sandboxes_reach_the_code_host(client):
+    from app.services import sandbox
+
+    assert sandbox.reachable_url("http://localhost:8929") == "http://192.168.67.1:8929"
+    assert sandbox.reachable_url("https://gitlab.example.com") == "https://gitlab.example.com"
+    owner = {"id": "mem_x", "name": "Dev", "email": ""}
+    gitlab = {"id": "p1", "git_mode": "gitlab", "git_base_url": "http://localhost:8929/",
+              "git_project_path": "shop/shop-demo", "git_token": "glpat-secret"}
+    assert sandbox.repo_access(gitlab, owner) == (
+        "http://192.168.67.1:8929/shop/shop-demo.git", "http://oauth2:glpat-secret@192.168.67.1:8929")
+    assert sandbox.repo_access({"id": "p2", "git_mode": "none"}, owner) is None
+    with pytest.raises(sandbox.SandboxError):
+        sandbox.repo_access({**gitlab, "git_token": ""}, owner)
+
+
+def test_new_project_starts_its_workspaces(client, monkeypatch, gitops):
+    import time
+
+    from app.config import settings
+    from app.services import code_host
+
+    started = []
+
+    async def fake_start(pid):
+        started.append(pid)
+        return [f"ws-shop-dev: sandbox ready ({pid})"]
+
+    monkeypatch.setattr(code_host, "start_workspaces", fake_start)
+    monkeypatch.setattr(settings, "start_workspaces_on_create", True)
+    body = {**DEV_BODY, "workspace": "sandbox"}
+    proj = client.post("/api/projects/from-template", json=body).json()
+    for _ in range(50):
+        status = client.get(f"/api/projects/{proj['id']}/workspaces/status").json()
+        if status["state"] == "done":
+            break
+        time.sleep(0.05)
+    assert started == [proj["id"]] and status["report"] == [f"ws-shop-dev: sandbox ready ({proj['id']})"]
+    from app.db import get_conn
+
+    with get_conn() as conn:
+        modes = {r[0] for r in conn.execute("SELECT exec_mode FROM servers WHERE project_id = ?", (proj["id"],))}
+    assert modes == {"sandbox"}
+
+
+def test_agents_are_told_what_their_workspace_holds(tmp_path):
+    import asyncio
+    from types import SimpleNamespace
+
+    from app.services.agent_runner import TurnContext, repo_note
+
+    code = SimpleNamespace(default_branch="main", web_url="http://localhost:8929/shop/shop-demo")
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    server = {"id": "srv_t", "name": "ws-shop-dev", "exec_mode": "local", "work_dir": str(ws), "read_only": 0}
+    ctx = TurnContext(jira=None, jira_key="SHOP", server=server, role="DEV", code=code)
+
+    missing = asyncio.run(repo_note(ctx))
+    assert "does not hold a clone" in missing and "Code → Set up" in missing
+
+    subprocess.run(["git", "init", "-q", "-b", "main", str(ws)], check=True)
+    subprocess.run(["git", "-C", str(ws), "remote", "add", "origin",
+                    "http://oauth2:glpat-secret@192.168.67.1:8929/shop/shop-demo.git"], check=True)
+    note = asyncio.run(repo_note(ctx))
+    assert "already a clone" in note and "origin http://192.168.67.1:8929/shop/shop-demo.git" in note
+    assert "on branch" in note and "glpat-secret" not in note and "~/.git-credentials" in note
+
+    assert asyncio.run(repo_note(TurnContext(jira=None, jira_key="SHOP", server=server, role="REVIEWER", code=code))) == ""
+    assert asyncio.run(repo_note(TurnContext(jira=None, jira_key="SHOP", server=server, role="DEV"))) == ""

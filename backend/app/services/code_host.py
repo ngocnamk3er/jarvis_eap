@@ -584,6 +584,44 @@ def code_host_for(project: dict[str, Any]) -> LocalGit | RestGitLab:
 
 # ------------------------------------------------------------------ connecting server workspaces to the repository
 
+SANDBOX_STARTS = 3  # Kata VMs started at once; each one boots a VM, so more at once only queues on the node
+
+
+async def setup_sandboxes(servers: list[dict[str, Any]]) -> list[str]:
+    """Create (or resume) and provision every sandbox server, a few at a time. One report line each."""
+    from app.services import sandbox
+
+    gate = asyncio.Semaphore(SANDBOX_STARTS)
+
+    async def one(s: dict[str, Any]) -> str:
+        async with gate:
+            try:
+                return await sandbox.setup(s)
+            except sandbox.SandboxError as exc:
+                return f"{s['name']}: {exc}"
+
+    return list(await asyncio.gather(*(one(s) for s in servers if s["exec_mode"] == "sandbox")))
+
+
+def _project_servers(project_id: str) -> tuple[dict[str, Any], list[dict[str, Any]], str | None]:
+    with get_conn() as conn:
+        project = dict(conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone())
+        servers = [dict(r) for r in conn.execute("SELECT * FROM servers WHERE project_id = ?", (project_id,))]
+        dev = conn.execute("SELECT default_server_id FROM agent_configs WHERE project_id = ? AND role = 'DEV' LIMIT 1",
+                           (project_id,)).fetchone()
+    seed = next((s["work_dir"] for s in servers if dev and s["id"] == dev[0] and s["exec_mode"] == "local"), None)
+    return project, servers, seed
+
+
+async def start_workspaces(project_id: str) -> list[str]:
+    """Every workspace of a project ready to work in: local folders cloned, sandboxes created and provisioned.
+    A project without a repository (product verification) gets its sandboxes only."""
+    project, servers, seed = _project_servers(project_id)
+    if project.get("git_mode") == "none":
+        return await setup_sandboxes(servers)
+    return await setup_workspaces(project, servers, seed)
+
+
 async def setup_workspaces(project: dict[str, Any], servers: list[dict[str, Any]], seed_dir: str | None) -> list[str]:
     """Make every local server's workspace a clone of the project repository.
 
@@ -600,15 +638,8 @@ async def setup_workspaces(project: dict[str, Any], servers: list[dict[str, Any]
     for s in servers:
         if s["exec_mode"] == "local":
             dirs.setdefault(str(Path(s["work_dir"]).expanduser().resolve()), []).append(s["name"])
-    if isinstance(host, LocalGit):  # workspace sandboxes clone over HTTP (app.git_http), each with its owner's token
-        from app.services import sandbox
-
-        for s in servers:
-            if s["exec_mode"] == "sandbox":
-                try:
-                    report.append(await sandbox.setup(s))
-                except sandbox.SandboxError as exc:
-                    report.append(f"{s['name']}: {exc}")
+    # workspace sandboxes clone for themselves: platform git over app.git_http, GitLab straight from GitLab
+    report.extend(await setup_sandboxes(servers))
 
     async def git(*args: str, cwd: str) -> tuple[int, str]:
         return await _run(["git", *args], cwd=cwd, env=env, timeout=120)

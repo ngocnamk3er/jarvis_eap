@@ -42,6 +42,7 @@ cd ~/workspace/jarvis-all/jarvis-platform-mvp
 
 # 1. hai cluster
 minikube start -p pay-mvp --keep-context
+docker network disconnect pay-mvp kata-poc 2>/dev/null || true       # BẮT BUỘC trước khi start, xem dưới
 minikube start -p kata-poc --keep-context
 minikube -p kata-poc ssh -- sudo mount -o remount,size=3G /dev/shm   # BẮT BUỘC, mất sau mỗi lần restart node
 docker inspect kata-poc --format '{{json .NetworkSettings.Networks}}' | grep -q pay-mvp \
@@ -65,6 +66,12 @@ kubectl --context pay-mvp -n argocd get applications           # Synced / Health
 curl -s -X POST localhost:8000/api/servers/srv_u_nam/exec -H 'content-type: application/json' \
   -d '{"command":"uname -r; git log -1 --oneline"}'            # kernel 6.18.x = đang ở trong VM Kata
 ```
+
+Start `kata-poc` khi node còn gắn mạng `pay-mvp` thì minikube thấy 2 IP, báo "container addresses should have 2
+values" và ghi đè cấu hình control-plane sang `192.168.77.3` (chứng chỉ chỉ hợp lệ cho `192.168.67.2`): etcd,
+controller-manager, scheduler lỗi, sandbox mới Pending mãi. Sửa (đã gặp 2026-12-25): trong node, sao lưu rồi
+`sed -i 's/192\.168\.77\.3/192.168.67.2/g'` trên `/etc/kubernetes/manifests/{etcd,kube-apiserver}.yaml` và
+`/etc/kubernetes/{controller-manager,scheduler}.conf`, rồi `crictl stop` container kube-scheduler để nó đọc lại.
 
 Nếu sandbox không READY (thường do quên remount `/dev/shm` trước khi pod chạy): remount, rồi tạm dừng và chạy lại
 nó. Ổ dữ liệu được giữ.
