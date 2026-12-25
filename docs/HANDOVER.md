@@ -376,7 +376,7 @@ Test backend: **38 passed** (`cd backend && .venv/bin/python -m pytest -q tests`
 | `frontend/src/components/` | các màn hình (ServersView, CodeView, SpecView, WorkspaceView…) |
 | `infra/sandbox/` | Kata, router, namespace, image workspace — **README có toàn bộ bước cài** |
 | `infra/deploy/` | dựng cluster deploy + registry + ArgoCD (chung, không gắn dự án nào) |
-| `infra/penpot/`, `infra/spec-mcp/` | Penpot + bridge, Mermaid/draw.io |
+| `infra/penpot/`, `infra/mermaid/`, `infra/spec-mcp/` | Penpot + bridge, Mermaid MCP, draw.io MCP + viewer |
 
 Bí mật chỉ nằm trong các file `.env` (không có trong git): `backend/.env` (khoá LLM, token router
 `SANDBOX_ROUTER_TOKEN`), `infra/sandbox/.env` (cùng token, để tạo Secret của router), `infra/penpot/.env`, `infra/spec-mcp/.env`, `infra/deploy/.env` (token ArgoCD của account `jarvis`), `infra/postgres/.env` (mật khẩu DB; `DATABASE_URL` trong
@@ -426,8 +426,9 @@ cd "$M/frontend" && npm ci
 # 4. tự dựng những gì cần: Jenkins (~/workspace/jarvis/jenkins, mạng docker citools), GitLab
 #    (~/workspace/jarvis/gitlab), cluster pay-mvp + registry + ArgoCD (infra/deploy/README.md, "Re-creating from
 #    scratch"), Penpot (infra/penpot/README.md)
-#    Mermaid MCP + draw.io MCP + draw.io viewer: một lệnh (token draw.io nằm trong infra/spec-mcp/.env ở bước 2)
-cd "$M/infra/spec-mcp" && docker compose up -d     # :1122 Mermaid, :3001 draw.io MCP, :8095 viewer
+#    Mermaid MCP; draw.io MCP + draw.io viewer (token draw.io nằm trong infra/spec-mcp/.env ở bước 2)
+cd "$M/infra/mermaid" && docker compose up -d      # :1122 Mermaid
+cd "$M/infra/spec-mcp" && docker compose up -d     # :3001 draw.io MCP, :8095 viewer
 #    Postgres: infra/postgres/.env đã có từ bước 2 (backend/.env có DATABASE_URL khớp); không có thì tạo như README.md
 cd "$M/infra/postgres" && docker compose up -d     # 127.0.0.1:5433; backend tự tạo bảng khi chạy
 

@@ -245,7 +245,7 @@ def _add_tech_lead(conn: Conn) -> None:
 
 
 def _add_spec_tools(conn: Conn) -> None:
-    """Demo BA + DEV: the Mermaid and draw.io MCPs (infra/spec-mcp) for diagrams in docs/spec."""
+    """Demo BA + DEV: the Mermaid (infra/mermaid) and draw.io (infra/spec-mcp) MCPs for diagrams in docs/spec."""
     token = ""  # draw.io MCP's bearer token: set through Agent Studio on a real install
     presets = [
         ("Mermaid MCP", MERMAID_MCP_URL, {}, ["generate_mermaid_diagram"],

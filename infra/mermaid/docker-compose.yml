@@ -1,0 +1,10 @@
+# Mermaid MCP: renders a Mermaid block to a PNG for the BA and DEV agents. Loopback only, no token. See README.md.
+name: mermaid
+
+services:
+  mermaid-mcp:
+    image: susuperli/mcp-mermaid
+    container_name: mermaid-mcp
+    command: ["node", "build/index.js", "-t", "streamable", "-p", "1122"]
+    ports: ["127.0.0.1:1122:1122"]
+    restart: unless-stopped
