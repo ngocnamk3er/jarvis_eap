@@ -151,7 +151,7 @@ xong (Jira MCP đã tách ra :8011 nên agent vẫn dùng được Jira).
 
 ## 4. Đã làm
 
-### 2026-12-28: Orchestrator cho từng ticket
+### 2026-12-28: Orchestrator cho từng ticket (commit 17c30e0)
 
 - **Là gì:** agent LLM của nền tảng (vai `ORCHESTRATOR`, không cần tạo agent) chạy một ticket từ spec tới QA trên
   env đầu tiên. Người bấm **Run orchestrator** trên thanh tím của thread ticket; **Stop** dừng sau lượt đang chạy.
