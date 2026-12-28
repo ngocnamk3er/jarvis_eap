@@ -93,6 +93,16 @@ TICKET_SLOT = {
     ],
 }
 
+# A real headless browser through the Playwright MCP (README.md, "Optional services": its --allowed-origins must let
+# it open the environments, e.g. http://192.168.67.1:* for Docker CD). Without one a TESTER cannot use a web page.
+PLAYWRIGHT: dict[str, Any] = {
+    "id": "playwright", "label": "Playwright MCP", "type": "mcp", "fields": [
+        _f("url", "MCP URL", "url", default="http://127.0.0.1:8931/mcp"),
+    ], "mcp": {"name": "Playwright MCP", "category": "QA", "roles": ["TESTER", "PENTEST"],
+               "blocked_tools": PLAYWRIGHT_BLOCKED_TOOLS,
+               "description": "Drive a real browser: open pages, read the page, click/type, screenshots"}}
+
+
 DEV_TEMPLATE: dict[str, Any] = {
     "id": "dev",
     "name": "Development project",
@@ -210,6 +220,13 @@ DEV_TEMPLATE: dict[str, Any] = {
             ],
         },
         {
+            "id": "browser",
+            "label": "Browser for the Tester",
+            "required": False,
+            "default": "playwright",  # picked on the form unless turned off: QA of a web page needs a browser
+            "providers": [PLAYWRIGHT],
+        },
+        {
             "id": "design",
             "label": "Design",
             "required": False,
@@ -278,11 +295,7 @@ PV_TEMPLATE: dict[str, Any] = {
             "label": "Browser",
             "required": True,
             "providers": [
-                {"id": "playwright", "label": "Playwright MCP", "type": "mcp", "fields": [
-                    _f("url", "MCP URL", "url", default="http://127.0.0.1:8931/mcp"),
-                ], "mcp": {"name": "Playwright MCP", "category": "QA", "roles": ["TESTER", "PENTEST"],
-                           "blocked_tools": PLAYWRIGHT_BLOCKED_TOOLS,
-                           "description": "Drive a real browser: open pages, read the page, click/type, screenshots"}},
+                PLAYWRIGHT,
             ],
         },
         {
@@ -356,6 +369,6 @@ def public(template: dict[str, Any]) -> dict[str, Any]:
     return {
         **{k: template[k] for k in ("id", "name", "description", "fields", "agents", "people")},
         **({"pipeline": template["pipeline"]} if template.get("pipeline") else {}),
-        "slots": [{**{k: s[k] for k in ("id", "label", "required")},
+        "slots": [{**{k: s[k] for k in ("id", "label", "required", "default") if k in s},
                    "providers": [provider(p) for p in s["providers"]]} for s in template["slots"]],
     }

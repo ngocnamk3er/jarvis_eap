@@ -56,12 +56,14 @@ Open `http://127.0.0.1:3000`.
 
 ### 3. Optional services (each runs as its own long-lived process; restart them after a reboot)
 ```bash
-# Playwright MCP for the TESTER (port 8931)
+# Playwright MCP for the TESTER (port 8931; a Dev project picks it by default, "Browser for the Tester").
+# Allowed origins: the platform, and every port of the environments' hosts (http://192.168.67.1:* = Docker CD on this
+# machine, http://192.168.77.2:* = the ArgoCD cluster pay-mvp). A project with another Environment URL host adds it.
 mkdir -p backend/data/playwright-out && cd backend/data/playwright-out
 npx -y @playwright/mcp@0.0.88 --port 8931 --host 127.0.0.1 --headless --isolated --caps vision \
   --image-responses allow --output-dir "$PWD" \
   --executable-path ~/.cache/ms-playwright/chromium-1228/chrome-linux64/chrome \
-  --allowed-origins "http://127.0.0.1:3000;http://localhost:3000;http://127.0.0.1:8090;http://localhost:8090;http://192.168.77.2:30081;http://192.168.77.2:30082;http://192.168.77.2:30083"
+  --allowed-origins "http://127.0.0.1:3000;http://localhost:3000;http://127.0.0.1:8090;http://localhost:8090;http://192.168.67.1:*;http://192.168.77.2:*"
 
 # Penpot + its MCP (docker, restarts by itself) and the bridge tab (node, needs restarting)
 cd infra/penpot && docker compose -p penpot up -d

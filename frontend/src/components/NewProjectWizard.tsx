@@ -100,7 +100,7 @@ export function NewProjectWizard({ onClose, onCreated, initialTemplate }: Props)
     setPipeEdit(false);
     setPipeFiles({});
     setChecks(null);
-    setProviders(Object.fromEntries(t.slots.map((s) => [s.id, s.required ? s.providers[0].id : ""])));
+    setProviders(Object.fromEntries(t.slots.map((s) => [s.id, s.required ? s.providers[0].id : (s.default ?? "")])));
     setAgents(Object.fromEntries(t.agents.map((a) => [a.role, { on: a.default || a.required, owner: "", email: "" }])));
     setPeople(Object.fromEntries(t.people.map((p) => [p.role, { name: "", email: "" }])));
     setError("");

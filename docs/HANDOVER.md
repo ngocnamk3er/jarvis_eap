@@ -151,6 +151,32 @@ xong (Jira MCP đã tách ra :8011 nên agent vẫn dùng được Jira).
 
 ## 4. Đã làm
 
+### 2026-12-28: Chạy kịch bản test (QA, QB, QC), sửa REVIEWER / TESTER / DEV, Playwright mặc định (commit này)
+
+- **Chạy `docs/TEST_SCENARIO.md`** 3 lần (dự án QA, QB, QC, Platform build + Docker CD). QB chạy trọn 7 bước: setup
+  10 s, BA → DEV → CI → REVIEWER ~6,5 phút, merge → dev → TESTER done ~5,5 phút. Lỗi tìm thấy và đã sửa:
+  1. **REVIEWER không gửi verdict** (QA): đọc lại cùng file 11 lần, hết 24 vòng, chỉ viết "APPROVED" trong chat; MR
+     không có approval mà orchestrator vẫn chờ merge. Sửa: cùng nội dung đọc lần hai trong một lượt chỉ trả lời nhắc
+     (`_first_read`); diff/file bị cắt ở 14 000 ký tự thì ghi rõ; prompt "verdict chỉ trong chat không tính";
+     `wait_for merge` bị từ chối khi MR chưa có approval (dự án có REVIEWER). Badge "changes requested" theo verdict
+     **mới nhất** (`_last_verdict`).
+  2. **App giao ra hỏng giao diện mà mọi agent báo PASS** (QB): JS có `{{` (chuỗi format Python không được format) nên
+     script không chạy; test của DEV chỉ kiểm HTML, TESTER không có trình duyệt. Sửa: DEV phải `node --check` script
+     của trang trước khi push (test gọi node phải tự skip khi CI không có node); TESTER không có trình duyệt thì
+     `node --check` và ghi tiêu chí UI là "not verified (no browser)", có trình duyệt thì UI chỉ tính khi tự thao
+     tác; orchestrator ghi tiêu chí chưa kiểm vào báo cáo cuối.
+  3. **Template Dev có ô "Browser for the Tester"** (Playwright MCP cho TESTER), form chọn sẵn (`default` của slot,
+     `public()` giữ lại). Dịch vụ Playwright MCP (:8931) phải chạy khi tạo dự án; `--allowed-origins` thêm
+     `http://192.168.67.1:*` và `http://192.168.77.2:*` (README, "Optional services"). Dự án đã tạo không có
+     Playwright (tool cố định theo template).
+- **Đã thử bỏ rồi gỡ:** platform tự merge (token Maintainer riêng) — anh quyết giữ người merge. Cột
+  `projects.git_merge_token` còn trong Postgres (rỗng, không dùng).
+- **Chưa kiểm được:** TESTER có Playwright trên dự án thật (chưa tạo được dự án mới), TESTER không trình duyệt dùng
+  `node --check` (QC dừng trước bước TESTER vì **OpenRouter hết credit**, lỗi 402: request xin tối đa 131 072 token).
+- Để lại (dữ liệu test): dự án QA (MR !1, !2; QA-2 chạy nhầm), QB (QB-1 done, giao diện hỏng), QC (QC-1 blocked),
+  container `jarvis-qa-dev` / `jarvis-qb-dev` / `jarvis-qc-dev`.
+- Thử: 92 test pass, `tsc` sạch.
+
 ### 2026-12-28: Orchestrator cho từng ticket (commit 17c30e0)
 
 - **Là gì:** agent LLM của nền tảng (vai `ORCHESTRATOR`, không cần tạo agent) chạy một ticket từ spec tới QA trên

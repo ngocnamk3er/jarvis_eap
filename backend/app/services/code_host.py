@@ -27,6 +27,20 @@ class CodeHostError(Exception):
     pass
 
 
+def _last_verdict(notes: list[dict[str, Any]]) -> str:
+    """The latest review verdict in the MR's notes: "approve", "changes" or "" (an approval after a request for
+    changes counts, so the MR is not held as "changes requested" forever)."""
+    for n in reversed(notes):
+        if n["body"].startswith("**Approved**"):
+            return "approve"
+        if n["body"].startswith("**Changes requested**"):
+            return "changes"
+    return ""
+
+
+DIFF_LIMIT = 14000  # characters of an MR diff given to an agent
+
+
 @dataclass
 class MergeRequest:
     iid: int
@@ -218,7 +232,7 @@ class RestGitLab:
             target_branch=m["target_branch"], state=m["state"], author=(m.get("author") or {}).get("username", ""),
             issue_key=issue_key_for(m["title"], m["source_branch"], jira_key), url=m.get("web_url", ""), sha=sha,
             pipeline=await self._pipeline(sha), approved_by=approved,
-            changes_requested=any(n["body"].startswith("**Changes requested**") for n in notes[-5:]),
+            changes_requested=_last_verdict(notes) == "changes",
             merged_by=((m.get("merged_by") or {}).get("username", "")), notes=notes if detail else [],
             pipeline_log=_build_log(self.project_id, sha) if detail else "",
         )
@@ -292,7 +306,11 @@ class RestGitLab:
     async def diff(self, iid: int) -> str:
         files = await self._diff_files(iid, 50)
         parts = [f"--- {f['old_path']}\n+++ {f['new_path']}\n{f['diff']}" for f in files]
-        return "\n".join(parts)[:14000] or "(no changes)"
+        text = "\n".join(parts)
+        if len(text) > DIFF_LIMIT:  # said, so the model reads the rest of a file instead of asking for the diff again
+            return (text[:DIFF_LIMIT] + f"\n[diff cut at {DIFF_LIMIT} characters; changed files: "
+                    + ", ".join(f["new_path"] for f in files) + ". Read the rest with repo_read_file.]")
+        return text or "(no changes)"
 
     async def changed_files(self, iid: int) -> list[str]:
         files = await self._diff_files(iid, 100)
@@ -303,7 +321,8 @@ class RestGitLab:
                               params={"ref": ref or self.default_branch})
         if out is None:
             raise CodeHostError(f"{path} not found at {ref or self.default_branch}")
-        return (out if isinstance(out, str) else json.dumps(out))[:limit]
+        text = out if isinstance(out, str) else json.dumps(out)
+        return text if len(text) <= limit else text[:limit] + f"\n[file cut at {limit} of {len(text)} characters]"
 
     async def list_files(self, prefix: str, ref: str) -> list[str]:
         out = await self._req("GET", "/repository/tree", params={"path": prefix.strip("/"), "ref": ref or

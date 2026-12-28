@@ -62,6 +62,7 @@ export interface TemplateSlot {
   id: string;
   label: string;
   required: boolean;
+  default?: string; // provider picked on the form at first (an optional slot)
   providers: TemplateProvider[];
 }
 

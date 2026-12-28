@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import re
 import uuid
@@ -123,6 +124,7 @@ class TurnContext:
     target_url: str = ""  # product verification: the product under test
     scope: list[str] = field(default_factory=list)  # product verification: the only hosts agents may reach
     agents: list[str] = field(default_factory=list)  # conductor: the roles that have an agent in this project
+    reads: dict[str, str] = field(default_factory=dict)  # mr_diff / repo_read_file this turn: content hash -> summary
 
 
 URL_RE = re.compile(r"\b(?:https?|wss?|ftp)://[^\s'\"<>()]+", re.I)
@@ -357,8 +359,9 @@ def conductor_prompt(project: dict[str, Any], issue: Issue, ctx: TurnContext) ->
         "3. wait_for ci on that MR. Failed: delegate DEV with the failure (mr_get shows the end of the CI log), "
         "then wait_for ci again.",
         "4. CI green: REVIEWER reviews the MR. Changes requested: DEV fixes them on the same branch, then CI and "
-        "REVIEWER again.",
-        "5. Approved and green: wait_for merge. Only a person merges; you cannot and must not ask an agent to.",
+        "REVIEWER again. Trust mr_get, not the report: the review counts only when mr_get shows 'approved by' or "
+        "'changes requested'. If it shows 'not reviewed', delegate REVIEWER again to give its verdict with mr_review.",
+        "5. Approved (mr_get) and green: wait_for merge. Only a person merges; you cannot and must not ask an agent to.",
     ]
     cfg = ctx.deploy or {}
     auto = [e for e in cfg.get("envs", []) if e.get("auto_deploy")]
@@ -370,7 +373,8 @@ def conductor_prompt(project: dict[str, Any], issue: Issue, ctx: TurnContext) ->
             "DEV fixes it on a new branch from main with a new MR (back to step 3).",
             f"7. TESTER verifies the ticket's acceptance criteria on {env['url']} (tell it this URL; it is where the "
             "merged version runs). Failed: DEV fixes it on a new branch and MR, then the flow repeats from step 3.",
-            "8. Passed: finish with outcome done. Releasing to further environments is a person's call, not yours.",
+            "8. Passed: finish with outcome done; if TESTER could not verify some criteria (e.g. no browser), say "
+            "which in the summary. Releasing to further environments is a person's call, not yours.",
         ]
     else:
         lines += ["6. The project has no deployments: after the merge, TESTER verifies the acceptance criteria from "
@@ -592,6 +596,10 @@ async def _execute_tool(name: str, args: dict[str, Any], ctx: TurnContext) -> tu
     if name == "wait_for" or name == "finish":
         if ctx.mode != "conductor":
             return False, f"{name} not available", "Only the ticket's orchestrator waits and finishes."
+        if name == "wait_for" and str(args.get("event", "")).lower() == "merge":
+            refused = await _merge_wait_refused(args, ctx)
+            if refused:
+                return refused
         return _conductor_step(name, args, ctx)
 
     if name == "delegate" and ctx.mode == "conductor":
@@ -728,6 +736,27 @@ def _arg_hint(args: dict[str, Any]) -> str:
     return ""
 
 
+async def _merge_wait_refused(args: dict[str, Any], ctx: TurnContext) -> tuple[bool, str, str] | None:
+    """wait_for merge only once the MR has an approval on the code host: a verdict that is only written in an agent's
+    report is not a review (REVIEWER can run out of rounds before mr_review). Without a REVIEWER agent a person
+    reviews, so there is nothing to check."""
+    iid = int(args.get("mr_iid") or 0)
+    if not ctx.code or "REVIEWER" not in ctx.agents or iid <= 0:
+        return None
+    try:
+        mr = await ctx.code.get_mr(iid)
+    except CodeHostError as exc:
+        return False, f"MR !{iid} not readable", str(exc)
+    if mr.state != "opened" or mr.approved_by:
+        return None
+    why = "REVIEWER requested changes" if mr.changes_requested else "the merge request has no approval"
+    return False, f"MR !{iid} is not approved", (
+        f"Not recorded: {why} (mr_get: {mr.line()}). A verdict that is only written in a report does not count; "
+        f"it must be given with mr_review. Delegate REVIEWER to give its verdict on !{iid} with mr_review"
+        + (" (DEV first, if changes were requested)" if mr.changes_requested else "")
+        + ", then check mr_get and wait_for merge.")
+
+
 def _conductor_step(name: str, args: dict[str, Any], ctx: TurnContext) -> tuple[bool, str, str]:
     """wait_for / finish: recorded in ctx.events; services/orchestrator.py acts on the last one after the turn."""
     if name == "finish":
@@ -763,6 +792,20 @@ def _conductor_step(name: str, args: dict[str, Any], ctx: TurnContext) -> tuple[
     what = {"ci": f"the CI result of MR !{wait.get('mr_iid')}", "merge": f"a person to merge MR !{wait.get('mr_iid')}",
             "deploy": f"{wait.get('environment')} to run {wait.get('version')}", "human": "a person's answer"}[event]
     return True, f"Wait for {what}", "Recorded. End your turn now with a 1-3 line status; you are woken when it happens."
+
+
+def _first_read(ctx: TurnContext, summary: str, out: str) -> tuple[bool, str, str]:
+    """The same content read twice in one turn (same file again, a branch and its head commit, the diff again) is not
+    sent again: models re-read instead of deciding, and run out of rounds (a REVIEWER read app.py 11 times)."""
+    key = hashlib.sha256(out.encode()).hexdigest()
+    first = ctx.reads.get(key)
+    if first is not None:
+        nudge = (" Give your verdict with mr_review now." if ctx.role == "REVIEWER" else "")
+        return True, f"{summary}: already read", (
+            f"Same content as your earlier call in this turn ({first}); it is above in this conversation. Do not read "
+            f"it again: use what you have.{nudge}")
+    ctx.reads[key] = summary
+    return True, summary, out
 
 
 async def _execute_code_tool(name: str, args: dict[str, Any], ctx: TurnContext) -> tuple[bool, str, str]:
@@ -810,11 +853,13 @@ async def _execute_code_tool(name: str, args: dict[str, Any], ctx: TurnContext) 
                 f"{mr.line()}\nAuthor: {mr.author} · head {mr.sha[:10]}\n{mr.description}\n"
                 f"Notes:\n{notes or '(none)'}{log}"
             )
-        if name == "mr_diff":
-            return True, f"Diff of MR !{iid}", await code.diff(iid)
-        if name == "repo_read_file":
-            path, ref = str(args.get("path", "")), str(args.get("ref") or "")
-            return True, f"Read {path}@{ref or code.default_branch}", await code.read_file(path, ref)
+        if name in ("mr_diff", "repo_read_file"):
+            if name == "mr_diff":
+                summary, out = f"Diff of MR !{iid}", await code.diff(iid)
+            else:
+                path, ref = str(args.get("path", "")), str(args.get("ref") or "")
+                summary, out = f"Read {path}@{ref or code.default_branch}", await code.read_file(path, ref)
+            return _first_read(ctx, summary, out)
         if name == "mr_comment":
             body = str(args.get("body", "")).strip()
             await code.comment(iid, ctx.author, body)
@@ -954,6 +999,11 @@ async def _run_llm_agent(
                 "ticket's branch if it exists). Commit, `git push -u origin <branch>`, open a merge request with "
                 "mr_create, then hand off to REVIEWER. When review asks for changes, fix them on the same branch and "
                 "push again: the MR and its CI update.\n"
+                "Web pages: a test that only finds the right text in the HTML does not show the page works. Before "
+                "you push, run `node --check` on every inline <script> of the pages you serve (Node is in your "
+                "sandbox): a syntax error, e.g. doubled braces {{ }} left by a template that is not formatted, means "
+                "the page does nothing. A test that runs node must skip when node is not installed: CI's test image may not "
+                "have it.\n"
             )
             code_flow += ci_test_note(ctx.deploy)
         elif ctx.code and agent_cfg["role"] == "REVIEWER":
@@ -963,7 +1013,9 @@ async def _run_llm_agent(
                 "result is the one mr_get shows; do not look for it elsewhere. Request changes if CI failed, tests are "
                 "missing, or the change does not meet the ticket. Judge the diff, not the MR description: if the diff is "
                 "empty or does not contain what the description claims, request changes. Aim to give your verdict within about 8 tool calls; "
-                "give exactly one verdict with mr_review. After request_changes, hand off to "
+                "give exactly one verdict with mr_review, as soon as you have it: a verdict only written in your reply does not "
+                "count (the MR stays 'not reviewed' and nobody can merge). Each file once is enough: a repeat read only "
+                "returns a reminder. After request_changes, hand off to "
                 "DEV with the numbered fixes. After approve, do not hand off: a human maintainer merges, and the "
                 "platform hands the ticket to TESTER after the merge.\n"
             )
@@ -974,6 +1026,15 @@ async def _run_llm_agent(
                 "playwright__browser_snapshot, act with browser_click / browser_type / browser_fill_form (they take "
                 "the ref from the snapshot), and look at it with playwright__browser_take_screenshot. Report what you "
                 "saw against the acceptance criteria, and close the browser (browser_close) when done.\n"
+            )
+        if agent_cfg["role"] == "TESTER":
+            code_flow += (
+                ("UI criteria count only when you did them in the browser as a user would (type, click, filter) and "
+                 "saw the result; reading the HTML or the code is not testing the page.\n") if browser else
+                ("You have no browser in this project. For a web page, at least save it with curl and run `node "
+                 "--check` on each inline <script> (Node is in your sandbox): a syntax error means the page does "
+                 "nothing, which fails its UI criteria. Report the UI criteria you could not do as a user as "
+                 "'not verified (no browser)', never as passed.\n")
             )
         if ctx.target_url:
             code_flow += (

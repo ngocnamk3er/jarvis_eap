@@ -1168,6 +1168,80 @@ def test_orchestrator_wait_for_checks_its_arguments():
     assert ctx.events[-1] == {"type": "wait", "event": "deploy", "environment": "dev", "version": "abc1234"}
 
 
+def test_orchestrator_waits_for_a_merge_only_once_the_mr_is_approved():
+    """Found in the QA trial: REVIEWER ran out of rounds with "APPROVED" only in its report, and the orchestrator
+    waited for a merge of an MR nobody had reviewed."""
+    import asyncio
+
+    from app.services.agent_runner import TurnContext, _execute_tool
+    from app.services.code_host import MergeRequest
+
+    mr = MergeRequest(iid=1, title="QA-1", description="", source_branch="QA-1", target_branch="main",
+                      state="opened", author="dev", issue_key="QA-1", url="", sha="4d2a6d9", pipeline="success")
+
+    class Code:
+        async def get_mr(self, iid):
+            return mr
+
+    def wait(agents):
+        ctx = TurnContext(jira=None, jira_key="", server=None, mode="conductor", code=Code(), agents=agents)
+        return asyncio.run(_execute_tool("wait_for", {"event": "merge", "mr_iid": 1}, ctx)), ctx
+
+    (ok, title, out), ctx = wait(["BA", "DEV", "REVIEWER"])
+    assert not ok and title == "MR !1 is not approved" and "mr_review" in out and not ctx.events
+    mr.changes_requested = True
+    assert "DEV first" in wait(["DEV", "REVIEWER"])[0][2]
+    mr.changes_requested, mr.approved_by = False, ["reviewer"]
+    (ok, _, _), ctx = wait(["DEV", "REVIEWER"])
+    assert ok and ctx.events[-1] == {"type": "wait", "event": "merge", "mr_iid": 1}
+    mr.approved_by = []
+    assert wait(["DEV"])[0][0]  # no REVIEWER agent: a person reviews
+
+
+def test_a_repeat_read_in_one_turn_is_not_sent_again():
+    import asyncio
+
+    from app.services.agent_runner import TurnContext, _execute_code_tool
+
+    class Code:
+        default_branch = "main"
+
+        async def read_file(self, path, ref):
+            return "print('app')\n" if path == "app.py" else "other"
+
+        async def diff(self, iid):
+            return "--- app.py\n+++ app.py\n+x"
+
+    ctx = TurnContext(jira=None, jira_key="", server=None, role="REVIEWER", code=Code())
+
+    def read(name, args):
+        return asyncio.run(_execute_code_tool(name, args, ctx))
+
+    assert read("repo_read_file", {"path": "app.py", "ref": "QA-1"}) == (True, "Read app.py@QA-1", "print('app')\n")
+    ok, title, out = read("repo_read_file", {"path": "app.py", "ref": "4d2a6d9"})  # the branch head: same content
+    assert ok and title == "Read app.py@4d2a6d9: already read"
+    assert "Read app.py@QA-1" in out and "mr_review now" in out and "print" not in out
+    assert read("mr_diff", {"iid": 1})[2].startswith("--- app.py")
+    assert read("mr_diff", {"iid": 1})[1] == "Diff of MR !1: already read"
+    assert read("repo_read_file", {"path": "README.md"})[2] == "other"
+
+
+def test_a_cut_diff_says_so():
+    import asyncio
+
+    from app.services.code_host import DIFF_LIMIT, RestGitLab
+
+    host = RestGitLab.__new__(RestGitLab)
+
+    async def files(iid, per_page):
+        return [{"old_path": "a.py", "new_path": "a.py", "diff": "+" * DIFF_LIMIT},
+                {"old_path": "b.py", "new_path": "b.py", "diff": "+b"}]
+
+    host._diff_files = files
+    out = asyncio.run(host.diff(1))
+    assert out.endswith("[diff cut at 14000 characters; changed files: a.py, b.py. Read the rest with repo_read_file.]")
+
+
 def test_orchestrator_is_woken_when_the_environment_runs_the_version(client, monkeypatch):
     import asyncio
     import json
@@ -1225,3 +1299,14 @@ def test_a_merge_under_the_orchestrator_queues_no_qa_handoff(client):
         conn.execute("UPDATE orchestrations SET state = 'done' WHERE thread_key = 'PAY-418'")
     asyncio.run(on_merged(project, mr, "lead"))
     assert _pending(pid, "PAY-418")["role"] == "TESTER"  # without it, as before
+
+
+def test_an_approval_after_a_request_for_changes_counts():
+    from app.services.code_host import _last_verdict
+
+    asked = {"body": "**Changes requested**\n\n1. tests"}
+    ok = {"body": "**Approved**\n\nlooks good"}
+    chat = {"body": "a comment"}
+    assert _last_verdict([asked, ok, chat]) == "approve"
+    assert _last_verdict([ok, asked]) == "changes"
+    assert _last_verdict([chat]) == ""

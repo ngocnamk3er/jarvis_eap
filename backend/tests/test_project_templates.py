@@ -1188,3 +1188,60 @@ def test_real_docker_build_and_deploy(client, gitops, tmp_path, monkeypatch):
     finally:
         subprocess.run(["docker", "rm", "-f", "jarvis-dktest-dev"], capture_output=True)
         subprocess.run(["docker", "rmi", f"dktest-app:{sha[:7]}"], capture_output=True)
+
+
+def test_the_dev_template_gives_the_tester_a_browser_by_default():
+    """Found in the QB trial: without a browser the TESTER passed UI criteria of a page whose script did not parse."""
+    from app.project_templates import TEMPLATES
+
+    slot = next(s for s in TEMPLATES["dev"]["slots"] if s["id"] == "browser")
+    assert not slot["required"] and slot["default"] == "playwright"
+    assert slot["providers"][0]["mcp"]["roles"] == ["TESTER", "PENTEST"]
+    from app.project_templates import public
+
+    on_form = next(s for s in public(TEMPLATES["dev"])["slots"] if s["id"] == "browser")
+    assert on_form["default"] == "playwright"  # the form picks it at first
+    pv = next(s for s in TEMPLATES["pv"]["slots"] if s["id"] == "browser")
+    assert pv["providers"][0] is slot["providers"][0]  # one definition for both templates
+
+
+def _prompt(monkeypatch, role: str, mcps: list[dict]) -> str:
+    """The system prompt _run_llm_agent builds for this role (the model is not called)."""
+    import asyncio
+
+    from app.services import agent_runner
+    from app.services.agent_runner import TurnContext
+
+    seen: dict[str, str] = {}
+
+    async def fake_turn(**kw):
+        seen["prompt"] = kw["system_prompt"]
+        raise RuntimeError("stop here")
+
+    class Code:
+        default_branch = "main"
+
+    monkeypatch.setattr(agent_runner, "run_graph_turn", fake_turn)
+    deploy = {"ci": "builtin", "envs": [{"name": "dev", "url": "http://192.168.67.1:30160", "auto_deploy": True,
+                                         "qa": False, "promote_from": "", "protected": False, "approver_roles": []}],
+              "pipeline": {"ctx": {}}}
+    ctx = TurnContext(jira=None, jira_key="QB", server=None, role=role, code=Code(), deploy=deploy,
+                      enabled_mcps=mcps, project_id="p1", thread_key="QB-1")
+    cfg = {"role": role, "display_name": role.title(), "model": "scripted", "system_prompt": ""}
+    try:
+        asyncio.run(agent_runner._run_llm_agent(project={"id": "p1", "name": "QB Todo"}, issue=None, history=[], user_message="go",
+                                                agent_cfg=cfg, ctx=ctx))
+    except RuntimeError:
+        pass
+    return seen["prompt"]
+
+
+def test_tester_and_dev_prompts_say_how_a_web_page_is_checked(monkeypatch):
+    browser = {"name": "Playwright MCP", "url": "http://127.0.0.1:8931/mcp", "tool_schemas": [{"name": "x"}],
+               "discovered_tools": [], "allowed_tools": []}
+    blind = _prompt(monkeypatch, "TESTER", [])
+    assert "node --check" in blind and "not verified (no browser)" in blind
+    seeing = _prompt(monkeypatch, "TESTER", [browser])
+    assert "UI criteria count only when you did them in the browser" in seeing and "no browser" not in seeing
+    dev = _prompt(monkeypatch, "DEV", [])
+    assert "node --check" in dev and "does not show the page works" in dev
