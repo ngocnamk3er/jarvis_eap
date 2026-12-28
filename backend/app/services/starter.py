@@ -86,11 +86,13 @@ Every merge request commit is tested by Jenkins (`{k}-mr-ci`, status `jenkins-ci
     }
 
 
-def gitops_readme(name: str, key: str) -> str:
+def gitops_readme(name: str, key: str, cd: str = "argocd") -> str:
     k = key.lower()
+    runs = (f"The Jarvis platform runs each overlay as a Docker container `jarvis-{k}-<env>` on its machine (the image, "
+            "version and port of the overlay; `base/` is not used by Docker, it is there should the project move to a "
+            "cluster).") if cd == "docker" else f"ArgoCD's ApplicationSet `{k}` turns every overlay into an app."
     return f"""# {name}: GitOps
 
 `base/` is the service; each `overlays/<env>/` is one environment, written by the Jarvis platform (Deployments →
-Environments). Jenkins (`{k}-ci`, `{k}-promote`) changes only the version lines. ArgoCD's ApplicationSet `{k}`
-turns every overlay into an app.
+Environments). Jenkins (`{k}-ci`, `{k}-promote`) changes only the version lines. {runs}
 """

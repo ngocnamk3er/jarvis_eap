@@ -15,6 +15,7 @@ def client(tmp_path: Path):
     settings.llm_api_key = ""
     settings.start_workspaces_on_create = False  # no clones or sandboxes from the API tests
     settings.mr_watch_seconds = 0  # no background merge request watcher
+    settings.docker_cd_seconds = 0  # no background Docker deployer
     from app.main import app
 
     with TestClient(app) as c:
@@ -753,3 +754,182 @@ def test_new_repositories_on_the_form(client, monkeypatch):
     gl.level = 30
     checks = {c["name"]: c for c in client.post("/api/projects/check-tools", json=NEW_REPOS_BODY).json()["checks"]}
     assert not checks["GitLab"]["ok"] and "needs Maintainer or Owner" in checks["GitLab"]["detail"]
+
+
+# ------------------------------------------------------------------------------------------------ Docker as CD
+
+def _docker_body(gitops: Path) -> dict:
+    body = json.loads(json.dumps(DEV_BODY))
+    body["slots"]["cd"] = {"provider": "docker", "values": {"gitops_repo": str(gitops),
+                                                          "env_url_template": "http://10.0.0.1:{node_port}"}}
+    return body
+
+
+def _set_version(gitops: Path, tmp_path: Path, env: str, tag: str) -> None:
+    """What Jenkins does after a build: change overlays/<env>'s version line and push."""
+    work = tmp_path / f"jenkins-{env}-{tag}"
+    subprocess.run(["git", "clone", "-q", str(gitops), str(work)], check=True)
+    f = work / "overlays" / env / "kustomization.yaml"
+    f.write_text(f.read_text().replace('newTag: "0000000"', f'newTag: "{tag}"'))
+    for cmd in (["add", "-A"], ["-c", "user.name=j", "-c", "user.email=j@j", "commit", "-qm", "ci"],
+                ["push", "-q", "origin", "HEAD:main"]):
+        subprocess.run(["git", "-C", str(work), *cmd], check=True)
+
+
+def test_docker_is_the_second_cd_tool_and_needs_no_registry(client, gitops):
+    ts = {t["id"]: t for t in client.get("/api/projects/templates").json()}
+    cd = {s["id"]: s for s in ts["dev"]["slots"]}["cd"]
+    assert [p["id"] for p in cd["providers"]] == ["argocd", "docker"]
+    docker = cd["providers"][1]
+    assert docker["replicas"] is False and {e["replicas"] for e in docker["environments"]} == {1}
+    registry = next(f for f in ts["dev"]["pipeline"]["fields"] if f["key"] == "registry")
+    assert registry["skip_when"] == {"cd": "docker"}
+
+    res = client.post("/api/projects/from-template", json=_docker_body(gitops))
+    assert res.status_code == 200, res.text
+    pid = res.json()["id"]
+    from app.db import get_conn
+    from app.services import environments, project_setup
+
+    with get_conn() as conn:
+        cfg = json.loads(conn.execute("SELECT deploy_json FROM projects WHERE id = ?", (pid,)).fetchone()[0])
+    assert cfg["cd"] == "docker" and cfg["bind_address"] == "0.0.0.0" and "argocd_url" not in cfg
+    assert cfg["image_registry"] == "" and cfg["pipeline"]["ctx"]["cd_kind"] == "docker"
+    assert [e["url"] for e in environments.list_envs(pid)][:2] == ["http://10.0.0.1:30100", "http://10.0.0.1:30101"]
+
+    dev = subprocess.run(["git", "--git-dir", str(gitops), "show", "main:overlays/dev/kustomization.yaml"],
+                         capture_output=True, text=True, check=True).stdout
+    assert "newName: shop-app\n" in dev and "value: 30100" in dev  # the local image, no registry
+
+    files = project_setup.pipeline_files(cfg)
+    ci = files["Jenkinsfile"]
+    assert "docker push" not in ci and "REGISTRY" not in ci and '-t "$IMAGE:$TAG"' in ci
+    assert "stage('Deploy (GitOps)')" in ci and "ROLLOUT = 'the platform\\'s Docker deployer'" in ci
+    assert "ROLLOUT" in files["jenkins/promote.Jenkinsfile"]
+
+
+def test_argocd_projects_keep_their_registry(client, gitops):
+    proj = client.post("/api/projects/from-template", json=DEV_BODY).json()
+    from app.db import get_conn
+    from app.services import project_setup
+
+    with get_conn() as conn:
+        cfg = json.loads(conn.execute("SELECT deploy_json FROM projects WHERE id = ?", (proj["id"],)).fetchone()[0])
+    assert cfg["cd"] == "argocd" and cfg["image_registry"] == "192.168.77.250:5000"
+    ci = project_setup.pipeline_files(cfg)["Jenkinsfile"]
+    assert 'docker push -q "$REGISTRY/$IMAGE:$TAG"' in ci and "ROLLOUT = 'ArgoCD'" in ci
+
+
+def test_docker_environments_are_single_containers(client, gitops):
+    body = _docker_body(gitops)
+    body["slots"]["cd"]["environments"] = [{"name": "dev", "auto_deploy": True, "replicas": 3}]
+    pid = client.post("/api/projects/from-template", json=body).json()["id"]
+    from app.services import environments
+    assert [e["replicas"] for e in environments.list_envs(pid)] == [1]
+
+
+def test_docker_bind_address_is_checked(client, gitops):
+    body = _docker_body(gitops)
+    body["slots"]["cd"]["values"]["bind_address"] = "everywhere"
+    res = client.post("/api/projects/from-template", json=body)
+    assert res.status_code == 400 and "IPv4" in res.text
+
+
+def test_docker_plan_follows_git():
+    from app.services import docker_cd
+
+    cfg = {"app_name": "shop", "image": "shop-app", "bind_address": "0.0.0.0"}
+    overlay = ('images:\n  - name: shop-app\n    newName: shop-app\n    newTag: "{tag}"\n'
+               "patches:\n  - target: {{kind: Service, name: shop}}\n    patch: |-\n      - op: replace\n"
+               "        path: /spec/ports/0/nodePort\n        value: {port}\n")
+    want = docker_cd.desired(cfg, {"dev": overlay.format(tag="abc1234", port=30100),
+                                   "test": overlay.format(tag="0000000", port=30101)})
+    assert want["dev"] == {"env": "dev", "waiting": False, "name": "jarvis-shop-dev", "image": "shop-app:abc1234",
+                           "tag": "abc1234", "port": 30100, "bind": "0.0.0.0"}
+    assert want["test"]["waiting"]
+
+    up = {"name": "jarvis-shop-dev", "state": "running", "env": "dev", "image": "shop-app:abc1234", "port": "30100",
+          "bind": "0.0.0.0"}
+    assert docker_cd.plan(want, [up]) == []  # matches: nothing to do
+    assert docker_cd.plan(want, []) == [("run", want["dev"])]  # missing
+    assert docker_cd.plan(want, [{**up, "image": "shop-app:old0000"}]) == [("run", want["dev"])]  # new version
+    assert docker_cd.plan(want, [{**up, "state": "exited"}]) == [("run", want["dev"])]  # stopped by hand
+    gone = {**up, "name": "jarvis-shop-staging", "env": "staging"}
+    assert docker_cd.plan(want, [up, gone]) == [("remove", gone)]  # overlay removed
+
+
+def test_docker_deployer_runs_what_git_asks_for(client, gitops, tmp_path, monkeypatch):
+    import asyncio
+
+    from app.services import docker_cd
+    from app.services.deploy import deploy_config
+    from app.api.workspace import _load_project
+
+    pid = client.post("/api/projects/from-template", json=_docker_body(gitops)).json()["id"]
+    calls: list[tuple] = []
+    running: list[dict] = []
+
+    async def fake_docker(*args, timeout=120):
+        calls.append(args)
+        if args[0] == "ps":
+            return 0, "\n".join("|".join(c[k] for k in ("name", "state", "env", "image", "port", "bind"))
+                                for c in running), ""
+        if args[:2] == ("image", "inspect"):
+            return (0, "sha256:x", "") if args[-1] == "shop-app:abc1234" else (1, "", "No such image")
+        return 0, "", ""
+
+    monkeypatch.setattr(docker_cd, "_docker", fake_docker)
+    project = _load_project(pid)
+
+    # before the first build: nothing runs, every environment waits
+    states = asyncio.run(docker_cd.reconcile(project, deploy_config(project)))
+    assert {s["state"] for s in states.values()} == {"waiting"}
+    assert not [c for c in calls if c[0] == "run"]
+
+    # CI built abc1234 for dev: its container is made from the local image
+    _set_version(gitops, tmp_path, "dev", "abc1234")
+    from app.services import environments
+    environments._snapshots.clear()
+    states = asyncio.run(docker_cd.reconcile(project, deploy_config(project)))
+    run = next(c for c in calls if c[0] == "run")
+    assert "jarvis-shop-dev" in run and "0.0.0.0:30100:8080" in run and "shop-app:abc1234" in run
+    assert "APP_VERSION=abc1234" in run and "jarvis.project=shop" in run and "--restart" in run
+    assert states["dev"]["state"] == "running" and states["test"]["state"] == "waiting"
+
+    # an image that is not on this machine: reported, the old container is left alone
+    calls.clear()
+    _set_version(gitops, tmp_path, "test", "def5678")
+    environments._snapshots.clear()
+    running.append({"name": "jarvis-shop-dev", "state": "running", "env": "dev", "image": "shop-app:abc1234",
+                    "port": "30100", "bind": "0.0.0.0"})
+    states = asyncio.run(docker_cd.reconcile(project, deploy_config(project)))
+    assert states["test"]["state"] == "error" and "not on this machine" in states["test"]["detail"]
+    assert not [c for c in calls if c[0] in ("run", "rm")]
+
+    # the status page shows the deployer's state next to each environment
+    status = client.get(f"/api/projects/{pid}/deploy").json()
+    assert status["cd"] == "docker"
+    assert next(e for e in status["envs"] if e["name"] == "dev")["runtime"]["state"] == "running"
+
+
+def test_docker_deployer_changes_nothing_when_git_cannot_be_read(client, gitops, monkeypatch):
+    import asyncio
+    import shutil
+
+    from app.services import docker_cd, environments
+    from app.services.deploy import deploy_config
+    from app.api.workspace import _load_project
+
+    pid = client.post("/api/projects/from-template", json=_docker_body(gitops)).json()["id"]
+    calls: list[tuple] = []
+
+    async def fake_docker(*args, timeout=120):
+        calls.append(args)
+        return 0, "jarvis-shop-dev|running|dev|shop-app:abc1234|30100|0.0.0.0", ""
+
+    monkeypatch.setattr(docker_cd, "_docker", fake_docker)
+    shutil.rmtree(gitops)
+    environments._snapshots.clear()
+    project = _load_project(pid)
+    states = asyncio.run(docker_cd.reconcile(project, deploy_config(project)))
+    assert calls == [] and {s["state"] for s in states.values()} == {"error"}

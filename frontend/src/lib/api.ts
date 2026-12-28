@@ -54,6 +54,8 @@ export interface TemplateProvider {
   read_only?: boolean; // the agents may call its read tools only
   mcp_tools?: string[]; // the tools the agents may call; [] = all the server lists
   environments?: EnvDraft[]; // CD: the pipeline a new project starts with
+  env_help?: string; // CD: what each environment becomes with this tool
+  replicas?: boolean; // CD: false when an environment is one container (Docker)
 }
 
 export interface TemplateSlot {
@@ -234,6 +236,8 @@ export interface DeployEnv extends EnvSettings {
   ready_version: string; // the source's version, when it differs: waiting to be released
   approval: ReleaseApproval | null;
   detail: string;
+  // Docker as CD: what the platform's deployer did with this environment's container
+  runtime?: { state: "running" | "waiting" | "error" | "restarting"; detail: string; at: string } | null;
 }
 
 export interface DeployBuild {
@@ -250,6 +254,7 @@ export interface DeployStatus {
   configured: boolean;
   jenkins_url?: string;
   argocd_url?: string;
+  cd?: "argocd" | "docker" | "";
   ci_job?: string;
   promote_job?: string;
   manager_roles?: RoleType[];

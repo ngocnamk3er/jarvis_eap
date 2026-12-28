@@ -42,6 +42,7 @@ def client(tmp_path: Path, monkeypatch):
     settings.llm_api_key = ""  # no model: tests that need an agent script it (_script)
     settings.start_workspaces_on_create = False
     settings.mr_watch_seconds = 0  # no background merge request watcher
+    settings.docker_cd_seconds = 0  # no background Docker deployer
     from app.main import app
     from tests.demo_seed import seed_demo_project
 

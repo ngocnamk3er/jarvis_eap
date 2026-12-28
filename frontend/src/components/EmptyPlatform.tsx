@@ -29,7 +29,7 @@ const FLOW = [
   { icon: GitPullRequest, label: "MR + CI" },
   { icon: UserCheck, label: "@reviewer" },
   { icon: GitMerge, label: "You merge" },
-  { icon: Rocket, label: "ArgoCD deploys" },
+  { icon: Rocket, label: "Auto deploy" },
 ];
 
 const TEMPLATES = [
@@ -37,8 +37,8 @@ const TEMPLATES = [
     id: "dev",
     icon: Workflow,
     title: "Development project",
-    blurb: "New GitLab repositories with a starter app, a Jenkins pipeline and ArgoCD environments, all made for you.",
-    tools: ["GitLab", "Jenkins", "ArgoCD", "Jira", "Penpot"],
+    blurb: "New GitLab repositories with a starter app, a Jenkins pipeline and environments on ArgoCD or Docker, all made for you.",
+    tools: ["GitLab", "Jenkins", "ArgoCD or Docker", "Jira", "Penpot"],
     agents: ["PO", "PM", "BA", "DEV", "REVIEWER", "TESTER", "DEVOPS"],
     tint: "from-blue-500 to-violet-500",
   },

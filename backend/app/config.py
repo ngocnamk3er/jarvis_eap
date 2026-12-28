@@ -41,6 +41,8 @@ class Settings(BaseSettings):
     # Projects with a generated pipeline: how often the platform looks for new merge request heads and merges
     # (it starts the Jenkins jobs itself; services/mr_ci.py). 0 turns the watcher off.
     mr_watch_seconds: int = 30
+    # Projects with Docker as CD (services/docker_cd.py): how often their containers are matched to Git; 0: never
+    docker_cd_seconds: int = 15
     # ArgoCD's API (services/argocd.py): its certificate is usually self-signed, so it is not checked unless this is on
     argocd_verify_tls: bool = False
     # Previews of web servers in sandboxes (app.preview): http://<port>--<sandbox>.<preview_domain>:<preview_port>

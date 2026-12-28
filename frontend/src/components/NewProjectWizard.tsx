@@ -114,10 +114,10 @@ export function NewProjectWizard({ onClose, onCreated, initialTemplate }: Props)
     !!template?.pipeline && Object.entries(template.pipeline.requires).every(([slot, pid]) => providers[slot] === pid);
   const steps: StepId[] = ["template", "project", "tools", ...(hasPipeline ? (["pipeline"] as StepId[]) : []), "agents", "review"];
   const cur: StepId = steps[Math.min(step, steps.length - 1)];
-  const pipeFields = (template?.pipeline?.fields ?? []).filter((f) => !f.cd_only || !!providers.cd);
   /** A provider's fields the form asks for: not those the platform fills in for the providers picked (skip_when). */
   const asked = (fs: TemplateField[]) =>
     fs.filter((f) => !Object.entries(f.skip_when ?? {}).some(([slot, pid]) => providers[slot] === pid));
+  const pipeFields = asked((template?.pipeline?.fields ?? []).filter((f) => !f.cd_only || !!providers.cd));
   const newRepos = providers.vcs === "gitlab_new";
   const repoGroup = () => {
     const parent = (values.vcs?.parent_group ?? "").trim().replace(/^\/+|\/+$/g, "");
@@ -294,8 +294,8 @@ export function NewProjectWizard({ onClose, onCreated, initialTemplate }: Props)
       <div className="space-y-1.5">
         <div className="text-[11px] font-semibold text-[var(--text-muted)]">Environments</div>
         <p className="text-[10px] text-[var(--text-muted)]">
-          Each one gets its own overlay in the GitOps repository and its own namespace. They all wait for the first CI
-          build; after that CI deploys the first one and each release moves a version one step along.
+          {chosen(slotId)?.env_help || "Each one gets its own overlay in the GitOps repository."} They all wait for the
+          first CI build; after that CI deploys the first one and each release moves a version one step along.
         </p>
         {envs.map((e, i) => (
           <div key={i} className="rounded-lg border border-[var(--border)] p-2 flex flex-wrap items-center gap-2 text-[11px]">
@@ -325,17 +325,19 @@ export function NewProjectWizard({ onClose, onCreated, initialTemplate }: Props)
             <label className="flex items-center gap-1 cursor-pointer">
               <input type="checkbox" checked={e.qa} onChange={(ev) => patch(i, { qa: ev.target.checked })} /> QA here
             </label>
-            <label className="flex items-center gap-1">
-              replicas
-              <input
-                type="number"
-                min={1}
-                max={5}
-                value={e.replicas}
-                onChange={(ev) => patch(i, { replicas: Math.min(5, Math.max(1, Number(ev.target.value) || 1)) })}
-                className={`${small} w-12`}
-              />
-            </label>
+            {chosen(slotId)?.replicas !== false && (
+              <label className="flex items-center gap-1">
+                replicas
+                <input
+                  type="number"
+                  min={1}
+                  max={5}
+                  value={e.replicas}
+                  onChange={(ev) => patch(i, { replicas: Math.min(5, Math.max(1, Number(ev.target.value) || 1)) })}
+                  className={`${small} w-12`}
+                />
+              </label>
+            )}
             <label className="flex items-center gap-1 cursor-pointer">
               <input
                 type="checkbox"

@@ -2,7 +2,8 @@
 
 Adding an environment writes overlays/<name>/kustomization.yaml (starting at the version of the environment it is
 released from) and pushes it; the ArgoCD ApplicationSet creates the app for every overlay, so the environment comes
-up within seconds. Removing one deletes its overlay, and ArgoCD deletes the app and what it deployed.
+up within seconds. Removing one deletes its overlay, and ArgoCD deletes the app and what it deployed. With Docker as
+the CD tool (services/docker_cd.py) the platform does ArgoCD's part: one container per overlay.
 
 How versions move is data too: an environment is either deployed by CI after every merge (auto_deploy) or released
 from another one (promote_from), and a protected one needs an approval by a person with one of its approver roles
@@ -133,10 +134,14 @@ _SNAPSHOT_SECONDS = 10.0
 _snapshots: dict[str, tuple[float, dict[str, str]]] = {}
 
 
-def _overlays(cfg: dict[str, Any]) -> dict[str, str]:
-    """Environment name -> its kustomization.yaml, as on the main branch of the GitOps repository."""
+def _overlays(cfg: dict[str, Any], strict: bool = False) -> dict[str, str]:
+    """Environment name -> its kustomization.yaml, as on the main branch of the GitOps repository. A repository that
+    cannot be read gives {} (no versions to show), or with strict raises EnvError: the Docker deployer must not take
+    "unreadable" for "no environments left" and remove them."""
     raw = cfg.get("gitops_repo") or ""
     if not raw:
+        if strict:
+            raise EnvError("This project has no GitOps repository.")
         return {}
     cached = _snapshots.get(raw)
     if cached and time.monotonic() - cached[0] < _SNAPSHOT_SECONDS:
@@ -148,6 +153,8 @@ def _overlays(cfg: dict[str, Any]) -> dict[str, str]:
             texts = {d.name: (d / "kustomization.yaml").read_text() for d in sorted(Path(tmp, "w", "overlays").glob("*"))
                      if (d / "kustomization.yaml").is_file()}
     except EnvError:
+        if strict:
+            raise
         return {}
     _snapshots[raw] = (time.monotonic(), texts)
     return texts
@@ -164,11 +171,13 @@ def overlay_names(cfg: dict[str, Any]) -> list[str]:
 
 
 def overlay_yaml(cfg: dict[str, Any], env: dict[str, Any], tag: str) -> str:
-    missing = [k for k in ("image", "image_registry", "app_name") if not cfg.get(k)]
+    # with Docker the image is on this machine, under its own name: no registry
+    needed = ("image", "app_name") if cfg.get("cd") == "docker" else ("image", "image_registry", "app_name")
+    missing = [k for k in needed if not cfg.get(k)]
     if missing:  # set with the project (CD tool + Pipeline step); nothing is guessed
         raise EnvError(f"The project's deploy settings lack {', '.join(missing)}: give it the generated pipeline "
                        "(Pipeline step, or POST /api/projects/<id>/pipeline)")
-    image, registry, app = cfg["image"], cfg["image_registry"], cfg["app_name"]
+    image, registry, app = cfg["image"], cfg.get("image_registry") or "", cfg["app_name"]
     return (
         "apiVersion: kustomize.config.k8s.io/v1beta1\n"
         "kind: Kustomization\n"
@@ -187,7 +196,7 @@ def overlay_yaml(cfg: dict[str, Any], env: dict[str, Any], tag: str) -> str:
         "# environments deployed after each merge, the release job for the others.\n"
         "images:\n"
         f"  - name: {image}\n"
-        f"    newName: {registry}/{image}\n"
+        f"    newName: {registry + '/' if registry else ''}{image}\n"
         f'    newTag: "{tag}"\n'
         "configMapGenerator:\n"
         "  - name: app-config\n"
@@ -233,6 +242,10 @@ def _commit_overlays(cfg: dict[str, Any], changes: dict[str, str | None], messag
                     continue  # someone pushed in between: start again from the new tip
                 raise
             _snapshots.pop(cfg.get("gitops_repo") or "", None)
+            if cfg.get("cd") == "docker":
+                from app.services import docker_cd
+
+                docker_cd.kick()  # bring the containers in line now, not at the next look
             return _git("rev-parse", "--short", "HEAD", cwd=work).strip()
     raise EnvError("The GitOps repository kept changing; try again.")
 
@@ -330,6 +343,8 @@ def write_initial(project_id: str, cfg: dict[str, Any], envs: list[dict[str, Any
 def add_env(project: dict[str, Any], cfg: dict[str, Any], body: dict[str, Any], by: dict[str, Any]) -> dict[str, Any]:
     envs = list_envs(project["id"])
     e = _normalise(body)
+    if cfg.get("cd") == "docker":
+        e["replicas"] = 1  # one container per environment
     e["node_port"] = _free_port(cfg, envs)
     e["url"] = cfg.get("env_url_template", "").format(node_port=e["node_port"])
     e["position"] = len(envs)
@@ -361,6 +376,8 @@ def update_env(project: dict[str, Any], cfg: dict[str, Any], name: str, body: di
         raise EnvError(f"No environment '{name}'.")
     body = {k: v for k, v in body.items() if k != "name"}
     e = _normalise(body, cur)
+    if cfg.get("cd") == "docker":
+        e["replicas"] = 1  # one container per environment
     new = [e if x["name"] == name else x for x in envs]
     if e["qa"]:
         _single_qa(new, name)

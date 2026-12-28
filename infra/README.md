@@ -2,7 +2,8 @@
 
 Everything the platform needs besides its own code (`backend/`, `frontend/`). The backend does not read these
 folders while it runs; they are the recipe to set the machine up again, and their `.env` files hold the secrets.
-Nothing here is per project: the platform makes each project's repositories, Jenkins jobs, ArgoCD ApplicationSet
+Nothing here is per project (a project with Docker as CD needs no `deploy`: the platform runs its containers on this
+machine's Docker): the platform makes each project's repositories, Jenkins jobs, ArgoCD ApplicationSet
 and sandboxes itself when the project is created.
 
 | Folder | What | Where it runs | Restarts by itself |

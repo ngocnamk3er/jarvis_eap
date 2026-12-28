@@ -29,12 +29,22 @@ function envStyle(e: DeployEnv): string {
   return "border-amber-400/60 bg-amber-500/5";
 }
 
-function how(e: DeployEnv): string {
-  if (e.auto_deploy) return "Automatic: every merge to main → Jenkins CI tests, builds and pushes the image → ArgoCD deploys it.";
+function how(e: DeployEnv, docker: boolean): string {
+  if (e.auto_deploy)
+    return docker
+      ? "Automatic: every merge to main → Jenkins CI tests and builds the image → the platform runs it in Docker."
+      : "Automatic: every merge to main → Jenkins CI tests, builds and pushes the image → ArgoCD deploys it.";
   return e.protected
     ? `${e.approver_roles.join(" or ")} approves the version here, then @devops releases ${e.promote_from} → ${e.name}.`
-    : `A human asks @devops → Jenkins release job (${e.promote_from} → ${e.name}) → ArgoCD.`;
+    : `A human asks @devops → Jenkins release job (${e.promote_from} → ${e.name}) → ${docker ? "Docker" : "ArgoCD"}.`;
 }
+
+const RUNTIME_STYLE: Record<string, string> = {
+  running: "text-[var(--text-muted)]",
+  waiting: "text-amber-600 dark:text-amber-400",
+  restarting: "text-amber-600 dark:text-amber-400",
+  error: "text-red-500",
+};
 
 function BuildRow({ b }: { b: DeployBuild }) {
   const icon =
@@ -57,8 +67,8 @@ function BuildRow({ b }: { b: DeployBuild }) {
   );
 }
 
-function EnvCard({ e, member, busy, onApprove, onRevoke }: {
-  e: DeployEnv; member: Member; busy: boolean; onApprove: () => void; onRevoke: () => void;
+function EnvCard({ e, member, busy, docker, onApprove, onRevoke }: {
+  e: DeployEnv; member: Member; busy: boolean; docker: boolean; onApprove: () => void; onRevoke: () => void;
 }) {
   const approver = e.approver_roles.includes(member.role);
   const rolling = e.target_version && e.version && e.target_version !== e.version;
@@ -83,6 +93,11 @@ function EnvCard({ e, member, busy, onApprove, onRevoke }: {
       <div className="font-mono text-2xl font-bold" data-version>{e.version || "—"}</div>
       {rolling && <div className="text-[11px] text-sky-600">rolling out {e.target_version}…</div>}
       <a href={e.url} target="_blank" rel="noreferrer" className="text-[11px] font-mono text-[var(--accent)] break-all">{e.url}</a>
+      {e.runtime && (
+        <div className={`text-[10px] leading-snug break-all ${RUNTIME_STYLE[e.runtime.state] ?? ""}`} data-runtime={e.runtime.state}>
+          Docker: {e.runtime.detail}
+        </div>
+      )}
       {e.ready_version && (
         <div className="text-[11px]">
           <span className="font-mono font-bold">{e.ready_version}</span> ready from {e.promote_from}
@@ -114,7 +129,7 @@ function EnvCard({ e, member, busy, onApprove, onRevoke }: {
           )
         ) : null
       )}
-      <p className="text-[11px] text-[var(--text-muted)] leading-snug pt-1">{how(e)}</p>
+      <p className="text-[11px] text-[var(--text-muted)] leading-snug pt-1">{how(e, docker)}</p>
     </div>
   );
 }
@@ -123,8 +138,8 @@ const EMPTY: EnvDraft = {
   name: "", promote_from: "", auto_deploy: false, qa: false, protected: false, approver_roles: [], replicas: 1,
 };
 
-function EnvForm({ value, names, onChange, fixedName }: {
-  value: EnvDraft; names: string[]; fixedName?: boolean; onChange: (v: EnvDraft) => void;
+function EnvForm({ value, names, onChange, fixedName, noReplicas }: {
+  value: EnvDraft; names: string[]; fixedName?: boolean; noReplicas?: boolean; onChange: (v: EnvDraft) => void;
 }) {
   const set = (patch: Partial<EnvDraft>) => onChange({ ...value, ...patch });
   const source = value.auto_deploy ? "__ci" : value.promote_from;
@@ -148,11 +163,13 @@ function EnvForm({ value, names, onChange, fixedName }: {
           {!value.auto_deploy && !value.promote_from && <option value="">— choose —</option>}
         </select>
       </label>
-      <label className="flex items-center gap-1">
-        replicas
-        <input type="number" min={1} max={5} value={value.replicas} className={`${input} w-14`}
-               onChange={(ev) => set({ replicas: Number(ev.target.value) || 1 })} />
-      </label>
+      {!noReplicas && (
+        <label className="flex items-center gap-1">
+          replicas
+          <input type="number" min={1} max={5} value={value.replicas} className={`${input} w-14`}
+                 onChange={(ev) => set({ replicas: Number(ev.target.value) || 1 })} />
+        </label>
+      )}
       <label className="flex items-center gap-1 cursor-pointer">
         <input type="checkbox" checked={value.qa} onChange={(ev) => set({ qa: ev.target.checked })} /> QA here
       </label>
@@ -184,9 +201,11 @@ function settingsOf(e: DeployEnv): EnvDraft {
            approver_roles: e.approver_roles, replicas: e.replicas };
 }
 
-function ManageEnvs({ project, member, envs, canManage, onChanged }: {
-  project: Project; member: Member; envs: DeployEnv[]; canManage: boolean; onChanged: (note: string) => void;
+function ManageEnvs({ project, member, envs, canManage, docker, onChanged }: {
+  project: Project; member: Member; envs: DeployEnv[]; canManage: boolean; docker: boolean;
+  onChanged: (note: string) => void;
 }) {
+  const rollout = docker ? "the platform" : "ArgoCD";
   const [edits, setEdits] = useState<Record<string, EnvDraft>>({});
   const [draft, setDraft] = useState<EnvDraft>({ ...EMPTY, promote_from: envs[0]?.name ?? "" });
   const [busy, setBusy] = useState("");
@@ -216,8 +235,9 @@ function ManageEnvs({ project, member, envs, canManage, onChanged }: {
       <div className="px-3 py-2 border-b border-[var(--border)] text-xs font-bold flex items-center gap-2">
         <Settings2 className="w-3.5 h-3.5" /> Environments
         <span className="font-normal text-[var(--text-muted)]">
-          Adding one writes overlays/&lt;name&gt; to the GitOps repository; ArgoCD brings it up within a minute.
-          Removing one deletes what it deployed.
+          Adding one writes overlays/&lt;name&gt; to the GitOps repository; {docker
+            ? "the platform starts its Docker container within seconds"
+            : "ArgoCD brings it up within a minute"}. Removing one deletes what it deployed.
           {!canManage && ` Only TECH_LEAD, DEVOPS or a maintainer can change them (you are ${member.role}).`}
         </span>
       </div>
@@ -228,7 +248,7 @@ function ManageEnvs({ project, member, envs, canManage, onChanged }: {
           return (
             <div key={e.name} className="px-3 py-2 flex items-center gap-3" data-env-row={e.name}>
               <div className="flex-1">
-                <EnvForm value={v} names={names} fixedName onChange={(nv) => setEdits({ ...edits, [e.name]: nv })} />
+                <EnvForm noReplicas={docker} value={v} names={names} fixedName onChange={(nv) => setEdits({ ...edits, [e.name]: nv })} />
               </div>
               <span className="text-[11px] font-mono text-[var(--text-muted)]">:{e.node_port}</span>
               <button disabled={!canManage || !dirty || !!busy}
@@ -244,7 +264,7 @@ function ManageEnvs({ project, member, envs, canManage, onChanged }: {
               </button>
               <button disabled={!canManage || !!busy}
                       onClick={() => {
-                        if (!window.confirm(`Remove ${e.name}? ArgoCD deletes everything deployed there.`)) return;
+                        if (!window.confirm(`Remove ${e.name}? ${docker ? "The platform removes its container" : "ArgoCD deletes everything deployed there"}.`)) return;
                         run(`rm-${e.name}`, async () => {
                           const out = await api.removeEnvironment(project.id, member.id, e.name);
                           return `${e.name} removed (GitOps ${out.gitops_commit}).`;
@@ -257,12 +277,12 @@ function ManageEnvs({ project, member, envs, canManage, onChanged }: {
           );
         })}
         <div className="px-3 py-2 flex items-center gap-3 bg-[var(--surface-subtle)]" data-add-env>
-          <div className="flex-1"><EnvForm value={draft} names={names} onChange={setDraft} /></div>
+          <div className="flex-1"><EnvForm noReplicas={docker} value={draft} names={names} onChange={setDraft} /></div>
           <button disabled={!canManage || !draft.name || !!busy}
                   onClick={() => run("add", async () => {
                     const out = await api.addEnvironment(project.id, member.id, draft);
                     setDraft({ ...EMPTY, promote_from: names[0] ?? "" });
-                    return `${out.environment.name} added at ${out.version} on ${out.environment.url} (GitOps ${out.gitops_commit}); ArgoCD is bringing it up.`;
+                    return `${out.environment.name} added at ${out.version} on ${out.environment.url} (GitOps ${out.gitops_commit}); ${rollout} is bringing it up.`;
                   })}
                   className="inline-flex items-center gap-1 rounded-md bg-[var(--accent)] text-white px-2.5 py-1 text-xs font-bold cursor-pointer disabled:opacity-40">
             {busy === "add" ? <Loader2 className="w-3 h-3 animate-spin" /> : <Plus className="w-3 h-3" />} Add environment
@@ -318,6 +338,7 @@ export function DeployView({ project, member }: { project: Project; member: Memb
   }
 
   const envs = status?.envs ?? [];
+  const docker = status?.cd === "docker";
   const canManage = (status?.manager_roles ?? []).includes(member.role) || member.is_maintainer;
 
   return (
@@ -326,8 +347,8 @@ export function DeployView({ project, member }: { project: Project; member: Memb
         <div>
           <h1 className="text-xl font-bold flex items-center gap-2"><Rocket className="w-5 h-5" /> Deployments — {project.name}</h1>
           <p className="text-xs text-[var(--text-muted)] mt-1 max-w-3xl">
-            Jenkins tests and builds every merge and changes the version in the GitOps repository; ArgoCD makes each
-            environment match it. No agent deploys with a shell; an environment released from another moves only when a
+            Jenkins tests and builds every merge and changes the version in the GitOps repository;{" "}
+            {docker ? "the platform makes each environment's Docker container on this machine" : "ArgoCD makes each environment"} match it. No agent deploys with a shell; an environment released from another moves only when a
             human asks @devops, and a protected one only with an approval for that exact version.
           </p>
         </div>
@@ -359,7 +380,7 @@ export function DeployView({ project, member }: { project: Project; member: Memb
         {envs.map((e, i) => (
           <div key={e.name} className="flex items-stretch gap-2 flex-1">
             {i > 0 && <ArrowRight className="w-5 h-5 self-center text-[var(--text-muted)] shrink-0" />}
-            <EnvCard e={e} member={member} busy={busy}
+            <EnvCard e={e} member={member} busy={busy} docker={docker}
                      onApprove={() => act(async () => {
                        const a = await api.approveRelease(project.id, member.id, e.name);
                        return `Approved ${a.version} for ${e.name}. Ask @devops to release ${e.name}.`;
@@ -373,7 +394,7 @@ export function DeployView({ project, member }: { project: Project; member: Memb
       </div>
 
       {manage && status && (
-        <ManageEnvs project={project} member={member} envs={envs} canManage={canManage}
+        <ManageEnvs project={project} member={member} envs={envs} canManage={canManage} docker={docker}
                     onChanged={(n) => { setNote(n); load(); }} />
       )}
 

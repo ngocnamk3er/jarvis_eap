@@ -18,7 +18,7 @@ from app.services.executor import run_command_on_server
 from app.services.jira_client import Issue, JiraError, MockJira, RestJira
 from app.services import spec_review, spec_tools
 from app.services import deploy as deploy_svc
-from app.services.deploy import describe_pipeline, qa_env
+from app.services.deploy import describe_pipeline, qa_env, rollout_by
 from app.services.mcp_client import call_mcp_tool, call_mcp_tool_full, mcp_session_scope
 from app.services.project_setup import in_scope
 from app.services.agent_graph import run_graph_turn, thread_id_for
@@ -246,7 +246,8 @@ def _openai_tool_specs(enabled_mcps: list[dict[str, Any]], jira_key: str = "", m
             fn("deploy_status", "What each environment runs (from its /health), what Git asks it to run, which "
                "version waits to be released to it, and whether a protected one has an approval.", {}, []),
             fn("release", "Release one environment: the version of the environment it is released from goes to it "
-               "through the project's Jenkins release job (a commit to the GitOps repository; ArgoCD rolls it out). "
+               "through the project's Jenkins release job (a commit to the GitOps repository; "
+               f"{rollout_by(deploy)} rolls it out). "
                "One release per turn. A protected environment needs a person's approval for that exact version.",
                {"environment": {"type": "string", "enum": deploy_svc.releasable(deploy) or [""]}}, ["environment"]),
         ]
@@ -785,7 +786,8 @@ async def _run_llm_agent(
             )
         if ctx.deploy and ctx.deploy.get("envs"):
             code_flow += (
-                "Deployments (Jenkins builds, ArgoCD deploys from Git). Environments, in pipeline order:\n"
+                f"Deployments (Jenkins builds, {rollout_by(ctx.deploy)} deploys from Git). Environments, in pipeline "
+                "order:\n"
                 + describe_pipeline(ctx.deploy) + "\n"
                 "GET <url>/health shows the version (the 7-letter commit) an environment runs. Every merge to main is "
                 "tested and built by Jenkins job " + ctx.deploy["ci_job"] + ", which deploys it to the environments "

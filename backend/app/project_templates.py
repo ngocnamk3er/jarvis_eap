@@ -45,8 +45,11 @@ PIPELINE = {
            help="The Docker image the tests run in, with the repository as the working directory"),
         _f("test_command", "Test command", default="pip install -q --user pytest && python -m pytest -q -p no:cacheprovider"),
         _f("dockerfile", "Dockerfile", default="Dockerfile", help="Path in the repository; the build context is its folder"),
-        _f("registry", "Image registry (Jenkins pushes to)", default="127.0.0.1:5001", cd_only=True),
-        _f("registry_pull", "Image registry (the cluster pulls from)", default="192.168.77.250:5000", cd_only=True),
+        # With Docker the image stays on the machine Jenkins built it on, where the platform runs it: no registry.
+        _f("registry", "Image registry (Jenkins pushes to)", default="127.0.0.1:5001", cd_only=True,
+           skip_when={"cd": "docker"}),
+        _f("registry_pull", "Image registry (the cluster pulls from)", default="192.168.77.250:5000", cd_only=True,
+           skip_when={"cd": "docker"}),
         _f("app_port", "Port the app listens on", default="8080", cd_only=True),
         _f("health_path", "Health check path", default="/health", cd_only=True),
     ],
@@ -63,6 +66,9 @@ DEFAULT_ENVIRONMENTS = [
     {"name": "production", "auto_deploy": False, "promote_from": "staging", "qa": False, "protected": True,
      "approver_roles": ["TECH_LEAD", "PO"], "replicas": 2},
 ]
+
+# With Docker each environment is one container (no replicas).
+DOCKER_ENVIRONMENTS = [{**e, "replicas": 1} for e in DEFAULT_ENVIRONMENTS]
 
 TICKET_SLOT = {
     "id": "ticket",
@@ -163,7 +169,33 @@ DEV_TEMPLATE: dict[str, Any] = {
                      _f("node_ports", "NodePort range", default="30100-30199"),
                  ],
                  # The pipeline made with the project; each row becomes an overlay in the GitOps repository.
-                 "environments": DEFAULT_ENVIRONMENTS},
+                 "environments": DEFAULT_ENVIRONMENTS,
+                 "env_help": "Each one gets its own overlay in the GitOps repository and its own namespace."},
+                {"id": "docker", "label": "Docker on this machine (the platform runs the containers)",
+                 "type": "builtin", "requires": {"ci": "jenkins"},
+                 "help": "No cluster and no ArgoCD. The GitOps repository still holds each environment and its "
+                         "version (overlays/<env>; Jenkins changes the versions, as with ArgoCD), and the platform "
+                         "makes the Docker containers on the machine it runs on match it: one container per "
+                         "environment, on its own port. Jenkins must build on the same Docker (its socket mounted, as "
+                         "in infra/jenkins): the images are not pushed anywhere.",
+                 "fields": [
+                     _f("gitops_repo", "GitOps repository", placeholder="http://localhost:8929/root/{key}-deploy.git",
+                        help="On the same GitLab as the code (read and written with its token), or a path on "
+                             "this machine", skip_when={"vcs": "gitlab_new"}),
+                     _f("promote_job", "Jenkins release job", default="{key}-promote"),
+                     _f("env_url_template", "Environment URL", placeholder="http://<this machine's IP>:{node_port}",
+                        help="{node_port} is replaced by the environment's port on this machine. Use an address the "
+                             "agents' sandboxes reach too (e.g. http://192.168.67.1:{node_port} with the Kata sandboxes "
+                             "on minikube), not localhost"),
+                     _f("node_ports", "Port range on this machine", default="30100-30199",
+                        help="Each environment takes the next free port; keep each project's range apart"),
+                     _f("bind_address", "Publish the ports on", default="0.0.0.0",
+                        help="0.0.0.0: every network of this machine (the sandboxes need it); 127.0.0.1: this machine "
+                             "only"),
+                 ],
+                 "environments": DOCKER_ENVIRONMENTS, "replicas": False,
+                 "env_help": "Each one gets its own overlay in the GitOps repository and its own container and port on "
+                             "this machine."},
             ],
         },
         {
@@ -306,6 +338,8 @@ def public(template: dict[str, Any]) -> dict[str, Any]:
             out["mcp_name"] = p["agent_mcp"]
         if p.get("environments"):
             out["environments"] = p["environments"]
+            out["env_help"] = p.get("env_help", "")
+            out["replicas"] = p.get("replicas", True)  # False: one container per environment (Docker)
         return out
 
     return {

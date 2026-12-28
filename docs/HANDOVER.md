@@ -1,6 +1,6 @@
 # Bàn giao — Jarvis Platform MVP
 
-Cập nhật: **2026-12-25**. Đọc mục 1–3 là đủ để làm tiếp; các mục sau dùng khi cần tra cứu.
+Cập nhật: **2026-12-28**. Đọc mục 1–3 là đủ để làm tiếp; các mục sau dùng khi cần tra cứu.
 
 ## 1. Tóm tắt
 
@@ -12,7 +12,8 @@ Cập nhật: **2026-12-25**. Đọc mục 1–3 là đủ để làm tiếp; c�
   GitLab local (`todo/todo`, `todo/todo-deploy`), job `todo-*`, ApplicationSet `todo`, dev chạy app todo ở
   `http://192.168.77.2:30100`. SHOP và Pay-Core đã gỡ hẳn. Dự án mới tạo bằng "+ New project": platform có thể tự
   tạo repo GitLab (kèm app mẫu), job Jenkins, MR pipeline, ApplicationSet ArgoCD trên cluster minikube `pay-mvp` (tên
-  cluster cũ, dùng chung). Môi trường là dữ liệu, thêm/bớt trên UI.
+  cluster cũ, dùng chung). Môi trường là dữ liệu, thêm/bớt trên UI. Từ 2026-12-28 CD có lựa chọn thứ hai:
+  **Docker trên máy này** (không cần cluster/ArgoCD/registry, platform tự chạy container; mục 4).
 - **Workspace của từng agent** là **microVM Kata** trên cluster minikube `kata-poc` (agent-sandbox), tạo ngay khi
   tạo dự án (mỗi agent một VM), clone code từ GitLab, xem web app trong VM bằng **Preview**.
 - **Code:** `~/workspace/jarvis-all/jarvis-platform-mvp`, git, remote `origin` =
@@ -31,9 +32,10 @@ Cập nhật: **2026-12-25**. Đọc mục 1–3 là đủ để làm tiếp; c�
    nhánh, mở MR → platform (watcher 30 s, không cần webhook) chạy `<key>-mr-ci` → status `jenkins-ci` trên MR →
    REVIEWER duyệt hoặc trả về DEV → **người merge** trong GitLab.
 3. **Sau merge**: platform chạy `<key>-ci` (test → build → push registry → sửa version trong overlay các env
-   "deployed by CI") → ArgoCD rollout lên `pay-mvp`.
+   "deployed by CI") → ArgoCD rollout lên `pay-mvp`. Dự án chọn CD **Docker**: build xong để image ngay trên máy (không
+   push), sửa overlay như trên, rồi platform (`docker_cd.py`) thay container `jarvis-<key>-<env>`.
 4. **Release**: DEVOPS gọi `release(<env>)` → platform kiểm luật (thứ tự promote; env được bảo vệ cần TECH_LEAD/PO
-   bấm Approve) → `<key>-promote` FROM/TO/TAG → ArgoCD rollout.
+   bấm Approve) → `<key>-promote` FROM/TO/TAG → ArgoCD (hoặc Docker) rollout.
 
 Dữ liệu chỉ có ở platform (Postgres): cấu hình dự án + token (dạng chữ thường), thành viên/agent/MCP, ticket Jira
 mock, chat + checkpoint agent, luật môi trường, các lần duyệt. Tiến độ setup chỉ nằm trong RAM (mất khi restart).
@@ -122,13 +124,14 @@ Form "+ New project", template **Development project**:
 | Project | Tên, key (vd `TODO`) |
 | Version control | **GitLab: create new repositories** — URL `http://localhost:8929`, group cha (trống = group gốc tên `<key>` viết thường), setup token |
 | CI | Jenkins `http://localhost:8080`, user `jarvis-agent`, API token |
-| CD | ArgoCD `https://192.168.77.2:30443`, token trong `infra/deploy/.env`, GitLab seen from ArgoCD `http://192.168.77.1:8929`, Environment URL `http://192.168.77.2:{node_port}` |
+| CD | **ArgoCD**: `https://192.168.77.2:30443`, token trong `infra/deploy/.env`, GitLab seen from ArgoCD `http://192.168.77.1:8929`, Environment URL `http://192.168.77.2:{node_port}`. **Hoặc Docker on this machine**: Environment URL `http://192.168.67.1:{node_port}` (sandbox vào được), port range riêng cho từng dự án, publish `0.0.0.0`; không cần cluster `pay-mvp` |
 | Pipeline | GitLab seen from Jenkins `http://gitlab:8929` → bấm **Check** (GitLab, ArgoCD, Jenkins phải xanh) |
 | Agents | Chỉ bật agent cần dùng: node `kata-poc` 4 GB, mỗi agent một VM ~0,5 GB → 2–4 agent |
 
 Bấm **Create** → màn tiến độ 8 bước (repo + app mẫu → project → GitOps → ArgoCD → MCP → Jenkins → MR pipeline →
 sandbox); bước lỗi có Retry. Không có token ArgoCD thì bước ArgoCD bị bỏ qua, tạo Secret + ApplicationSet tay theo
-`infra/deploy/README.md`.
+`infra/deploy/README.md`. Chọn Docker thì bước ArgoCD ghi "not used"; container của mỗi môi trường lên sau build CI
+đầu tiên (Deployments → dòng "Docker: …" trên thẻ môi trường).
 
 **Sau khi tạo:**
 
@@ -143,6 +146,27 @@ sandbox); bước lỗi có Retry. Không có token ArgoCD thì bước ArgoCD b
 xong (Jira MCP đã tách ra :8011 nên agent vẫn dùng được Jira).
 
 ## 4. Đã làm
+
+### 2026-12-28: Docker là lựa chọn CD thứ hai (chưa commit)
+
+- Form, slot CD: **ArgoCD** (như cũ) hoặc **Docker on this machine**. Docker hỏi: repo GitOps (bỏ qua khi platform
+  tạo repo), job release, Environment URL, dải cổng trên máy, địa chỉ publish (`0.0.0.0` mặc định). Bước Pipeline
+  không hỏi registry nữa; không có replicas (mỗi môi trường một container).
+- Repo GitOps vẫn là nơi ghi ai chạy bản nào: `overlays/<env>/kustomization.yaml` y như ArgoCD (newName là
+  `<key>-app`, không có registry), Jenkins vẫn chỉ sửa dòng version. Đổi sang ArgoCD sau này chỉ cần thêm
+  ApplicationSet.
+- Jenkinsfile CI: Docker thì chỉ `docker build -t <key>-app:<sha>` trên Docker của máy (socket mount trong
+  `infra/jenkins`), không push. Biến `ROLLOUT` chỉ để in log ai rollout.
+- `backend/app/services/docker_cd.py` làm phần của ArgoCD: mỗi 15 s (`DOCKER_CD_SECONDS`, 0 = tắt) và ngay sau khi
+  platform tự commit, đọc overlay → container `jarvis-<key>-<env>` (`--restart unless-stopped`, `-p
+  <bind>:<port>:<app_port>`, `APP_ENV`/`APP_VERSION`, nhãn `jarvis.*`). Đổi version/cổng thì thay container, bị stop
+  tay thì bật lại, overlay mất thì xoá. Image chưa có trên máy thì báo lỗi và **giữ container cũ**. Không đọc được
+  repo thì **không đụng gì** (không coi là "hết môi trường").
+- Deployments: thẻ môi trường có dòng "Docker: …" (running / waiting / error / restarting), chữ "ArgoCD" đổi theo
+  CD của dự án; prompt agent và README repo GitOps cũng vậy.
+- Thử: 74 test pass (thêm 7 test Docker); chạy thật với Docker trên máy bằng dự án giả `jvtest` (chờ build → chạy
+  `aaa1111` → đổi `bbb2222` → `docker stop` tự bật lại → xoá overlay thì container mất; `/health` đúng version),
+  đã dọn image/container thử. **Chưa** chạy trọn một dự án Docker qua GitLab + Jenkins thật.
 
 ### 2026-12-25: Jenkins và GitLab vào infra/, README tổng quan infra + Postgres (commit d3a91ec, 994b2f6, 4b4df86)
 
@@ -377,6 +401,13 @@ Test backend: **38 passed** (`cd backend && .venv/bin/python -m pytest -q tests`
 - Postgres phải chạy trước backend và trước khi chạy test (`docker ps | grep jarvis-postgres`).
 - `*.localhost` chỉ mở được trên chính máy này.
 - Agent-sandbox: với sandbox được *claim* thì xoá SandboxClaim, không xoá Sandbox (ở MVP không dùng claim).
+- CD Docker: backend phải chạy trên **cùng Docker** với Jenkins (image build ở đó, không push). Backend tắt thì không
+  ai rollout (container cũ vẫn chạy, Docker tự restart). Chỉ một process backend làm việc này, không dùng khi backend
+  chạy trong cluster.
+- Dải cổng chỉ tránh cổng trùng **trong cùng dự án**: hai dự án cùng `30100-30199` (ArgoCD hay Docker) sẽ đụng cổng;
+  Docker báo "port is already allocated" trên thẻ môi trường. Mỗi dự án một dải riêng.
+- CD Docker không dọn image cũ: mỗi build để lại một `<key>-app:<sha>` trên máy (ổ đang ~95%). Dọn tay:
+  `docker image ls <key>-app`.
 
 ## 6. Bản đồ code
 
@@ -397,6 +428,7 @@ Test backend: **38 passed** (`cd backend && .venv/bin/python -m pytest -q tests`
 | `backend/app/jira_mcp_server.py` | Jira MCP giả lập, process riêng :8011 (router `app/api/mock_jira_mcp.py`) |
 | `backend/app/services/repo_setup.py`, `starter.py` | tạo group + repo + token Developer trên GitLab, app mẫu |
 | `backend/app/services/environments.py` | bảng môi trường, ghi overlay GitOps, duyệt release |
+| `backend/app/services/docker_cd.py` | CD Docker: cho container trên máy khớp overlay GitOps (thay ArgoCD) |
 | `backend/app/db.py` | schema, pool Postgres, `get_conn()` |
 | `infra/postgres/` | compose của Postgres; `backend/scripts/sqlite_to_postgres.py` chép DB SQLite cũ sang |
 | `frontend/src/components/` | các màn hình (ServersView, CodeView, SpecView, WorkspaceView…) |

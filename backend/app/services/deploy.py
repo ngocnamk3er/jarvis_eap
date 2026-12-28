@@ -1,9 +1,11 @@
-"""Deployments: Jenkins builds and releases, ArgoCD deploys (GitOps). The platform starts CI after a merge, reads
+"""Deployments: Jenkins builds and releases, ArgoCD (or with Docker the platform, services/docker_cd.py) deploys
+(GitOps). The platform starts CI after a merge, reads
 status, and starts a release when the DEVOPS agent asks for one and the environment's rules allow it.
 
 A project's deploy config (projects.deploy_json):
   {"jenkins_url": ..., "ci_job": ..., "promote_job": ..., "argocd_url": ..., "gitops_repo": ...,
-   "namespace_prefix": ..., "env_url_template": ..., "node_ports": [lo, hi]}
+   "namespace_prefix": ..., "env_url_template": ..., "node_ports": [lo, hi], "cd": "argocd" | "docker"}
+  (with Docker: no argocd_url and namespace_prefix; bind_address instead; "cd" is missing on projects made before)
 Its environments are rows of the environments table (services/environments.py); deploy_config adds them as "envs".
 Jenkins credentials are not stored here: the platform uses the project's Jenkins MCP credentials.
 """
@@ -16,7 +18,8 @@ from typing import Any
 import httpx
 
 from app.db import get_conn
-from app.services import environments
+from app.services import docker_cd, environments
+from app.services.pipeline import rollout_by
 
 
 def deploy_config(project: dict[str, Any]) -> dict[str, Any] | None:
@@ -146,9 +149,11 @@ async def status(project: dict[str, Any]) -> dict[str, Any]:
     for e, h in zip(cfg["envs"], health):
         source = tags.get(e["promote_from"], "") if e["promote_from"] else ""
         envs.append({**e, **h, "target_version": tags.get(e["name"], ""),
+                     "runtime": docker_cd.env_state(project["id"], e["name"]) if docker_cd.is_docker(cfg) else None,
                      "ready_version": source if source and source != tags.get(e["name"]) else "",
                      "approval": environments.active_approval(project["id"], e["name"]) if e["protected"] else None})
     return {"configured": True, "jenkins_url": cfg["jenkins_url"], "argocd_url": cfg.get("argocd_url", ""),
+            "cd": cfg.get("cd") or ("argocd" if cfg.get("argocd_url") else ""),
             "ci_job": cfg["ci_job"], "promote_job": cfg["promote_job"], "envs": envs,
             "manager_roles": sorted(environments.MANAGER_ROLES),
             "builds": sorted([*ci, *rel], key=lambda b: b.get("timestamp") or 0, reverse=True)[:8]}
@@ -208,6 +213,6 @@ async def release(cfg: dict[str, Any] | None, env_name: str, role: str, already:
     by = f" (approved by {approval['member_name']})" if approval else ""
     return True, f"Release {tag}: {env['promote_from']} → {env_name}{by}", (
         f"Jenkins job {cfg['promote_job']} started: {tag} from {env['promote_from']} to {env_name}{by}. It changes "
-        f"overlays/{env_name} in Git and ArgoCD rolls it out. Check the build with jenkins__getBuild "
+        f"overlays/{env_name} in Git and {rollout_by(cfg)} rolls it out. Check the build with jenkins__getBuild "
         f"(job {cfg['promote_job']}), then wait until {env['url']}{health_path(cfg)} shows version {tag}, smoke-test it, report "
         "and stop.")

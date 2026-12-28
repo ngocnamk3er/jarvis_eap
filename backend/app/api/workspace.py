@@ -32,7 +32,7 @@ from app.services.agent_runner import (
 )
 from app.services import project_setup
 from app.services.code_host import CodeHostError, MergeRequest, code_host_for, git_env
-from app.services.deploy import auto_envs, deploy_config, qa_env, trigger_ci
+from app.services.deploy import auto_envs, deploy_config, qa_env, rollout_by, trigger_ci
 from app.services.jira_client import MOCK_STATUSES, Issue, JiraError, jira_for
 
 router = APIRouter(prefix="/api/projects/{project_id}", tags=["workspace"])
@@ -542,7 +542,7 @@ async def on_merged(project: dict[str, Any], mr: MergeRequest, by: str) -> None:
         targets = ", ".join(f"{e['name']} ({e['url']})" for e in auto_envs(cfg)) or "no environment"
         qa = qa_env(cfg) or {"name": "dev", "url": ""}
         ci_note = (f" Jenkins ({cfg['ci_job']}) is testing and building {sha} and will deploy it to {targets} "
-                   "through ArgoCD." if ok else f" CI could not start: {detail}.")
+                   f"through {rollout_by(cfg)}." if ok else f" CI could not start: {detail}.")
         summary = (f"MR !{mr.iid} ({mr.source_branch}) was merged into {mr.target_branch} by {by} as commit {sha}. "
                    f"Jenkins deploys it to {qa['name']} ({qa['url']}); verify the ticket's acceptance criteria "
                    f"there once {qa['name']} runs that version.")

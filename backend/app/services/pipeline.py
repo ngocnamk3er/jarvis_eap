@@ -7,7 +7,8 @@ Three jobs, named on the creation form:
   Developer token could not create. Its Jenkinsfile comes from the default branch, so a merge request cannot change
   how it is tested.
 - <ci_job>: after each merge (the platform starts it with the merge commit): test, build the image and, with CD, push
-  it and point the environments deployed by CI at it in the GitOps repository (ArgoCD rolls it out).
+  it (ArgoCD; with Docker it stays on this machine) and point the environments deployed by CI at it in the GitOps
+  repository (ArgoCD, or with Docker the platform's services/docker_cd.py, rolls it out).
 - <promote_job> (with CD): release one environment's version to another.
 
 The files reach the repository through a merge request ("Add CI pipeline") that a maintainer merges: the platform's
@@ -51,6 +52,7 @@ def context(key: str, vcs: dict[str, str], ci: dict[str, str], cd: dict[str, str
         "promote_job": "", "test_image": values.get("test_image") or "python:3.13-slim",
         "test_command": values.get("test_command") or "true", "dockerfile": values.get("dockerfile") or "Dockerfile",
         "image": f"{key.lower()}-app", "app_name": key.lower(), "has_cd": bool(cd),
+        "cd_kind": ((cd or {}).get("kind") or "argocd") if cd else "",
         "registry": "", "registry_pull": "", "deploy_path": "", "deploy_repo": "", "app_port": 0, "health_path": "",
     }
     if cd:
@@ -70,7 +72,9 @@ def context(key: str, vcs: dict[str, str], ci: dict[str, str], cd: dict[str, str
                    registry=(values.get("registry") or "").rstrip("/"),
                    registry_pull=(values.get("registry_pull") or "").rstrip("/"),
                    app_port=int(port), health_path="/" + (values.get("health_path") or "health").lstrip("/"))
-        if not ctx["registry"] or not ctx["registry_pull"]:
+        if ctx["cd_kind"] == "docker":  # built on the Docker that runs it: nothing to push or pull
+            ctx.update(registry="", registry_pull="")
+        elif not ctx["registry"] or not ctx["registry_pull"]:
             raise PipelineError("A deploying pipeline needs both image registry addresses")
     for job in ("mr_job", "ci_job", "promote_job"):
         if ctx[job] and not NAME_RE.match(ctx[job]):
@@ -111,7 +115,7 @@ _SET_TAG = '''            set_tag() {  # set_tag <environment> <tag> <message>: 
                 git -C gitops add "$f"
                 if git -C gitops diff --cached --quiet; then echo "$1 already runs $2"; return 0; fi
                 git -C gitops -c user.name=jenkins -c user.email=jenkins@jarvis.local commit -qm "$3"
-                if git -C gitops push -q origin HEAD:main; then echo "GitOps: $1 -> $2 (ArgoCD rolls it out)"; return 0; fi
+                if git -C gitops push -q origin HEAD:main; then echo "GitOps: $1 -> $2 ($ROLLOUT rolls it out)"; return 0; fi
                 echo "push rejected (attempt $attempt), starting again from the new tip"
               done
               return 1
@@ -177,7 +181,8 @@ def _ci_file(ctx: dict[str, Any]) -> str:
     extra = {"TEST_IMAGE": ctx["test_image"], "TEST_CMD": ctx["test_command"], "DOCKERFILE": ctx["dockerfile"],
              "IMAGE": ctx["image"]}
     if ctx["has_cd"]:
-        extra.update(REGISTRY=ctx["registry"], DEPLOY_REPO=ctx["deploy_repo"])
+        extra.update(**({"REGISTRY": ctx["registry"]} if ctx["registry"] else {}), DEPLOY_REPO=ctx["deploy_repo"],
+                     ROLLOUT=rollout_by(ctx))
     build = '''    stage('Build image') {
       steps {
         sh \'\'\'
@@ -187,7 +192,7 @@ def _ci_file(ctx: dict[str, Any]) -> str:
       }
     }'''
     deploy = ""
-    if ctx["has_cd"]:
+    if ctx["has_cd"] and ctx["registry"]:
         build = '''    stage('Build & push image') {
       steps {
         sh \'\'\'
@@ -197,6 +202,7 @@ def _ci_file(ctx: dict[str, Any]) -> str:
         \'\'\'
       }
     }'''
+    if ctx["has_cd"]:
         deploy = f'''
     stage('Deploy (GitOps)') {{
       steps {{
@@ -213,8 +219,9 @@ def _ci_file(ctx: dict[str, Any]) -> str:
         }}
       }}
     }}'''
-    deploys = (" Then it pushes the image and points the environments deployed by CI at it in\n// "
-               f"{ctx['deploy_path']} (ArgoCD rolls it out).") if ctx["has_cd"] else ""
+    deploys = ((" Then it pushes the image and points" if ctx["registry"] else " Then it points") +
+               " the environments deployed by CI at it in\n// "
+               f"{ctx['deploy_path']} ({rollout_by(ctx)} rolls it out).") if ctx["has_cd"] else ""
     params = "    string(name: 'GIT_SHA', defaultValue: '', description: 'Commit to build (empty: tip of " \
              f"{ctx['branch']})')\n"
     if ctx["has_cd"]:
@@ -256,7 +263,7 @@ pipeline {{
     string(name: 'TAG', defaultValue: '', description: 'Version (image tag) to release; must be what FROM runs (empty: whatever FROM runs)')
   }}
   options {{ skipDefaultCheckout(); disableConcurrentBuilds(); buildDiscarder(logRotator(numToKeepStr: '30')) }}
-{_env_block(ctx, {"DEPLOY_REPO": ctx["deploy_repo"]})}
+{_env_block(ctx, {"DEPLOY_REPO": ctx["deploy_repo"], "ROLLOUT": rollout_by(ctx)})}
   stages {{
     stage('Promote (GitOps)') {{
       steps {{
@@ -284,6 +291,12 @@ pipeline {{
   }}
 }}
 """
+
+
+def rollout_by(ctx_or_cfg: dict[str, Any]) -> str:
+    """Who makes the environments match the GitOps repository: ArgoCD, or with Docker the platform."""
+    kind = ctx_or_cfg.get("cd_kind") or ctx_or_cfg.get("cd") or "argocd"
+    return "the platform's Docker deployer" if kind == "docker" else "ArgoCD"
 
 
 def render(ctx: dict[str, Any]) -> dict[str, str]:
@@ -343,7 +356,8 @@ spec:
 def jobs(ctx: dict[str, Any]) -> list[dict[str, str]]:
     """The Jenkins jobs: name, what it does, the Jenkinsfile it reads."""
     out = [{"name": ctx["mr_job"], "what": "tests every merge request head", "file": JENKINSFILES["mr"]},
-           {"name": ctx["ci_job"], "what": "after each merge: test, build" + (", push, deploy" if ctx["has_cd"] else ""),
+           {"name": ctx["ci_job"], "what": "after each merge: test, build" + (
+               (", push, deploy" if ctx["registry"] else ", deploy") if ctx["has_cd"] else ""),
             "file": JENKINSFILES["ci"]}]
     if ctx["has_cd"]:
         out.append({"name": ctx["promote_job"], "what": "releases one environment to another",

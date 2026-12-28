@@ -198,6 +198,7 @@ def start(project_id: str, gitops_detail: str, repos_detail: str = "") -> dict[s
     project = _project(project_id)
     has_pipeline = bool(_cfg(project).get("pipeline"))
     has_argocd = bool(gitops_detail and _cfg(project).get("argocd_url"))
+    on_docker = _cfg(project).get("cd") == "docker"
     applies = {"argocd": has_argocd and bool(argocd_auth(project_id)), "tools": True, "jenkins": has_pipeline,
                "pipeline_mr": has_pipeline, "sandboxes": settings.start_workspaces_on_create}
     _runs[project_id] = {"state": "running", "started_at": now_iso(), "todo": [], "steps": [
@@ -210,7 +211,9 @@ def start(project_id: str, gitops_detail: str, repos_detail: str = "") -> dict[s
             _set(project_id, sid, "skipped", {
                 "sandboxes": "sandboxes start on first use",
                 "argocd": "no ArgoCD API token: make the repository and ApplicationSet by hand "
-                          "(infra/deploy/README.md)" if has_argocd else "no CD tool",
+                          "(infra/deploy/README.md)" if has_argocd else (
+                              "not used: Docker runs the environments; the platform starts each one's container "
+                              "once the first CI build has set its version" if on_docker else "no CD tool"),
             }.get(sid, "not part of this project"))
 
     async def pipeline_steps() -> None:

@@ -171,6 +171,8 @@ def plan(body: dict[str, Any]) -> dict[str, Any]:
     envs: list[dict[str, Any]] = []
     if "cd" in chosen:
         cd = chosen["cd"][1]
+        if "bind_address" in cd and not re.match(r"^\d{1,3}(\.\d{1,3}){3}$", cd["bind_address"]):
+            raise SetupError("CD: Publish the ports on: an IPv4 address such as 0.0.0.0 or 127.0.0.1")
         try:
             envs = environments.plan_initial({"node_ports": _node_ports(cd["node_ports"]),
                                               "env_url_template": cd["env_url_template"]},
@@ -179,6 +181,9 @@ def plan(body: dict[str, Any]) -> dict[str, Any]:
             raise SetupError(f"Environments: {exc}") from exc
         except (KeyError, IndexError, ValueError) as exc:
             raise SetupError(f"Environments: {exc}") from exc
+        if chosen["cd"][0].get("replicas") is False:  # Docker: one container per environment
+            for e in envs:
+                e["replicas"] = 1
         # Approvers are roles of this project: one that is not in it (e.g. PO left out) is dropped.
         roles = {a["role"] for a in agents} | {p["role"] for p in template["people"]}
         for e in envs:
@@ -202,10 +207,11 @@ def _plan_pipeline(template: dict[str, Any], key: str, chosen: dict[str, Any], b
         return None
     given = body.get("pipeline") or {}
     has_cd = "cd" in chosen
-    fields = [f for f in spec["fields"] if has_cd or not f.get("cd_only")]
+    picks = {sid: prov["id"] for sid, (prov, _) in chosen.items()}
+    fields = _asked([f for f in spec["fields"] if has_cd or not f.get("cd_only")], picks)
     values = _values(fields, given.get("values") or {}, key, "Pipeline")
     try:
-        ctx = pipeline.context(key, chosen["vcs"][1], chosen["ci"][1], chosen["cd"][1] if has_cd else None, values)
+        ctx = pipeline.context(key, chosen["vcs"][1], chosen["ci"][1], _cd_values(chosen), values)
     except pipeline.PipelineError as exc:
         raise SetupError(f"Pipeline: {exc}") from exc
     known = set(pipeline.render(ctx))
@@ -213,6 +219,14 @@ def _plan_pipeline(template: dict[str, Any], key: str, chosen: dict[str, Any], b
     if set(edited) - known:
         raise SetupError(f"Pipeline: there is no file {', '.join(sorted(set(edited) - known))} to edit")
     return {"ctx": ctx, "files": edited}
+
+
+def _cd_values(chosen: dict[str, Any]) -> dict[str, str] | None:
+    """The CD tool's values for the pipeline, with which tool it is ("kind": argocd | docker)."""
+    if "cd" not in chosen:
+        return None
+    provider, values = chosen["cd"]
+    return {**values, "kind": provider["id"]}
 
 
 def pipeline_files(cfg: dict[str, Any]) -> dict[str, str]:
@@ -239,8 +253,10 @@ def adopt_pipeline(project_id: str, given: dict[str, Any]) -> dict[str, Any]:
     vcs = {"base_url": project["git_base_url"], "project_path": project["git_project_path"],
            "token": project["git_token"], "default_branch": project["git_default_branch"] or "main"}
     ci = {"url": cfg["jenkins_url"], "ci_job": cfg["ci_job"]}
-    cd = {"gitops_repo": cfg["gitops_repo"], "promote_job": cfg["promote_job"]} if cfg.get("gitops_repo") else None
-    fields = [f for f in DEV_TEMPLATE["pipeline"]["fields"] if cd or not f.get("cd_only")]
+    cd = {"gitops_repo": cfg["gitops_repo"], "promote_job": cfg["promote_job"],
+          "kind": cfg.get("cd") or "argocd"} if cfg.get("gitops_repo") else None
+    fields = _asked([f for f in DEV_TEMPLATE["pipeline"]["fields"] if cd or not f.get("cd_only")],
+                    {"cd": cd["kind"]} if cd else {})
     values = _values(fields, given.get("values") or {}, key, "Pipeline")
     try:
         ctx = pipeline.context(key, vcs, ci, cd, values)
@@ -292,7 +308,7 @@ def preview_pipeline(body: dict[str, Any]) -> dict[str, Any]:
     if chosen.get("ci", ({}, {}))[0].get("id") != "jenkins" or "vcs" not in chosen:
         return {"files": [], "jobs": [], "error": "Pick GitLab and Jenkins on the Tools step first"}
     try:
-        ctx = pipeline.context(key, chosen["vcs"][1], chosen["ci"][1], chosen.get("cd", (None, None))[1], values)
+        ctx = pipeline.context(key, chosen["vcs"][1], chosen["ci"][1], _cd_values(chosen), values)
     except pipeline.PipelineError as exc:
         return {"files": [], "jobs": [], "error": str(exc)}
     files = [{"path": path, "repo": ctx["app_path"], "content": text} for path, text in pipeline.render(ctx).items()]
@@ -351,6 +367,13 @@ async def check_tools(body: dict[str, Any]) -> list[dict[str, Any]]:
             out.append({"name": "ArgoCD", "ok": True, "detail": line})
         except argocd.ArgoError as exc:
             out.append({"name": "ArgoCD", "ok": False, "detail": str(exc)})
+    if chosen.get("cd", ({}, {}))[0].get("id") == "docker":
+        from app.services import docker_cd
+
+        try:
+            out.append({"name": "Docker", "ok": True, "detail": await docker_cd.check()})
+        except docker_cd.DockerError as exc:
+            out.append({"name": "Docker", "ok": False, "detail": str(exc)})
     if chosen.get("ci", ({}, {}))[0].get("id") == "jenkins":
         v = chosen["ci"][1]
         auth = _headers("basic", v).get("Authorization", "")
@@ -387,13 +410,16 @@ def _project_row(p: dict[str, Any]) -> dict[str, Any]:
         v = p["chosen"]["ci"][1]
         deploy: dict[str, Any] = {"jenkins_url": v["url"].rstrip("/"), "ci_job": v["ci_job"]}
         if "cd" in p["chosen"]:
-            cd = p["chosen"]["cd"][1]
-            deploy.update(argocd_url=cd["argocd_url"].rstrip("/"), gitops_repo=cd["gitops_repo"],
-                          promote_job=cd["promote_job"], namespace_prefix=cd["namespace_prefix"],
+            kind, cd = p["chosen"]["cd"][0]["id"], p["chosen"]["cd"][1]
+            deploy.update(cd=kind, gitops_repo=cd["gitops_repo"], promote_job=cd["promote_job"],
                           env_url_template=cd["env_url_template"], node_ports=_node_ports(cd["node_ports"]),
-                          argocd_gitlab_url=(cd.get("argocd_gitlab_url") or "").rstrip("/"),
                           # the names in the GitOps base: Deployment/Service <app_name>, image <image>
                           app_name=p["key"].lower(), image=f"{p['key'].lower()}-app")
+            if kind == "docker":  # services/docker_cd.py runs the containers
+                deploy.update(namespace_prefix="", bind_address=cd["bind_address"])
+            else:
+                deploy.update(argocd_url=cd["argocd_url"].rstrip("/"), namespace_prefix=cd["namespace_prefix"],
+                              argocd_gitlab_url=(cd.get("argocd_gitlab_url") or "").rstrip("/"))
         if p.get("pipeline"):
             ctx = p["pipeline"]["ctx"]
             deploy.update(mr_job=ctx["mr_job"], pipeline=p["pipeline"])
@@ -459,7 +485,8 @@ async def make_repositories(body: dict[str, Any]) -> tuple[str, str] | None:
     try:
         made = await repo_setup.provision(v["base_url"], v["setup_token"], v.get("parent_group") or "", p["key"],
                                           p["name"], v["default_branch"] or "main", code,
-                                          {"README.md": starter.gitops_readme(p["name"], p["key"])})
+                                          {"README.md": starter.gitops_readme(
+                                              p["name"], p["key"], p["chosen"].get("cd", ({"id": ""}, {}))[0]["id"])})
     except repo_setup.RepoSetupError as exc:
         raise SetupError(f"GitLab: {exc}") from exc
     return made["token"], made["detail"]
