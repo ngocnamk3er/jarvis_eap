@@ -1,6 +1,6 @@
 # Bàn giao — Jarvis Platform MVP
 
-Cập nhật: **2026-12-28**. Đọc mục 1–3 là đủ để làm tiếp; các mục sau dùng khi cần tra cứu.
+Cập nhật: **2026-12-28**. Đọc mục 1–3 là đủ để làm tiếp; các mục sau dùng khi cần tra cứu. Kịch bản test (tạo dự án mới rồi chạy): `docs/TEST_SCENARIO.md`.
 
 ## 1. Tóm tắt
 
