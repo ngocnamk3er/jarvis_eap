@@ -479,7 +479,14 @@ Test backend: **38 passed** (`cd backend && .venv/bin/python -m pytest -q tests`
 - Mạng `pay-mvp` gắn vào node `kata-poc` phải có `--ip 192.168.77.3`: không ghi thì Docker có thể cấp
   `192.168.77.2` (IP của node `pay-mvp` khi nó đang tắt), lần sau `pay-mvp` không lên được (gặp 2026-12-28).
 - inotify của host phải ≥ 1024 instances (đã đặt vĩnh viễn ở `/etc/sysctl.d/99-inotify.conf`), nếu không kube-proxy chết.
-- Mọi lưu lượng vào sandbox đi qua sandbox-router (NodePort 30880, cần token).
+- **Backend ở ngoài cluster mà vẫn gọi được sandbox** chỉ vì cùng một máy: node `kata-poc` là một container Docker
+  (`192.168.67.2`), máy host có `192.168.67.1` trên cùng bridge đó nên gọi thẳng IP node. Backend đi qua 2 cửa:
+  `kubectl --context kata-poc` (API `https://192.168.67.2:8443`, kubeconfig của user chạy backend) để tạo/dừng/đánh
+  thức sandbox, và sandbox-router (NodePort `30880`, token `Bearer` + header `X-Sandbox-ID`) để chạy lệnh; router
+  chuyển vào pod ở `:8888`. Pod sandbox không lộ ra ngoài. Chiều ngược lại sandbox gọi host qua `192.168.67.1`
+  (`sandbox_host_address`). Backend ở **máy khác** hoặc cluster thật: IP này không tới được nữa, cần mở router qua
+  LoadBalancer/Ingress (+ TLS, đặt `SANDBOX_ROUTER_URL`), kubeconfig của một ServiceAccount chỉ có quyền
+  `sandboxes`/`pods` trong `jarvis-ws`, `sandbox_host_address` là địa chỉ pod tới được; hoặc đưa backend vào cluster.
 - Router: không nhận HEAD/OPTIONS, giải nén gzip mà vẫn để header `Content-Encoding`, bỏ header `Authorization` của
   app. Preview proxy đã xử lý hai cái đầu; cái thứ ba là giới hạn (cookie thì vẫn qua).
 - Node kata-poc có 4 GB: một dự án Dev có ~7 sandbox, đừng bật hết cùng lúc. Chưa có tự tạm dừng sandbox khi
