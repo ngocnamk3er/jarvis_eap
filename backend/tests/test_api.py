@@ -43,6 +43,7 @@ def client(tmp_path: Path, monkeypatch):
     settings.start_workspaces_on_create = False
     settings.mr_watch_seconds = 0  # no background merge request watcher
     settings.docker_cd_seconds = 0  # no background Docker deployer
+    settings.orchestrator_seconds = 0  # no background orchestrator watcher
     from app.main import app
     from tests.demo_seed import seed_demo_project
 
@@ -1060,3 +1061,167 @@ def test_no_spec_approval_gate(client):
 
     for role in ("BA", "DEV", "REVIEWER", "TESTER"):
         assert "Tech Lead" not in spec_flow(role, "PAY-1-x", Ctx())
+
+
+# ---------------------------------------------------------------- the ticket orchestrator
+
+def _orch_wait(client, pid, key, until=("waiting", "done", "blocked", "stopped"), timeout=10.0):
+    import time
+
+    end = time.time() + timeout
+    while time.time() < end:
+        o = client.get(f"/api/projects/{pid}/threads/{key}/orchestrator").json()
+        if o.get("state") in until:
+            return o
+        time.sleep(0.05)
+    raise AssertionError(f"orchestrator still {o}")
+
+
+def test_orchestrator_delegates_waits_and_is_woken_by_a_person(client, monkeypatch):
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "llm_api_key", "test")
+    pid, members, _ = _seed(client)
+    turns = []
+
+    async def orchestrator(ctx, issue, tool):
+        turns.append(ctx.mode)
+        if len(turns) == 1:
+            ok, title, report = await tool("delegate", {"role": "DEV", "objective": "implement it", "output": "MR",
+                                                        "boundaries": "this ticket only"})
+            assert ok and "suggests handing the ticket to REVIEWER" in report
+            ok, *_ = await tool("wait_for", {"event": "human", "question": "Which currency?"})
+            assert ok
+            return "DEV implemented it; waiting for an answer."
+        await tool("finish", {"outcome": "done", "summary": "verified"})
+        return "Done."
+
+    async def dev(ctx, issue, tool):
+        await tool("handoff", {"role": "REVIEWER", "summary": "MR !5 open"})
+
+    seen = _script(monkeypatch, {"ORCHESTRATOR": orchestrator, "DEV": dev})
+    start = client.post(f"/api/projects/{pid}/threads/PAY-418/orchestrator",
+                        json={"sender_member_id": members["DEV"]["id"]})
+    assert start.status_code == 200, start.text
+    o = _orch_wait(client, pid, "PAY-418")
+    assert o["state"] == "waiting" and o["waiting"] == {"event": "human", "question": "Which currency?"}
+    assert o["turns"] == 1 and o["delegations"] == 1 and o["started_by"] == members["DEV"]["name"]
+    assert [x["role"] for x in seen] == ["ORCHESTRATOR", "DEV"] and seen[0]["mode"] == "conductor"
+    assert seen[1]["message"].startswith("Task from Orchestrator (coordinator)")
+    thread = next(t for t in client.get(f"/api/projects/{pid}/threads").json() if t["thread_key"] == "PAY-418")
+    assert thread["pending_handoff"] is None and thread["orchestration"] == "waiting"  # the orchestrator decides
+
+    # a person's untagged message is the answer: it wakes the orchestrator, which finishes
+    chat = client.post(f"/api/projects/{pid}/threads/PAY-418/chat",
+                       json={"sender_member_id": members["DEV"]["id"], "message": "EUR"}).json()
+    assert [m["sender_type"] for m in chat["messages"]] == ["human"]
+    o = _orch_wait(client, pid, "PAY-418", until=("done",))
+    assert o["summary"] == "verified" and o["turns"] == 2
+    assert seen[-1]["role"] == "ORCHESTRATOR" and "EUR" in seen[-1]["message"]
+
+
+def test_orchestrator_guards(client, monkeypatch):
+    from app.config import settings
+    from app.db import get_conn
+    from app.services import orchestrator
+
+    pid, members, _ = _seed(client)
+    body = {"sender_member_id": members["DEV"]["id"]}
+    assert client.post(f"/api/projects/{pid}/threads/PAY-418/orchestrator", json=body).status_code == 400  # no model
+    monkeypatch.setattr(settings, "llm_api_key", "test")
+    assert client.post(f"/api/projects/{pid}/threads/_project/orchestrator", json=body).status_code == 400
+
+    async def idle(ctx, issue, tool):
+        await tool("wait_for", {"event": "merge", "mr_iid": 7})
+
+    _script(monkeypatch, {"ORCHESTRATOR": idle})
+    client.post(f"/api/projects/{pid}/threads/PAY-418/orchestrator", json=body)
+    assert _orch_wait(client, pid, "PAY-418")["waiting"] == {"event": "merge", "mr_iid": 7}
+
+    # while a turn runs, people wait (409); a tagged agent can be asked while it sleeps
+    with get_conn() as conn:
+        conn.execute("UPDATE orchestrations SET state = 'running' WHERE thread_key = 'PAY-418'")
+    chat = client.post(f"/api/projects/{pid}/threads/PAY-418/chat", json={**body, "message": "hi"})
+    assert chat.status_code == 409
+    assert client.post(f"/api/projects/{pid}/threads/PAY-418/orchestrator", json=body).status_code == 409
+
+    # a restart cuts the turn: the run waits for a person
+    orchestrator.recover()
+    o = client.get(f"/api/projects/{pid}/threads/PAY-418/orchestrator").json()
+    assert o["state"] == "waiting" and o["waiting"]["event"] == "human"
+
+    stopped = client.post(f"/api/projects/{pid}/threads/PAY-418/orchestrator/stop", json=body).json()
+    assert stopped["state"] == "stopped"
+    msgs = client.get(f"/api/projects/{pid}/threads/PAY-418/messages").json()
+    assert "stopped the orchestrator" in msgs[-1]["content"]
+
+
+def test_orchestrator_wait_for_checks_its_arguments():
+    from app.services.agent_runner import TurnContext, _conductor_step
+
+    ctx = TurnContext(jira=None, jira_key="", server=None, mode="conductor",
+                      deploy={"envs": [{"name": "dev", "url": "http://x:30120"}]})
+    assert not _conductor_step("wait_for", {"event": "ci"}, ctx)[0]  # needs the MR
+    assert not _conductor_step("wait_for", {"event": "deploy", "environment": "prod", "version": "abc1234"}, ctx)[0]
+    assert not _conductor_step("finish", {"outcome": "done"}, ctx)[0]  # needs a summary
+    assert _conductor_step("wait_for", {"event": "deploy", "environment": "dev", "version": "ABC1234ff"}, ctx)[0]
+    assert ctx.events[-1] == {"type": "wait", "event": "deploy", "environment": "dev", "version": "abc1234"}
+
+
+def test_orchestrator_is_woken_when_the_environment_runs_the_version(client, monkeypatch):
+    import asyncio
+    import json
+    import time
+
+    from app.db import get_conn, now_iso
+    from app.services import deploy, orchestrator
+
+    pid, members, _ = _seed(client)
+    with get_conn() as conn:
+        conn.execute("INSERT INTO orchestrations (project_id, thread_key, state, waiting_json, started_by, started_at, "
+                     "updated_at) VALUES (?, 'PAY-418', 'waiting', ?, ?, ?, ?)",
+                     (pid, json.dumps({"event": "deploy", "environment": "dev", "version": "abc1234",
+                                       "since": time.time()}), members["DEV"]["id"], now_iso(), now_iso()))
+    env = {"name": "dev", "url": "http://dev:30120"}
+    monkeypatch.setattr(deploy, "deploy_config", lambda project: {"envs": [env], "pipeline": {}})
+    running = {"version": "0000000"}
+
+    async def health(client_, e, path="/health"):
+        return {"name": e["name"], "url": e["url"], "ok": True, "version": running["version"], "detail": ""}
+
+    monkeypatch.setattr(deploy, "_health", health)
+    row = orchestrator._row(pid, "PAY-418")
+    assert asyncio.run(orchestrator._event(row)) is None  # still the old version
+    running["version"] = "abc1234"
+    assert "runs abc1234 and is healthy" in asyncio.run(orchestrator._event(row))
+    row["waiting"]["since"] = time.time() - 3600
+    running["version"] = "0000000"
+    assert "Still nothing after 30 minutes" in asyncio.run(orchestrator._event(row))
+
+
+def test_a_merge_under_the_orchestrator_queues_no_qa_handoff(client):
+    import asyncio
+    import json
+    import time
+
+    from app.api.workspace import _load_project, _pending, on_merged
+    from app.db import get_conn, now_iso
+    from app.services.code_host import MergeRequest
+
+    pid, members, _ = _seed(client)
+    project = _load_project(pid)
+    mr = MergeRequest(iid=5, title="PAY-418: x", description="", source_branch="PAY-418-x", target_branch="main",
+                      state="merged", author="dev", issue_key="PAY-418", url="", sha="abc1234", pipeline="success")
+    with get_conn() as conn:
+        conn.execute("INSERT INTO orchestrations (project_id, thread_key, state, waiting_json, started_by, started_at, "
+                     "updated_at) VALUES (?, 'PAY-418', 'waiting', ?, ?, ?, ?)",
+                     (pid, json.dumps({"event": "merge", "mr_iid": 5, "since": time.time()}), members["DEV"]["id"],
+                      now_iso(), now_iso()))
+    asyncio.run(on_merged(project, mr, "lead"))
+    assert _pending(pid, "PAY-418") is None  # the orchestrator decides on QA, nobody has to approve it
+    assert "lead merged MR !5" in client.get(f"/api/projects/{pid}/threads/PAY-418/messages").json()[-1]["content"]
+
+    with get_conn() as conn:
+        conn.execute("UPDATE orchestrations SET state = 'done' WHERE thread_key = 'PAY-418'")
+    asyncio.run(on_merged(project, mr, "lead"))
+    assert _pending(pid, "PAY-418")["role"] == "TESTER"  # without it, as before

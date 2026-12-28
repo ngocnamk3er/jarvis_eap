@@ -237,6 +237,22 @@ CREATE TABLE IF NOT EXISTS threads (
     PRIMARY KEY (project_id, thread_key)
 );
 
+-- The orchestrator of a ticket (services/orchestrator.py): an agent that runs the ticket by delegating to the role
+-- agents. It sleeps between turns; waiting_json says what wakes it (CI result, merge, deploy, a person's answer).
+CREATE TABLE IF NOT EXISTS orchestrations (
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    thread_key TEXT NOT NULL,
+    state TEXT NOT NULL,
+    waiting_json TEXT NOT NULL DEFAULT '{}',
+    turns INTEGER NOT NULL DEFAULT 0,
+    delegations INTEGER NOT NULL DEFAULT 0,
+    started_by TEXT NOT NULL,
+    summary TEXT NOT NULL DEFAULT '',
+    started_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (project_id, thread_key)
+);
+
 CREATE TABLE IF NOT EXISTS thread_messages (
     id TEXT PRIMARY KEY,
     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,

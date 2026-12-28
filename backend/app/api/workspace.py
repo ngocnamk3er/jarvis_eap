@@ -7,6 +7,7 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException
 
+from app.config import settings
 from app.db import PROJECT_THREAD, get_conn, new_id, now_iso
 from app.models import (
     HandoffDecision,
@@ -15,6 +16,7 @@ from app.models import (
     IssueTransition,
     JiraConfigOut,
     JiraConfigUpdate,
+    OrchestrationOut,
     ThreadChatRequest,
     ThreadChatResponse,
     ThreadMessageOut,
@@ -23,14 +25,16 @@ from app.models import (
 )
 from app.services.agent_runner import (
     NO_SHELL_ROLES,
+    ORCHESTRATOR,
     TurnContext,
     _execute_tool,
     choose_server_for_role,
     detect_target_role,
+    mcp_slug,
     needs_approval,
     run_agent_turn,
 )
-from app.services import project_setup
+from app.services import orchestrator, project_setup
 from app.services.code_host import CodeHostError, MergeRequest, code_host_for, git_env
 from app.services.deploy import auto_envs, deploy_config, qa_env, rollout_by, trigger_ci
 from app.services.jira_client import MOCK_STATUSES, Issue, JiraError, jira_for
@@ -199,22 +203,66 @@ def _row_to_msg(row) -> dict[str, Any]:
     }
 
 
-def _thread_out(row) -> dict[str, Any]:
+def _thread_out(row, orch: dict[str, str] | None = None) -> dict[str, Any]:
     return {
         "thread_key": row["thread_key"],
         "active_role": row["active_role"],
         "updated_at": row["updated_at"],
         "pending_handoff": json.loads(row["pending_handoff_json"]) if row["pending_handoff_json"] else None,
+        "orchestration": (orch or {}).get(row["thread_key"], ""),
     }
 
 
 @router.get("/threads", response_model=list[ThreadOut])
 def list_threads(project_id: str):
+    orch = orchestrator.states(project_id)
     with get_conn() as conn:
         rows = conn.execute(
             "SELECT * FROM threads WHERE project_id = ? ORDER BY updated_at DESC", (project_id,)
         ).fetchall()
-        return [_thread_out(r) for r in rows]
+        return [_thread_out(r, orch) for r in rows]
+
+
+# ---------------------------------------------------------------- the ticket orchestrator (services/orchestrator.py)
+
+@router.get("/threads/{thread_key}/orchestrator", response_model=OrchestrationOut)
+def get_orchestrator(project_id: str, thread_key: str):
+    out = orchestrator.get(project_id, _key(thread_key))
+    if not out:
+        raise HTTPException(status_code=404, detail="No orchestrator has run on this ticket")
+    return out
+
+
+@router.post("/threads/{thread_key}/orchestrator", response_model=OrchestrationOut)
+async def start_orchestrator(project_id: str, thread_key: str, body: HandoffDecision):
+    """Run the orchestrator on this ticket (again): it delegates to the role agents until the ticket is verified."""
+    key = _key(thread_key)
+    if key == PROJECT_THREAD:
+        raise HTTPException(status_code=400, detail="The orchestrator runs one ticket: open a ticket's thread")
+    with get_conn() as conn:
+        project = _project(conn, project_id)
+        sender = _sender(conn, project_id, body.sender_member_id)
+    if not settings.llm_api_key.strip():
+        raise HTTPException(status_code=400, detail="No model is configured (LLM_API_KEY)")
+    try:
+        await _jira(project).get(key)
+    except JiraError as exc:
+        raise _jira_http_error(exc) from exc
+    try:
+        return orchestrator.start(project, key, sender)
+    except orchestrator.Busy as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.post("/threads/{thread_key}/orchestrator/stop", response_model=OrchestrationOut)
+def stop_orchestrator(project_id: str, thread_key: str, body: HandoffDecision):
+    with get_conn() as conn:
+        _project(conn, project_id)
+        sender = _sender(conn, project_id, body.sender_member_id)
+    try:
+        return orchestrator.stop(project_id, _key(thread_key), sender)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @router.get("/threads/{thread_key}/messages", response_model=list[ThreadMessageOut])
@@ -331,6 +379,8 @@ async def _agent_turn(project: dict[str, Any], thread_key: str, role: str, messa
                       human_request: str = "") -> TurnResult:
     """One role agent's turn in one thread. `message` is what it is asked; skip_msg_id is that message in history."""
     project_id = project["id"]
+    if role == ORCHESTRATOR:
+        return await _orchestrator_turn(project, thread_key, message, sender, skip_msg_id)
     with get_conn() as conn:
         agent_cfg = _agent_cfg(conn, project_id, role)
         enabled_mcps = [
@@ -445,6 +495,53 @@ async def _agent_turn(project: dict[str, Any], thread_key: str, role: str, messa
     return TurnResult(agent_msg, ctx, role, agent_cfg["display_name"], ctx.server, issue, llm_mode, notes)
 
 
+ORCHESTRATOR_CFG = {"role": ORCHESTRATOR, "display_name": "Orchestrator", "system_prompt": "", "model": "",
+                    "member_id": None, "default_server_id": None}
+
+
+async def _orchestrator_turn(project: dict[str, Any], thread_key: str, message: str, sender: dict[str, Any],
+                             skip_msg_id: str | None) -> TurnResult:
+    """One turn of a ticket's orchestrator (services/orchestrator.py runs it): delegates, then waits or finishes."""
+    project_id = project["id"]
+    agent_cfg = dict(ORCHESTRATOR_CFG)
+    with get_conn() as conn:
+        agents = [r[0] for r in conn.execute(
+            "SELECT DISTINCT role FROM agent_configs WHERE project_id = ? ORDER BY role", (project_id,)).fetchall()]
+        # Jira through the same MCP the agents use (the ticket's comments); no other MCP.
+        jira_mcps = {m["id"]: m for role in agents for m in project_setup.mcps_for_role(conn, project_id, role)
+                     if mcp_slug(m) == "jira"}
+        history = [_row_to_msg(r) for r in conn.execute(
+            "SELECT * FROM thread_messages WHERE project_id = ? AND thread_key = ? ORDER BY created_at ASC",
+            (project_id, thread_key)).fetchall() if r["id"] != skip_msg_id]
+    jira = jira_for(project)
+    try:
+        issue = await jira.get(thread_key)
+    except JiraError as exc:
+        raise _jira_http_error(exc) from exc
+    try:
+        code = code_host_for(project)
+    except CodeHostError:
+        code = None
+    ctx = TurnContext(
+        jira=jira, jira_key=jira.key, server=None, enabled_mcps=list(jira_mcps.values())[:1],
+        author=f"Orchestrator (for {sender['name']})", role=ORCHESTRATOR, mode="conductor", code=code,
+        issue_key=issue.key, deploy=deploy_config(project), project_id=project_id, thread_key=thread_key,
+        asked_msg_id=skip_msg_id, agents=agents,
+    )
+
+    async def delegate(to_role: str, key: str, task: str) -> tuple[bool, str, str]:
+        return await _delegate(project, sender, agent_cfg, to_role, key, task)
+
+    ctx.delegate = delegate
+    reply_text, tool_calls, llm_mode = await run_agent_turn(
+        project=project, issue=issue, history=history, user_message=message, agent_cfg=agent_cfg, ctx=ctx)
+    with get_conn() as conn:
+        agent_msg = _insert_msg(conn, project_id, thread_key, "agent", agent_cfg["display_name"], ORCHESTRATOR,
+                                reply_text, [tc.model_dump() for tc in tool_calls])
+        _set_thread(conn, project_id, thread_key, active_role=ORCHESTRATOR)
+    return TurnResult(agent_msg, ctx, ORCHESTRATOR, agent_cfg["display_name"], None, issue, llm_mode, [])
+
+
 async def _run_chain(project: dict[str, Any], thread_key: str, sender: dict[str, Any], role: str, message: str, *,
                      requested_server_id: str | None, via_handoff: bool, skip_msg_id: str | None,
                      human_request: str = "") -> tuple[list[dict[str, Any]], TurnResult]:
@@ -490,20 +587,22 @@ async def _delegate(project: dict[str, Any], sender: dict[str, Any], coordinator
     except JiraError as exc:
         return False, f"Cannot delegate {key}", str(exc)
     who = coordinator["display_name"]
+    by = coordinator["role"]
     server = _server_for_handoff(project["id"], role)
     if needs_approval(role, server):
-        pending = {"role": role, "summary": task, "from_role": "PM", "from_name": who,
+        pending = {"role": role, "summary": task, "from_role": by, "from_name": who,
                    "reason": f"{role} work on {(server or {}).get('name', 'its server')} needs a human to approve it"}
         with get_conn() as conn:
-            _insert_msg(conn, project["id"], key, "system", "Platform", "PM",
+            _insert_msg(conn, project["id"], key, "system", "Platform", by,
                         f"{who} wants {role} to work on this ticket. Waiting for approval:\n{task}")
-            _set_thread(conn, project["id"], key, pending=pending, new_thread_role="PM")
+            _set_thread(conn, project["id"], key, pending=pending, new_thread_role=by)
         return True, f"Delegate {key} → {role}: waiting for approval", (
             f"Not started: {role} work needs a human to approve it in the {key} thread."
         )
     with get_conn() as conn:
-        note = _insert_msg(conn, project["id"], key, "system", "Platform", "PM",
-                           f"{who} delegated this ticket to {role} from the project thread:\n{task}")
+        where = "" if by == ORCHESTRATOR else " from the project thread"
+        note = _insert_msg(conn, project["id"], key, "system", "Platform", by,
+                           f"{who} delegated this ticket to {role}{where}:\n{task}")
     try:
         res = await _agent_turn(project, key, role, f"Task from {who} (coordinator):\n{task}", sender,
                                 requested_server_id=None, via_handoff=True, skip_msg_id=note["id"])
@@ -512,7 +611,10 @@ async def _delegate(project: dict[str, Any], sender: dict[str, Any], coordinator
     except Exception as exc:  # the agent's own LLM call failed; report it to the coordinator instead of crashing
         return False, f"Delegate {key} → {role} failed", f"{type(exc).__name__}: {exc}"
     report = res.agent_msg["content"]
-    if res.ctx.handoff:
+    if res.ctx.handoff and by == ORCHESTRATOR:  # the orchestrator decides what comes next
+        h = res.ctx.handoff
+        report += f"\n(It suggests handing the ticket to {h['role']}: {h['summary'][:800]})"
+    elif res.ctx.handoff:
         h = res.ctx.handoff
         # A delegated agent's handoff is never chained automatically: it waits for a human in the ticket thread.
         pending = {"role": h["role"], "summary": h["summary"], "from_role": role, "from_name": res.agent_name,
@@ -553,6 +655,15 @@ async def on_merged(project: dict[str, Any], mr: MergeRequest, by: str) -> None:
                    f"Update the TEST server's checkout (git checkout {mr.target_branch} && git pull) and verify "
                    "the ticket's acceptance criteria there.")
         where = "on the TEST server"
+    if orchestrator.state(project["id"], key) in orchestrator.ACTIVE:  # it hears of the merge and decides on QA
+        with get_conn() as conn:
+            _insert_msg(conn, project["id"], key, "system", "Platform", "REVIEWER",
+                        f"{by} merged MR !{mr.iid} into {mr.target_branch}.{ci_note}")
+        try:
+            await jira_for(project).comment(key, f"MR !{mr.iid} merged into {mr.target_branch} by {by}.", author="Jarvis")
+        except JiraError:
+            pass
+        return
     pending = {"role": "TESTER", "summary": summary, "from_role": "REVIEWER", "from_name": by,
                "reason": "QA starts when a human confirms the merged build should be tested"}
     with get_conn() as conn:
@@ -590,6 +701,15 @@ async def chat_in_thread(project_id: str, thread_key: str, body: ThreadChatReque
     # The project thread is the coordinator's (PM) unless a role is tagged; a ticket thread is the sender's own agent's.
     default_role = "PM" if thread_key == PROJECT_THREAD else sender["role"]
     role, mentioned = detect_target_role(body.message, default_role)
+    orch = orchestrator.state(project_id, thread_key) if thread_key != PROJECT_THREAD else ""
+    if orch == "running":
+        raise HTTPException(status_code=409, detail="The orchestrator is working on this ticket. Wait for its turn "
+                                                    "to end, or Stop it.")
+    if orch == "waiting" and not mentioned:  # an answer (or a new instruction) for the orchestrator
+        with get_conn() as conn:
+            user_msg = _insert_msg(conn, project_id, thread_key, "human", sender["name"], sender["role"], body.message)
+        orchestrator.wake_for_human(project_id, thread_key, user_msg)
+        return _response(project_id, thread_key, [user_msg], None)
     if not mentioned and thread_key != PROJECT_THREAD:
         with get_conn() as conn:
             has_agent = conn.execute("SELECT 1 FROM agent_configs WHERE project_id = ? AND role = ?",

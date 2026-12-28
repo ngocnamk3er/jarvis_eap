@@ -1,4 +1,4 @@
-export type RoleType = "PO" | "PM" | "BA" | "DEV" | "REVIEWER" | "TESTER" | "DEVOPS" | "PENTEST" | "TECH_LEAD";
+export type RoleType = "PO" | "PM" | "BA" | "DEV" | "REVIEWER" | "TESTER" | "DEVOPS" | "PENTEST" | "TECH_LEAD" | "ORCHESTRATOR";
 export type GitMode = "gitlab" | "none"; // the repository is in GitLab, or there is none (product verification)
 export type JiraMode = "mock" | "cloud" | "server";
 export const PROJECT_THREAD = "_project";
@@ -311,6 +311,21 @@ export interface ThreadInfo {
   active_role: RoleType;
   updated_at: string;
   pending_handoff: PendingHandoff | null;
+  /** the ticket orchestrator's state, "" when it never ran */
+  orchestration: "" | Orchestration["state"];
+}
+
+/** The ticket's orchestrator: an agent that delegates to the role agents and sleeps until an event. */
+export interface Orchestration {
+  thread_key: string;
+  state: "running" | "waiting" | "done" | "blocked" | "stopped";
+  waiting: { event?: "ci" | "merge" | "deploy" | "human"; mr_iid?: number; environment?: string; version?: string; question?: string };
+  turns: number;
+  delegations: number;
+  started_by: string;
+  summary: string;
+  started_at: string;
+  updated_at: string;
 }
 
 export interface ThreadTurnResult {
@@ -484,6 +499,18 @@ export const api = {
     req<ThreadTurnResult>(`/api/projects/${projectId}/threads/${threadKey}/chat`, {
       method: "POST",
       body: JSON.stringify(body),
+    }),
+  getOrchestrator: (projectId: string, threadKey: string) =>
+    req<Orchestration>(`/api/projects/${projectId}/threads/${threadKey}/orchestrator`),
+  startOrchestrator: (projectId: string, threadKey: string, senderMemberId: string) =>
+    req<Orchestration>(`/api/projects/${projectId}/threads/${threadKey}/orchestrator`, {
+      method: "POST",
+      body: JSON.stringify({ sender_member_id: senderMemberId }),
+    }),
+  stopOrchestrator: (projectId: string, threadKey: string, senderMemberId: string) =>
+    req<Orchestration>(`/api/projects/${projectId}/threads/${threadKey}/orchestrator/stop`, {
+      method: "POST",
+      body: JSON.stringify({ sender_member_id: senderMemberId }),
     }),
   approveHandoff: (projectId: string, threadKey: string, senderMemberId: string) =>
     req<ThreadTurnResult>(`/api/projects/${projectId}/threads/${threadKey}/handoff/approve`, {

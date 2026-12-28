@@ -3,7 +3,8 @@ from __future__ import annotations
 from typing import Any, Literal
 from pydantic import BaseModel, Field
 
-RoleType = Literal["PO", "PM", "BA", "DEV", "REVIEWER", "TESTER", "DEVOPS", "PENTEST", "TECH_LEAD"]  # TECH_LEAD: a person, no agent
+RoleType = Literal["PO", "PM", "BA", "DEV", "REVIEWER", "TESTER", "DEVOPS", "PENTEST", "TECH_LEAD", "ORCHESTRATOR"]
+# TECH_LEAD: a person, no agent. ORCHESTRATOR: the platform's own agent that runs one ticket (services/orchestrator.py).
 # Agents run only in their own sandbox. Rows made before that may still say project_env / ssh / docker / local:
 # they are listed but run nothing.
 ServerScope = str
@@ -249,11 +250,25 @@ class PendingHandoff(BaseModel):
     reason: str = ""
 
 
+class OrchestrationOut(BaseModel):
+    """The orchestrator of one ticket: what it is doing, or what wakes it next."""
+    thread_key: str
+    state: Literal["running", "waiting", "done", "blocked", "stopped"]
+    waiting: dict[str, Any] = Field(default_factory=dict)  # {"event": "ci" | "merge" | "deploy" | "human", ...}
+    turns: int = 0
+    delegations: int = 0
+    started_by: str = ""  # the member's name
+    summary: str = ""
+    started_at: str
+    updated_at: str
+
+
 class ThreadOut(BaseModel):
     thread_key: str
     active_role: RoleType
     updated_at: str
     pending_handoff: PendingHandoff | None = None
+    orchestration: str = ""  # the ticket orchestrator's state, "" when it never ran
 
 
 class ThreadMessageOut(BaseModel):

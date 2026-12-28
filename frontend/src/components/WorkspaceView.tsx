@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   CheckCircle2,
   ExternalLink,
@@ -16,6 +16,7 @@ import {
   Terminal as TerminalIcon,
   Wrench,
 } from "lucide-react";
+import { OrchestratorBar } from "@/components/OrchestratorBar";
 import {
   api,
   PROJECT_THREAD,
@@ -54,6 +55,7 @@ const ROLE_BADGE: Record<string, string> = {
   TESTER: "bg-amber-500/15 text-amber-700 dark:text-amber-300",
   DEVOPS: "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300",
   TECH_LEAD: "bg-rose-500/15 text-rose-700 dark:text-rose-300",
+  ORCHESTRATOR: "bg-violet-500/15 text-violet-700 dark:text-violet-300",
 };
 
 const STATUS_DOT: Record<JiraIssue["status_category"], string> = {
@@ -106,6 +108,15 @@ export function WorkspaceView({
     setMessages([]);
     api.listThreadMessages(project.id, threadKey).then(setMessages).catch(console.error);
   }, [project.id, threadKey]);
+
+  // The orchestrator works in the background: pull in what it (and the agents it delegates to) added.
+  const onOrchestratorActivity = useCallback(() => {
+    api.listThreadMessages(project.id, threadKey)
+      .then((m) => setMessages((prev) => (m.length === prev.length ? prev : m)))
+      .catch(() => undefined);
+    onThreadsChanged();
+    onIssuesChanged();
+  }, [project.id, threadKey, onThreadsChanged, onIssuesChanged]);
 
   useEffect(() => {
     setStatusOptions([]);
@@ -369,6 +380,10 @@ export function WorkspaceView({
             Speaking as <strong>{activeMember.name}</strong> ({activeMember.role})
           </span>
         </div>
+        {issue && (
+          <OrchestratorBar projectId={project.id} threadKey={threadKey} member={activeMember}
+                           onActivity={onOrchestratorActivity} />
+        )}
 
         <div className="flex-1 overflow-y-auto p-4 space-y-3.5">
           {messages.length === 0 && (

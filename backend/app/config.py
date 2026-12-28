@@ -43,6 +43,7 @@ class Settings(BaseSettings):
     mr_watch_seconds: int = 30
     # Projects with Docker as CD (services/docker_cd.py): how often their containers are matched to Git; 0: never
     docker_cd_seconds: int = 15
+    orchestrator_seconds: int = 15  # how often sleeping ticket orchestrators are checked for their event; 0: never
     # The platform's own CI (services/builder.py): builds that run at once (merge request tests and merges together)
     build_parallel: int = 2
     # ArgoCD's API (services/argocd.py): its certificate is usually self-signed, so it is not checked unless this is on

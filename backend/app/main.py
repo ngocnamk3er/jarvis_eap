@@ -8,17 +8,19 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api import agents, code, deploy, projects, servers, spec, workspace
 from app.config import settings
 from app.db import close_pool, init_db
-from app.services import agent_graph, builder, docker_cd, mr_ci
+from app.services import agent_graph, builder, docker_cd, mr_ci, orchestrator
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     init_db()
     builder.fail_unfinished()
+    orchestrator.recover()
     watcher = asyncio.create_task(mr_ci.watch()) if settings.mr_watch_seconds > 0 else None
     deployer = asyncio.create_task(docker_cd.watch()) if settings.docker_cd_seconds > 0 else None
+    conductor = asyncio.create_task(orchestrator.watch()) if settings.orchestrator_seconds > 0 else None
     yield
-    for task in (watcher, deployer):
+    for task in (watcher, deployer, conductor):
         if task:
             task.cancel()
     await agent_graph.close_checkpointer()

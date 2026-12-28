@@ -141,7 +141,7 @@ used", có thêm bước **First build** (build ngay `main`, app mẫu lên dev 
 **Sau khi tạo:**
 
 1. **Người merge MR "Add CI pipeline"** trong GitLab → `<key>-ci` build app mẫu, lên dev.
-2. **Jira Board** → tạo ticket → mở thread → `@dev ...`.
+2. **Jira Board** → tạo ticket → mở thread → **Run orchestrator** (hoặc tự nhắn `@ba` / `@dev ...`).
 3. DEV làm, mở MR → Jenkins test MR (`<key>-mr-ci`) → `@reviewer` review.
 4. **Người merge** (spec và code chung một MR, người merge đọc cả hai) → CI deploy dev, xem ở **Deployments**.
 5. Lên test/staging/production: `@devops` release; production cần TECH_LEAD/PO Approve.
@@ -150,6 +150,27 @@ used", có thêm bước **First build** (build ngay `main`, app mẫu lên dev 
 xong (Jira MCP đã tách ra :8011 nên agent vẫn dùng được Jira).
 
 ## 4. Đã làm
+
+### 2026-12-28: Orchestrator cho từng ticket
+
+- **Là gì:** agent LLM của nền tảng (vai `ORCHESTRATOR`, không cần tạo agent) chạy một ticket từ spec tới QA trên
+  env đầu tiên. Người bấm **Run orchestrator** trên thanh tím của thread ticket; **Stop** dừng sau lượt đang chạy.
+- **Cách chạy** (`backend/app/services/orchestrator.py`, mode `conductor` trong agent_runner.py): mỗi lượt nó
+  `delegate` cho BA/DEV/REVIEWER/TESTER (agent làm trong thread ticket như khi người nhắn) rồi kết thúc bằng
+  `wait_for` một sự kiện hoặc `finish` (done/blocked). Giữa các lượt nó ngủ, chạy nền (không giữ request HTTP).
+  `watch()` mỗi `ORCHESTRATOR_SECONDS` (15 s) xem sự kiện: CI của MR xong, MR được merge/đóng, env chạy đúng version
+  (hoặc build CI của version đó fail); `ci` chờ tối đa 45 phút, `deploy` 30 phút rồi đánh thức để nó tự xem. Người nhắn
+  trong thread **không tag agent** thì đánh thức nó (trả lời câu hỏi hoặc chỉ đạo thêm); tag `@dev`… vẫn nói thẳng với
+  agent khi nó đang ngủ; khi nó đang chạy lượt thì chat bị từ chối (409).
+- **Luật:** merge vẫn là của người; nó không giao DEVOPS (release là việc người). Agent được giao mà gọi `handoff` thì
+  không tự nối tiếp, chỉ báo đề xuất về orchestrator. Merge khi orchestrator đang chạy ticket: không tạo bước "Approve
+  QA", orchestrator tự giao TESTER trên env CI tự deploy (dev). Tối đa 30 lượt / 25 lần giao mỗi lần chạy, quá thì
+  blocked. Restart backend giữa lượt: chuyển sang chờ người. Lỗi model/Jira: blocked, ghi lý do trong thread.
+- **Bảng** `orchestrations` (một dòng mỗi ticket). API: `GET/POST /api/projects/<id>/threads/<key>/orchestrator`,
+  `POST .../orchestrator/stop`; `GET /threads` có thêm `orchestration`. UI: `frontend/src/components/OrchestratorBar.tsx`.
+- **Thử:** 86 test pass (+5: giao việc → chờ người → người trả lời → done; chặn 409 / restart / Stop; kiểm tham số
+  `wait_for`; đánh thức khi env chạy version + quá hạn; merge không tạo bước QA). Chạy thật trên TDL-1 qua UI: 1 lượt,
+  ~7 s, đọc MR !1 + deploy_status, đang **chờ người merge MR !1**.
 
 ### 2026-12-28: Bỏ cổng Tech Lead duyệt spec (commit adb689d)
 
@@ -491,6 +512,7 @@ Test backend: **38 passed** (`cd backend && .venv/bin/python -m pytest -q tests`
 | `backend/app/services/preview.py` | vé/cookie preview, dò cổng |
 | `backend/app/services/code_host.py` | GitLab: MR, trạng thái, `propose_files` (đề xuất file qua MR) |
 | `backend/app/services/spec_tools.py` | Mermaid/draw.io lưu vào repo |
+| `backend/app/services/orchestrator.py` | Orchestrator của ticket: chạy nền, ngủ chờ sự kiện, đánh thức |
 | `backend/app/services/deploy.py` | gọi Jenkins (CI, release), trạng thái môi trường, luật release |
 | `backend/app/services/pipeline.py` | sinh Jenkinsfile + `base/` GitOps, tạo job/credential Jenkins |
 | `backend/app/services/setup_run.py`, `mr_ci.py` | các bước sau Create (Retry); tự chạy job test MR / CI không cần webhook |

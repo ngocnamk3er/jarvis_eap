@@ -16,6 +16,7 @@ def client(tmp_path: Path):
     settings.start_workspaces_on_create = False  # no clones or sandboxes from the API tests
     settings.mr_watch_seconds = 0  # no background merge request watcher
     settings.docker_cd_seconds = 0  # no background Docker deployer
+    settings.orchestrator_seconds = 0  # no background orchestrator watcher
     from app.main import app
 
     with TestClient(app) as c:

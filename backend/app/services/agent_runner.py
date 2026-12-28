@@ -81,6 +81,8 @@ DEFAULT_CODE_TOOLS = ["mr_list", "mr_get"]
 def code_tools_for(role: str) -> list[str]:
     return CODE_TOOLS_BY_ROLE.get(role, DEFAULT_CODE_TOOLS)
 MAX_DELEGATIONS_PER_TURN = 3
+ORCHESTRATOR = "ORCHESTRATOR"
+WAIT_EVENTS = ("ci", "merge", "deploy", "human")
 MAX_TOOL_ROUNDS = 24  # model calls per agent turn; implementing + testing a ticket takes 10+, fixing CI more
 LAST_ROUNDS_WARNING = 4  # the agent is told this many rounds before the limit, so it reports and hands off
 
@@ -93,7 +95,8 @@ class TurnContext:
 
     mode: "ticket" (an agent working an issue thread; may hand off),
           "project" (a role agent tagged directly in the project thread),
-          "orchestrator" (the PM coordinating from the project thread; delegates, no shell).
+          "orchestrator" (the PM coordinating from the project thread; delegates, no shell),
+          "conductor" (the ticket's ORCHESTRATOR agent: delegates the ticket's work, then waits for an event).
     """
 
     jira: MockJira | RestJira | None
@@ -119,6 +122,7 @@ class TurnContext:
     asked_msg_id: str | None = None  # the thread message this turn answers (given as user_message, not history)
     target_url: str = ""  # product verification: the product under test
     scope: list[str] = field(default_factory=list)  # product verification: the only hosts agents may reach
+    agents: list[str] = field(default_factory=list)  # conductor: the roles that have an agent in this project
 
 
 URL_RE = re.compile(r"\b(?:https?|wss?|ftp)://[^\s'\"<>()]+", re.I)
@@ -144,6 +148,40 @@ def _issue_text(issue: Issue) -> str:
     if issue.comments:
         lines += ["", "Recent comments:"] + [f"- {c['author']}: {c['body']}" for c in issue.comments]
     return "\n".join(lines)
+
+
+def _spec(name: str, description: str, props: dict[str, Any], required: list[str]) -> dict[str, Any]:
+    return {"type": "function", "function": {"name": name, "description": description,
+                                             "parameters": {"type": "object", "properties": props, "required": required}}}
+
+
+# The ticket orchestrator's own tools (mode "conductor"): it gives work to role agents and sleeps between events.
+CONDUCTOR_TOOLS = [
+    _spec("delegate",
+          "Give this ticket's next piece of work to one role agent. It works in the ticket's thread (its sandbox, its "
+          "tools) and its report comes back to you as the result. One role at a time; at most 3 per turn.",
+          {"role": {"type": "string", "enum": ["BA", "DEV", "REVIEWER", "TESTER", "PO", "PM"]},
+           "objective": {"type": "string", "description": "What done looks like for this task."},
+           "output": {"type": "string", "description": "What the agent must report back."},
+           "boundaries": {"type": "string", "description": "What it must not do."}},
+          ["role", "objective", "output", "boundaries"]),
+    _spec("wait_for",
+          "Sleep until an event, then you are woken with what happened. ci: the CI result of merge request mr_iid at "
+          "its current head. merge: a person merges (or closes) mr_iid. deploy: environment runs version (the "
+          "7-letter commit). human: a person answers your question in the thread. After calling it, end your turn.",
+          {"event": {"type": "string", "enum": list(WAIT_EVENTS)},
+           "mr_iid": {"type": "integer", "description": "For ci and merge."},
+           "environment": {"type": "string", "description": "For deploy, e.g. dev."},
+           "version": {"type": "string", "description": "For deploy: the 7-letter commit it must run."},
+           "question": {"type": "string", "description": "For human: what you need, in one or two sentences."}},
+          ["event"]),
+    _spec("finish",
+          "End the orchestration of this ticket: done (verified as the ticket asks) or blocked (it cannot go on "
+          "without a decision you cannot take). After calling it, end your turn.",
+          {"outcome": {"type": "string", "enum": ["done", "blocked"]},
+           "summary": {"type": "string", "description": "What was delivered and verified, or what blocks it."}},
+          ["outcome", "summary"]),
+]
 
 
 def _openai_tool_specs(enabled_mcps: list[dict[str, Any]], jira_key: str = "", mode: str = "ticket",
@@ -237,7 +275,7 @@ def _openai_tool_specs(enabled_mcps: list[dict[str, Any]], jira_key: str = "", m
             ["iid", "verdict", "body"],
         ),
     }
-    names = ["mr_list", "mr_get"] if mode == "orchestrator" else code_tools_for(role)
+    names = ["mr_list", "mr_get"] if mode in ("orchestrator", "conductor") else code_tools_for(role)
     code = [code_specs[n] for n in names] if has_code else []
     shell = [] if role in NO_SHELL_ROLES else [bash]
     ops: list[dict[str, Any]] = []
@@ -253,6 +291,11 @@ def _openai_tool_specs(enabled_mcps: list[dict[str, Any]], jira_key: str = "", m
         ]
     if mode == "orchestrator":
         return [*code, delegate, *mcp]
+    if mode == "conductor":
+        status = [] if not deploy else [fn(
+            "deploy_status", "What each environment runs (from its /health), what Git asks it to run, and the latest "
+            "builds with the end of a failed one's log.", {}, [])]
+        return [*code, *status, *CONDUCTOR_TOOLS, *mcp]
     if mode == "project":
         return [*shell, *code, *ops, *mcp]
     return [*shell, *code, *ops, handoff, *mcp]
@@ -294,6 +337,59 @@ async def repo_note(ctx: TurnContext) -> str:
         "the code host's API (curl) yourself. For links in Jira or in your reply, use the URLs mr_create and mr_get "
         "return: the origin address may be one only the workspace can reach.\n"
     )
+
+
+def conductor_prompt(project: dict[str, Any], issue: Issue, ctx: TurnContext) -> str:
+    """The ticket orchestrator: runs one ticket from spec to verified, by delegating and waiting for events."""
+    lines = [
+        f"You are the Orchestrator of ticket {issue.key} in project {project['name']}. You run this ticket from "
+        "spec to verified by giving work to the project's role agents with `delegate`, and by sleeping with "
+        "`wait_for` until something happens (CI, a merge, a deploy, a person's answer). You never write specs, "
+        "code or tests yourself, and you have no shell.",
+        f"Role agents in this project: {', '.join(ctx.agents) or 'none'}.",
+        "The ticket as it is in Jira now:\n" + _issue_text(issue),
+        "",
+        "The usual flow (skip a step whose agent the project does not have, and say so):",
+        "1. BA writes or updates the spec (docs/spec/) for this ticket on the ticket's branch and pushes it; it does "
+        "not open the merge request.",
+        "2. DEV implements it on the same branch, runs the tests, pushes, and opens one merge request (spec and "
+        "code together). Ask it for the MR number.",
+        "3. wait_for ci on that MR. Failed: delegate DEV with the failure (mr_get shows the end of the CI log), "
+        "then wait_for ci again.",
+        "4. CI green: REVIEWER reviews the MR. Changes requested: DEV fixes them on the same branch, then CI and "
+        "REVIEWER again.",
+        "5. Approved and green: wait_for merge. Only a person merges; you cannot and must not ask an agent to.",
+    ]
+    cfg = ctx.deploy or {}
+    auto = [e for e in cfg.get("envs", []) if e.get("auto_deploy")]
+    if auto:
+        env = auto[0]
+        lines += [
+            f"6. After the merge, CI tests, builds and deploys main to {env['name']} ({env['url']}). wait_for deploy "
+            f"with environment {env['name']} and the merge commit you are told when woken. If that build fails, "
+            "DEV fixes it on a new branch from main with a new MR (back to step 3).",
+            f"7. TESTER verifies the ticket's acceptance criteria on {env['url']} (tell it this URL; it is where the "
+            "merged version runs). Failed: DEV fixes it on a new branch and MR, then the flow repeats from step 3.",
+            "8. Passed: finish with outcome done. Releasing to further environments is a person's call, not yours.",
+        ]
+    else:
+        lines += ["6. The project has no deployments: after the merge, TESTER verifies the acceptance criteria from "
+                  "the merged code; then finish with outcome done."]
+    lines += [
+        "",
+        "Rules:",
+        "- One delegation at a time, and only for this ticket. Each one says the objective, what to report back "
+        "(branch, MR number, files, test results) and the boundaries.",
+        "- Check facts yourself with mr_get / mr_list" + (" / deploy_status" if cfg else "") + " instead of "
+        "trusting a report.",
+        "- Every turn ends with exactly one of: wait_for (something will happen) or finish. Then end the turn with "
+        "a 1-3 line status for the people reading the thread.",
+        "- When the same step fails three times, an agent cannot go on, or the ticket needs a product decision: "
+        "wait_for human with a precise question. A person answering in the thread wakes you.",
+        "- Your messages are short reports for people: what happened, what you asked for, what you wait for. Do not "
+        "think aloud in them.",
+    ]
+    return "\n".join(lines)
 
 
 def ci_test_note(deploy: dict[str, Any] | None) -> str:
@@ -493,6 +589,26 @@ async def _execute_tool(name: str, args: dict[str, Any], ctx: TurnContext) -> tu
             ctx.events.append({"type": "release", "target": env})
         return ok, title, out
 
+    if name == "wait_for" or name == "finish":
+        if ctx.mode != "conductor":
+            return False, f"{name} not available", "Only the ticket's orchestrator waits and finishes."
+        return _conductor_step(name, args, ctx)
+
+    if name == "delegate" and ctx.mode == "conductor":
+        if not ctx.delegate:
+            return False, "delegate not available", "No delegation in this turn."
+        if ctx.delegations >= MAX_DELEGATIONS_PER_TURN:
+            return False, "Delegation limit reached", (f"At most {MAX_DELEGATIONS_PER_TURN} delegations per turn: "
+                                                       "wait_for an event or end your turn.")
+        role = str(args.get("role", "")).upper()
+        if role not in ROLES or role in ("DEVOPS", "PENTEST"):
+            return False, f"Cannot delegate to {role or '?'}", "Delegate to BA, DEV, REVIEWER, TESTER, PO or PM."
+        task = (f"Objective: {str(args.get('objective', '')).strip()}\n"
+                f"Report back: {str(args.get('output', '')).strip()}\n"
+                f"Boundaries: {str(args.get('boundaries', '')).strip()}")
+        ctx.delegations += 1
+        return await ctx.delegate(role, ctx.issue_key, task)
+
     if name == "delegate":
         if ctx.mode != "orchestrator" or not ctx.delegate:
             return False, "delegate not available", "Only the coordinator in the project thread can delegate."
@@ -612,10 +728,47 @@ def _arg_hint(args: dict[str, Any]) -> str:
     return ""
 
 
+def _conductor_step(name: str, args: dict[str, Any], ctx: TurnContext) -> tuple[bool, str, str]:
+    """wait_for / finish: recorded in ctx.events; services/orchestrator.py acts on the last one after the turn."""
+    if name == "finish":
+        outcome = str(args.get("outcome", "")).lower()
+        summary = str(args.get("summary", "")).strip()
+        if outcome not in ("done", "blocked") or not summary:
+            return False, "finish needs outcome and summary", "outcome: done or blocked; summary: what and why."
+        ctx.events.append({"type": "finish", "outcome": outcome, "summary": summary})
+        return True, f"Finish: {outcome}", "Recorded. End your turn now with a short report."
+    event = str(args.get("event", "")).lower()
+    wait: dict[str, Any] = {"type": "wait", "event": event}
+    if event in ("ci", "merge"):
+        iid = int(args.get("mr_iid") or 0)
+        if iid <= 0:
+            return False, f"wait_for {event} needs mr_iid", "Give the merge request number, e.g. 3 for !3."
+        wait["mr_iid"] = iid
+    elif event == "deploy":
+        env = str(args.get("environment", "")).strip().lower()
+        version = str(args.get("version", "")).strip().lower()[:7]
+        names = [e["name"] for e in (ctx.deploy or {}).get("envs", [])]
+        if env not in names or len(version) < 7:
+            return False, "wait_for deploy needs environment and version", (
+                f"environment: one of {', '.join(names) or '(none: no deploy pipeline)'}; version: the 7-letter commit.")
+        wait.update(environment=env, version=version)
+    elif event == "human":
+        question = str(args.get("question", "")).strip()
+        if not question:
+            return False, "wait_for human needs a question", "Say what you need from a person."
+        wait["question"] = question
+    else:
+        return False, f"Unknown event {event or '?'}", f"One of: {', '.join(WAIT_EVENTS)}."
+    ctx.events.append(wait)
+    what = {"ci": f"the CI result of MR !{wait.get('mr_iid')}", "merge": f"a person to merge MR !{wait.get('mr_iid')}",
+            "deploy": f"{wait.get('environment')} to run {wait.get('version')}", "human": "a person's answer"}[event]
+    return True, f"Wait for {what}", "Recorded. End your turn now with a 1-3 line status; you are woken when it happens."
+
+
 async def _execute_code_tool(name: str, args: dict[str, Any], ctx: TurnContext) -> tuple[bool, str, str]:
     if not ctx.code:
         return False, "No repository", "This project has no working repository connection. Set it up under Code."
-    allowed = ["mr_list", "mr_get"] if ctx.mode == "orchestrator" else code_tools_for(ctx.role)
+    allowed = ["mr_list", "mr_get"] if ctx.mode in ("orchestrator", "conductor") else code_tools_for(ctx.role)
     if name not in allowed:
         return False, f"{name} not allowed", f"The {ctx.role or 'this'} agent cannot use {name}."
     code = ctx.code
@@ -782,6 +935,8 @@ async def _run_llm_agent(
             "- Only delegate what the human asked for or clearly implied; ask if the request is ambiguous.\n"
             "When done, report per ticket: what was done, what is waiting for approval, and the next step."
         )
+    elif ctx.mode == "conductor" and issue:
+        system_prompt = conductor_prompt(project, issue, ctx)
     else:
         focus = (
             f"This is the thread of ticket {issue.key}. The ticket as it is in Jira now:\n{_issue_text(issue)}\n"
