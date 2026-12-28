@@ -147,7 +147,7 @@ xong (Jira MCP đã tách ra :8011 nên agent vẫn dùng được Jira).
 
 ## 4. Đã làm
 
-### 2026-12-28: Docker là lựa chọn CD thứ hai (chưa commit)
+### 2026-12-28: Docker là lựa chọn CD thứ hai (commit 4a1130f)
 
 - Form, slot CD: **ArgoCD** (như cũ) hoặc **Docker on this machine**. Docker hỏi: repo GitOps (bỏ qua khi platform
   tạo repo), job release, Environment URL, dải cổng trên máy, địa chỉ publish (`0.0.0.0` mặc định). Bước Pipeline
