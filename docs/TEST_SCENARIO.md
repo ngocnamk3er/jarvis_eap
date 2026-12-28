@@ -9,13 +9,16 @@ Cập nhật: **2026-12-28**. Một kịch bản, đi hết luồng của nền 
   cluster `kata-poc`). `curl -s localhost:8000/api/health` phải có `"llm_configured":true`.
 - Playwright MCP chạy ở :8931 (lệnh trong `README.md`, "Optional services"): TESTER dùng nó để bấm thử giao diện.
 - Một **setup token GitLab** (Owner/Maintainer trên group cha, hoặc root; scope `api`). Thu hồi sau bước 1.
-- Làm trên dự án **mới** (gợi ý key `QA`), không làm trên `TODO` hay `TDL`.
+- Làm trên dự án **mới**, không làm trên dự án đã có. Kịch bản dùng key `QD` và dải cổng `30200-30219` (2026-12-28 đã
+  dùng: key `TODO`, `TDL`, `QA`, `QB`, `QC`; cổng `30120`–`30199`). Lần sau chọn key và dải cổng còn trống:
+  `curl -s localhost:8000/api/projects | grep -o '"key":"[^"]*"'` (key đã có),
+  `docker ps --format '{{.Names}} {{.Ports}}' | grep jarvis-` (cổng đang dùng).
 
 ## Các bước
 
 | # | Làm gì | Phải thấy |
 |---|---|---|
-| 1 | `http://localhost:3000` → **New project** → **Development project**. Project: tên `QA Todo`, key `QA`. Tools: Tickets **Mock Jira**; Version control **GitLab: create new repositories** (`http://localhost:8929` + setup token); CI **Platform build (no CI server)**; CD **Docker on this machine**, Environment URL `http://192.168.67.1:{node_port}`, dải cổng `30140-30159`. Browser for the Tester: **Playwright MCP** (chọn sẵn). Pipeline: giữ mặc định, bấm **Check connections**. Agents: BA, DEV, REVIEWER, TESTER. **Create** | GitLab và Docker xanh. Màn tiến độ chạy hết các bước (Jenkins / MR pipeline / ArgoCD ghi "not used"; MCP tools liệt kê tool của Playwright) trong ~10–30 s → **Open project** |
+| 1 | `http://localhost:3000` → **New project** → **Development project**. Project: tên `QD Todo`, key `QD`. Tools: Tickets **Mock Jira**; Version control **GitLab: create new repositories** (`http://localhost:8929` + setup token); CI **Platform build (no CI server)**; CD **Docker on this machine**, Environment URL `http://192.168.67.1:{node_port}`, dải cổng `30200-30219`. Browser for the Tester: **Playwright MCP** (chọn sẵn). Pipeline: giữ mặc định, bấm **Check connections**. Agents: BA, DEV, REVIEWER, TESTER. **Create** | GitLab và Docker xanh. Màn tiến độ chạy hết các bước (Jenkins / MR pipeline / ArgoCD ghi "not used"; MCP tools liệt kê tool của Playwright) trong ~10–30 s → **Open project** |
 | 2 | **Deployments** | Build #1 success; thẻ `dev` up, dòng "Docker: …". `curl -s http://192.168.67.1:<cổng>/health` trả `"status":"ok"` |
 | 3 | **Jira Board** → tạo ticket, vd "Trang todo: thêm, đánh dấu xong, xoá, lọc theo trạng thái" → mở thread (**Workspace**) → thanh tím → **Run orchestrator** | Bar hiện "Orchestrator is working" / "Orchestrator waits for …" |
 | 4 | Chờ (mỗi bước vài phút, không cần làm gì) | BA viết spec (tab **Specification**) → DEV code + test trên cùng nhánh, **một MR** (tab **Code & Reviews**) → MR có status `jarvis-ci` success (fail thì orchestrator tự giao lại DEV) → REVIEWER approve → bar dừng ở "waits for … merge" |
@@ -34,6 +37,6 @@ Cập nhật: **2026-12-28**. Một kịch bản, đi hết luồng của nền 
 
 ## Sau khi test
 
-Dự án `QA` để lại: GitLab group `qa` (2 repo), container `jarvis-qa-dev`, image `qa-app:<sha>`, một sandbox cho mỗi
+Dự án `QD` để lại: GitLab group `qd` (2 repo), container `jarvis-qd-dev`, image `qd-app:<sha>`, một sandbox cho mỗi
 agent trong `kata-poc` / `jarvis-ws`, dự án và ticket trong Postgres. Giữ hay gỡ là việc của người test; gỡ thì làm
-tay và chỉ xoá những gì mang tên `qa` / `QA`. Ổ máy đang ~95%.
+tay và chỉ xoá những gì mang tên `qd` / `QD`. Ổ máy đang ~95%.
