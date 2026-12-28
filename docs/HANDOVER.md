@@ -151,7 +151,7 @@ xong (Jira MCP đã tách ra :8011 nên agent vẫn dùng được Jira).
 
 ## 4. Đã làm
 
-### 2026-12-28: Chạy kịch bản test (QA, QB, QC), sửa REVIEWER / TESTER / DEV, Playwright mặc định (commit này)
+### 2026-12-28: Chạy kịch bản test (QA, QB, QC), sửa REVIEWER / TESTER / DEV, Playwright mặc định (commit 90efdbe)
 
 - **Chạy `docs/TEST_SCENARIO.md`** 3 lần (dự án QA, QB, QC, Platform build + Docker CD). QB chạy trọn 7 bước: setup
   10 s, BA → DEV → CI → REVIEWER ~6,5 phút, merge → dev → TESTER done ~5,5 phút. Lỗi tìm thấy và đã sửa:
