@@ -151,7 +151,7 @@ xong (Jira MCP đã tách ra :8011 nên agent vẫn dùng được Jira).
 
 ## 4. Đã làm
 
-### 2026-12-28: Bỏ cổng Tech Lead duyệt spec
+### 2026-12-28: Bỏ cổng Tech Lead duyệt spec (commit adb689d)
 
 - Cho luồng MVP gọn: BA viết spec, DEV code trên cùng nhánh, **một MR** cho cả hai; người merge MR (maintainer, thường
   là Tech Lead) đọc cả spec lẫn code, không còn bước "Approve spec" riêng. Trước đây cổng này chỉ hiển thị, không chặn
