@@ -1045,3 +1045,18 @@ def test_the_mock_jira_mcp_runs_apart_from_the_backend(client):
         _point_jira_mcps(conn)
         url = conn.execute("SELECT url FROM mcp_servers WHERE member_id = ? AND name = 'Jira MCP'", (dev,)).fetchone()[0]
     assert url == f"{settings.jira_mcp_url}/mcp/jira/{pid}"
+
+
+def test_no_spec_approval_gate(client):
+    """Spec and code merge together; the person who merges reads both. No Tech Lead approval of docs/spec."""
+    from app.services.agent_runner import spec_flow
+
+    pid = client.get("/api/projects").json()[0]["id"]
+    assert client.post(f"/api/projects/{pid}/code/mrs/1/spec-approve", json={"sender_member_id": "x"}).status_code in (404, 405)
+
+    class Ctx:
+        enabled_mcps: list = []
+        code = None
+
+    for role in ("BA", "DEV", "REVIEWER", "TESTER"):
+        assert "Tech Lead" not in spec_flow(role, "PAY-1-x", Ctx())

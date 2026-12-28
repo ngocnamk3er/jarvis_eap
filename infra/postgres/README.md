@@ -3,7 +3,7 @@
 One container, `jarvis-postgres` (`postgres:16-alpine`), on `127.0.0.1:5433` only, data in the volume
 `jarvis-pgdata`, `restart: unless-stopped`. It holds everything the platform knows that is not in GitLab, Jenkins or
 ArgoCD: projects and their tools (tokens included), members and agents, MCP servers, the mock Jira's tickets and
-comments, threads and chat, merge-request notes, environments and release approvals, spec approvals, and the agents'
+comments, threads and chat, merge-request notes, environments and release approvals, and the agents'
 LangGraph checkpoints.
 
 | Database | Used by |

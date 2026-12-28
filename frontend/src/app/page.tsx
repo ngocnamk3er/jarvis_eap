@@ -373,12 +373,11 @@ export default function PlatformPage() {
 
           {shown === "deploy" && <DeployView project={activeProject} member={activeMember} />}
 
-          {shown === "spec" && <SpecView project={activeProject} activeMember={activeMember} />}
+          {shown === "spec" && <SpecView project={activeProject} />}
 
           {shown === "code" && (
             <CodeView
               project={activeProject}
-              activeMember={activeMember}
               onOpenThread={openThread}
               onChanged={() => {
                 refreshThreads().catch(console.error);

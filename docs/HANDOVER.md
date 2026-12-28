@@ -143,14 +143,25 @@ used", có thêm bước **First build** (build ngay `main`, app mẫu lên dev 
 1. **Người merge MR "Add CI pipeline"** trong GitLab → `<key>-ci` build app mẫu, lên dev.
 2. **Jira Board** → tạo ticket → mở thread → `@dev ...`.
 3. DEV làm, mở MR → Jenkins test MR (`<key>-mr-ci`) → `@reviewer` review.
-4. MR có sửa `docs/spec` → **Tech Lead bấm "Approve spec"** (Code & Reviews).
-5. **Người merge** → CI deploy dev, xem ở **Deployments**.
-6. Lên test/staging/production: `@devops` release; production cần TECH_LEAD/PO Approve.
+4. **Người merge** (spec và code chung một MR, người merge đọc cả hai) → CI deploy dev, xem ở **Deployments**.
+5. Lên test/staging/production: `@devops` release; production cần TECH_LEAD/PO Approve.
 
 **Đừng sửa code backend khi agent đang chạy:** `--reload` khởi động lại backend, UI mất kết nối tới khi lượt agent
 xong (Jira MCP đã tách ra :8011 nên agent vẫn dùng được Jira).
 
 ## 4. Đã làm
+
+### 2026-12-28: Bỏ cổng Tech Lead duyệt spec
+
+- Cho luồng MVP gọn: BA viết spec, DEV code trên cùng nhánh, **một MR** cho cả hai; người merge MR (maintainer, thường
+  là Tech Lead) đọc cả spec lẫn code, không còn bước "Approve spec" riêng. Trước đây cổng này chỉ hiển thị, không chặn
+  được merge trong GitLab (không có CODEOWNERS).
+- Bỏ: `services/spec_review.py`, API `POST /code/mrs/<iid>/spec-approve`, các trường `spec_*` của MR, dòng "Spec: …"
+  trong `mr_get` của agent, câu về Tech Lead trong prompt spec, `SpecApproval.tsx` (ô duyệt ở Code & Reviews và
+  Specification, badge "spec: Tech Lead"), bảng `spec_approvals` khỏi schema. Bảng cũ trong Postgres **còn nguyên**
+  (1 dòng của TODO), không xoá.
+- TECH_LEAD vẫn còn: maintainer (merge), duyệt production, sửa môi trường.
+- Thử: 81 test pass (+1 test cổng đã bỏ), `tsc` sạch, Code & Reviews / Specification của TDL không lỗi.
 
 ### 2026-12-28: Chạy thử dự án Todolist (TDL) từ đầu, sửa 4 lỗi tìm thấy (commit 2a8c941)
 
@@ -158,7 +169,7 @@ xong (Jira MCP đã tách ra :8011 nên agent vẫn dùng được Jira).
   (`http://localhost:{node_port}`, cổng 30120-30139), 4 agent BA/DEV/REVIEWER/TESTER. Setup xong ~10 s, build #1
   10 s, `jarvis-tdl-dev` chạy ở :30120. Prompt: `@ba` viết spec → tự chuyển DEV → DEV viết app (REST + giao diện, 25
   test) trên `TDL-1-spec`, MR !1; build #3 fail (test dùng `requests`, CI chỉ cài pytest) → `@dev` đọc log CI, sửa,
-  build #4 pass → `@reviewer` approve. MR !1 **chờ Tech Lead duyệt spec + người merge** (chưa merge). Đã build nhánh
+  build #4 pass → `@reviewer` approve. MR !1 **chờ người merge** (chưa merge). Đã build nhánh
   thành container riêng và bấm thử giao diện: thêm / xong / xoá / lọc đều chạy, dữ liệu trong bộ nhớ.
   URL env đặt `localhost` nên TESTER trong sandbox không mở được app (form có nhắc; dự án sau dùng IP).
 - **Sửa** (commit 2a8c941):
@@ -479,7 +490,7 @@ Test backend: **38 passed** (`cd backend && .venv/bin/python -m pytest -q tests`
 | `backend/app/preview.py` | process phụ: preview proxy (:8102) |
 | `backend/app/services/preview.py` | vé/cookie preview, dò cổng |
 | `backend/app/services/code_host.py` | GitLab: MR, trạng thái, `propose_files` (đề xuất file qua MR) |
-| `backend/app/services/spec_review.py`, `spec_tools.py` | Tech Lead gate; Mermaid/draw.io lưu vào repo |
+| `backend/app/services/spec_tools.py` | Mermaid/draw.io lưu vào repo |
 | `backend/app/services/deploy.py` | gọi Jenkins (CI, release), trạng thái môi trường, luật release |
 | `backend/app/services/pipeline.py` | sinh Jenkinsfile + `base/` GitOps, tạo job/credential Jenkins |
 | `backend/app/services/setup_run.py`, `mr_ci.py` | các bước sau Create (Retry); tự chạy job test MR / CI không cần webhook |

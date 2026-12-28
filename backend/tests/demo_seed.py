@@ -234,7 +234,7 @@ DRAWIO_MCP_URL = "http://127.0.0.1:3001/mcp"
 
 
 def _add_tech_lead(conn: Conn) -> None:
-    """Demo project: a Tech Lead (a person, no agent) who approves every change to docs/spec before it is merged."""
+    """Demo project: a Tech Lead (a person, no agent) who merges and approves production releases."""
     if not conn.execute("SELECT 1 FROM projects WHERE id = 'proj_pay_core'").fetchone():
         return
     if not conn.execute("SELECT 1 FROM members WHERE id = 'mem_techlead'").fetchone():

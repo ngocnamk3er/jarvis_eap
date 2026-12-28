@@ -256,8 +256,8 @@ DEV_TEMPLATE: dict[str, Any] = {
         {"role": "TESTER", "title": "Tester", "default": True, "required": False},
         {"role": "DEVOPS", "title": "DevOps", "default": True, "required": False},
     ],
-    # People who are not agents. The Tech Lead approves spec changes and merges.
-    "people": [{"role": "TECH_LEAD", "title": "Tech Lead (approves spec changes, merges)", "maintainer": True}],
+    # People who are not agents. The Tech Lead merges (spec and code together) and approves production releases.
+    "people": [{"role": "TECH_LEAD", "title": "Tech Lead (merges, approves production)", "maintainer": True}],
 }
 
 PV_TEMPLATE: dict[str, Any] = {

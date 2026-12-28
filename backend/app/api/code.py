@@ -8,7 +8,6 @@ from fastapi import APIRouter, HTTPException
 from app.api.workspace import _load_project, _project, _sender, _servers, on_merged
 from app.db import get_conn
 from app.models import CodeConfigOut, CodeConfigUpdate, MergeDecision, MergeRequestOut
-from app.services import spec_review
 from app.services.code_host import BRANCH_RE, CodeHostError, MergeRequest, code_host_for, setup_workspaces
 
 router = APIRouter(prefix="/api/projects/{project_id}/code", tags=["code"])
@@ -21,8 +20,8 @@ def _host(project: dict[str, Any]):
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-async def _out(project: dict[str, Any], host: Any, mr: MergeRequest) -> dict[str, Any]:
-    return {**mr.to_dict(), **await spec_review.status(project["id"], host, mr)}
+def _out(mr: MergeRequest) -> dict[str, Any]:
+    return mr.to_dict()
 
 
 def _config_out(p: dict[str, Any]) -> dict[str, Any]:
@@ -107,7 +106,7 @@ async def list_mrs(project_id: str, state: str = "all"):
     try:
         for mr in await host.sync():  # gitlab: notice MRs a maintainer merged in GitLab since the last look
             await on_merged(project, mr, mr.merged_by or "a maintainer")
-        return [await _out(project, host, m) for m in await host.list_mrs(state)]
+        return [_out(m) for m in await host.list_mrs(state)]
     except CodeHostError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
@@ -117,38 +116,9 @@ async def get_mr(project_id: str, iid: int):
     project = _load_project(project_id)
     host = _host(project)
     try:
-        return await _out(project, host, await host.get_mr(iid))
+        return _out(await host.get_mr(iid))
     except CodeHostError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-
-
-@router.post("/mrs/{iid}/spec-approve", response_model=MergeRequestOut)
-async def approve_spec(project_id: str, iid: int, body: MergeDecision):
-    """The Tech Lead approves the docs/spec changes of an MR at its current head (a person, never an agent)."""
-    with get_conn() as conn:
-        project = _project(conn, project_id)
-        sender = _sender(conn, project_id, body.sender_member_id)
-    if sender["role"] != spec_review.TECH_LEAD:
-        raise HTTPException(status_code=403, detail=f"{sender['name']} is not a Tech Lead of this project")
-    host = _host(project)
-    try:
-        mr = await host.get_mr(iid)
-        st = await spec_review.status(project_id, host, mr)
-    except CodeHostError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    if mr.state != "opened":
-        raise HTTPException(status_code=409, detail=f"MR !{iid} is {mr.state}")
-    if not st["spec_files"]:
-        raise HTTPException(status_code=409, detail=f"MR !{iid} does not change docs/spec: nothing to approve")
-    if not mr.sha:
-        raise HTTPException(status_code=409, detail=f"MR !{iid} has no head commit yet")
-    spec_review.approve(project_id, mr, sender)
-    try:
-        await host.comment(iid, sender["name"], f"**Spec approved** (Tech Lead) at {mr.sha[:10]}: "
-                                                + ", ".join(st["spec_files"]))
-    except CodeHostError:
-        pass  # the approval is recorded either way
-    return await _out(project, host, await host.get_mr(iid))
 
 
 @router.get("/mrs/{iid}/diff")

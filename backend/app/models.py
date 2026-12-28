@@ -330,12 +330,6 @@ class MergeRequestOut(BaseModel):
     merged_by: str = ""
     notes: list[dict[str, Any]] = Field(default_factory=list)
     pipeline_log: str = ""
-    # docs/spec changes need a Tech Lead's approval of the current head before a maintainer can merge
-    spec_files: list[str] = Field(default_factory=list)
-    spec_reviewers: list[str] = Field(default_factory=list)
-    spec_approved_by: str = ""
-    spec_approved_sha: str = ""
-    spec_approval_current: bool = False
 
 
 class MergeDecision(BaseModel):

@@ -272,17 +272,6 @@ CREATE TABLE IF NOT EXISTS merge_requests (
     PRIMARY KEY (project_id, iid)
 );
 
--- A Tech Lead's approval of the docs/spec part of a merge request, for one head commit: a new push needs a new approval.
-CREATE TABLE IF NOT EXISTS spec_approvals (
-    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-    iid INTEGER NOT NULL,
-    sha TEXT NOT NULL,
-    member_id TEXT NOT NULL,
-    member_name TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    PRIMARY KEY (project_id, iid)
-);
-
 -- Deploy environments of a project, in pipeline order. Each one is an overlay in the GitOps repository
 -- (overlays/<name>, which the ArgoCD ApplicationSet turns into an app); this table holds how versions reach it.
 CREATE TABLE IF NOT EXISTS environments (

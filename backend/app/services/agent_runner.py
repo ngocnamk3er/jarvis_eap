@@ -16,7 +16,7 @@ from app.models import RoleType, ToolCallRecord
 from app.services.code_host import CodeHostError, RestGitLab
 from app.services.executor import run_command_on_server
 from app.services.jira_client import Issue, JiraError, MockJira, RestJira
-from app.services import spec_review, spec_tools
+from app.services import spec_tools
 from app.services import deploy as deploy_svc
 from app.services.deploy import describe_pipeline, qa_env, rollout_by
 from app.services.mcp_client import call_mcp_tool, call_mcp_tool_full, mcp_session_scope
@@ -320,9 +320,8 @@ def spec_flow(role: str, branch_hint: str, ctx: TurnContext) -> str:
         "Specification: docs/spec/ in the repository is the project's specification and the source of truth for "
         "behaviour (docs/spec/README.md is the index; rules have IDs such as R-REF-3). Read the parts the ticket "
         "touches before you work. When the ticket and the spec disagree, or two parts of the spec do, point it out "
-        "and ask a human to decide; do not settle it yourself. A merge request that changes docs/spec is merged "
-        "only after the Tech Lead (a person) approves it at its last commit; say so when you report it, and expect "
-        "a new push to need a new approval.\n"
+        "and ask a human to decide; do not settle it yourself. Spec and code are merged together by a person, "
+        "who reads both in the merge request.\n"
     )
     if role == "BA":
         text += (
@@ -654,9 +653,8 @@ async def _execute_code_tool(name: str, args: dict[str, Any], ctx: TurnContext) 
                     mr.pipeline = "running"
             notes = "\n".join(f"- [{n['kind']}] {n['author']}: {n['body'][:600]}" for n in mr.notes[-8:])
             log = f"\nCI log (end):\n{mr.pipeline_log[-1500:]}" if mr.pipeline_log else ""
-            spec = spec_review.agent_line(await spec_review.status(code.project["id"], code, mr))
             return True, f"MR !{iid}: CI {mr.pipeline}", (
-                f"{mr.line()}\nAuthor: {mr.author} · head {mr.sha[:10]}\n{spec + chr(10) if spec else ''}{mr.description}\n"
+                f"{mr.line()}\nAuthor: {mr.author} · head {mr.sha[:10]}\n{mr.description}\n"
                 f"Notes:\n{notes or '(none)'}{log}"
             )
         if name == "mr_diff":

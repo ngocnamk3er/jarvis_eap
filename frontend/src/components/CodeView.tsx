@@ -13,12 +13,10 @@ import {
   ShieldCheck,
   XCircle,
 } from "lucide-react";
-import { SpecApproval, SpecBadge } from "@/components/SpecApproval";
-import { api, type CodeConfig, type Member, type MergeRequest, type Project } from "@/lib/api";
+import { api, type CodeConfig, type MergeRequest, type Project } from "@/lib/api";
 
 interface Props {
   project: Project;
-  activeMember: Member;
   onOpenThread: (key: string) => void;
   onChanged: () => void; // a merge changes threads and Jira
 }
@@ -38,7 +36,7 @@ function ReviewBadge({ mr }: { mr: MergeRequest }) {
   return <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-[var(--surface-subtle)] text-[var(--text-muted)]">awaiting review</span>;
 }
 
-export function CodeView({ project, activeMember, onOpenThread, onChanged }: Props) {
+export function CodeView({ project, onOpenThread, onChanged }: Props) {
   const [cfg, setCfg] = useState<CodeConfig | null>(null);
   const [token, setToken] = useState("");
   const [showSettings, setShowSettings] = useState(false);
@@ -238,7 +236,6 @@ export function CodeView({ project, activeMember, onOpenThread, onChanged }: Pro
                   }`}>{mr.state}</span>
                   <span className={`inline-flex items-center gap-1 text-[10px] font-bold px-1.5 py-0.5 rounded ${p.cls}`}>{p.icon}{p.label}</span>
                   {mr.state === "opened" && <ReviewBadge mr={mr} />}
-                  {mr.state === "opened" && <SpecBadge mr={mr} />}
                   <span className="font-mono text-[10px] text-[var(--text-muted)] truncate">{mr.source_branch}</span>
                 </div>
               </button>
@@ -276,8 +273,6 @@ export function CodeView({ project, activeMember, onOpenThread, onChanged }: Pro
                   A maintainer merges this in GitLab; the platform notices the merge on refresh.
                 </div>
               )}
-              <SpecApproval projectId={project.id} mr={selected} activeMember={activeMember}
-                            onChanged={(mr) => { setSelected(mr); loadMrs().catch(() => undefined); }} />
               <div className="flex gap-1 border-b border-[var(--border)]">
                 {(["diff", "notes", "ci"] as const).map((t) => (
                   <button key={t} onClick={() => setTab(t)}

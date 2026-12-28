@@ -369,12 +369,6 @@ export interface MergeRequest {
   merged_by: string;
   notes: { author: string; body: string; kind: string; created_at: string }[];
   pipeline_log: string;
-  /** docs/spec files this MR changes; non-empty means the Tech Lead must approve the head before merge */
-  spec_files: string[];
-  spec_reviewers: string[];
-  spec_approved_by: string;
-  spec_approved_sha: string;
-  spec_approval_current: boolean;
 }
 
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
@@ -532,12 +526,6 @@ export const api = {
   listMrs: (projectId: string, state = "all") => req<MergeRequest[]>(`/api/projects/${projectId}/code/mrs?state=${state}`),
   getMr: (projectId: string, iid: number) => req<MergeRequest>(`/api/projects/${projectId}/code/mrs/${iid}`),
   getMrDiff: (projectId: string, iid: number) => req<{ diff: string }>(`/api/projects/${projectId}/code/mrs/${iid}/diff`),
-
-  approveSpec: (projectId: string, iid: number, senderMemberId: string) =>
-    req<MergeRequest>(`/api/projects/${projectId}/code/mrs/${iid}/spec-approve`, {
-      method: "POST",
-      body: JSON.stringify({ sender_member_id: senderMemberId }),
-    }),
 
   dismissHandoff: (projectId: string, threadKey: string, senderMemberId: string) =>
     req<ThreadTurnResult>(`/api/projects/${projectId}/threads/${threadKey}/handoff/dismiss`, {

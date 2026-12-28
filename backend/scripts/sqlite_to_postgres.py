@@ -23,7 +23,7 @@ from app.config import BACKEND_DIR, settings
 from app.db import _add_jira_mcps, _move_envs_to_table, _servers_to_sandboxes, close_pool, get_conn, init_db
 
 ORDER = ["projects", "members", "servers", "agent_configs", "mcp_servers", "project_tools", "tickets",
-         "mock_jira_comments", "threads", "thread_messages", "merge_requests", "mr_notes", "spec_approvals",
+         "mock_jira_comments", "threads", "thread_messages", "merge_requests", "mr_notes",
          "environments", "release_approvals"]
 
 

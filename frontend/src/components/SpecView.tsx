@@ -4,8 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Code2, ExternalLink, FileText, GitBranch, Loader2, Network, RefreshCw } from "lucide-react";
-import { api, type Member, type MergeRequest, type Project, type SpecTree } from "@/lib/api";
-import { SpecApproval } from "@/components/SpecApproval";
+import { api, type Project, type SpecTree } from "@/lib/api";
 
 /** Self-hosted draw.io (docker drawio-web, infra/drawio): the viewer script and the editor come from here, never from diagrams.net. */
 const DRAWIO_URL = process.env.NEXT_PUBLIC_DRAWIO_URL || "http://127.0.0.1:8095";
@@ -166,8 +165,7 @@ function DrawioFile({ projectId, path, specRef }: { projectId: string; path: str
 
 /* ---------- the view ---------- */
 
-export function SpecView({ project, activeMember }: { project: Project; activeMember: Member }) {
-  const [mr, setMr] = useState<MergeRequest | null>(null);
+export function SpecView({ project }: { project: Project }) {
   const [tree, setTree] = useState<SpecTree | null>(null);
   const [specRef, setSpecRef] = useState("");
   const [path, setPath] = useState("");
@@ -194,14 +192,6 @@ export function SpecView({ project, activeMember }: { project: Project; activeMe
   }, [project.id]);
 
   useEffect(() => { loadTree(specRef); }, [loadTree, specRef]);
-
-  // On an MR branch, show whether the Tech Lead has approved this spec change.
-  const mrIid = tree?.refs.find((r) => r.name === (specRef || tree?.ref))?.iid ?? null;
-  useEffect(() => {
-    setMr(null);
-    if (mrIid == null) return;
-    api.getMr(project.id, mrIid).then(setMr).catch(() => setMr(null));
-  }, [project.id, mrIid]);
 
   useEffect(() => {
     if (!path) { setContent(""); return; }
@@ -369,11 +359,6 @@ export function SpecView({ project, activeMember }: { project: Project; activeMe
             </button>
           )}
         </div>
-        {mr && (
-          <div className="shrink-0 border-b border-[var(--border)] bg-[var(--surface)] px-4 py-2">
-            <SpecApproval projectId={project.id} mr={mr} activeMember={activeMember} onChanged={setMr} />
-          </div>
-        )}
         <div ref={main} className="flex-1 overflow-y-auto">
           {error && <div className="m-4 rounded-lg border border-red-400/60 bg-red-500/5 p-3 text-xs text-red-500">{error}</div>}
           {loading && !content ? (
