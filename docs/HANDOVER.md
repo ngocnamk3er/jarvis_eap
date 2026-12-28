@@ -152,7 +152,7 @@ xong (Jira MCP đã tách ra :8011 nên agent vẫn dùng được Jira).
 
 ## 4. Đã làm
 
-### 2026-12-28: Platform build thay Jenkins, sandbox bỏ Kata
+### 2026-12-28: Platform build thay Jenkins, sandbox bỏ Kata (commit 89bac71)
 
 - **CI "Platform build"** (`backend/app/services/builder.py`), lựa chọn CI đầu tiên (mặc định) trên form; Jenkins vẫn
   là lựa chọn thứ hai. Mỗi build là một dòng bảng `builds` (số thứ tự theo dự án, log tối đa 60k ký tự, che token):
