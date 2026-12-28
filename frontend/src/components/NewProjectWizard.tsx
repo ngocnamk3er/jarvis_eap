@@ -485,7 +485,7 @@ export function NewProjectWizard({ onClose, onCreated, initialTemplate }: Props)
               </div>
               {template.fields.map((f) => fieldInput(f, fields[f.key], (v) => setFields((p) => ({ ...p, [f.key]: v }))))}
               <p className="md:col-span-2 text-[11px] text-[var(--text-muted)]">
-                Each agent gets its own sandbox (a Kata VM in the cluster), started as the project is created.
+                Each agent gets its own sandbox (a container in the cluster), started as the project is created.
               </p>
             </div>
           )}
@@ -546,11 +546,20 @@ export function NewProjectWizard({ onClose, onCreated, initialTemplate }: Props)
 
           {!created && cur === "pipeline" && template?.pipeline && (
             <div className="space-y-3">
-              <p className="text-[11px] text-[var(--text-muted)]">
-                Jarvis writes the Jenkinsfiles into the repository (through a merge request a maintainer merges) and makes
-                the Jenkins jobs that read them from <span className="font-mono">{values.vcs?.default_branch || "main"}</span>.
-                The platform starts the merge request test job itself: no GitLab webhook is needed.
-              </p>
+              {providers.ci === "builtin" ? (
+                <p className="text-[11px] text-[var(--text-muted)]">
+                  The platform builds the project itself, with Docker on its machine: it tests every merge request head
+                  in the test image and, after each merge, tests again, builds the image from the Dockerfile and
+                  deploys it. Nothing is added to the repository and no CI server is needed; builds and their logs
+                  show in Deployments.
+                </p>
+              ) : (
+                <p className="text-[11px] text-[var(--text-muted)]">
+                  Jarvis writes the Jenkinsfiles into the repository (through a merge request a maintainer merges) and makes
+                  the Jenkins jobs that read them from <span className="font-mono">{values.vcs?.default_branch || "main"}</span>.
+                  The platform starts the merge request test job itself: no GitLab webhook is needed.
+                </p>
+              )}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
                 {pipeFields.map((f) => fieldInput(f, pipeValues[f.key], (v) => setPipeValues((p) => ({ ...p, [f.key]: v }))))}
               </div>
@@ -563,7 +572,7 @@ export function NewProjectWizard({ onClose, onCreated, initialTemplate }: Props)
                     disabled={checking}
                     className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] px-2.5 py-1 text-[11px] font-semibold cursor-pointer hover:border-[var(--accent)] disabled:opacity-50"
                   >
-                    {checking ? <Loader2 className="w-3 h-3 animate-spin" /> : <PlugZap className="w-3 h-3" />} Check GitLab &amp; Jenkins
+                    {checking ? <Loader2 className="w-3 h-3 animate-spin" /> : <PlugZap className="w-3 h-3" />} Check connections
                   </button>
                 </div>
                 {!checks && <div className="text-[11px] text-[var(--text-muted)]">Tries the tokens from the Tools step before anything is made.</div>}
@@ -579,17 +588,19 @@ export function NewProjectWizard({ onClose, onCreated, initialTemplate }: Props)
               {preview && !preview.error && (
                 <>
                   <div className="rounded-xl border border-[var(--border)] p-3 space-y-1.5 text-[11px]">
-                    <div className="text-xs font-semibold">Jenkins jobs</div>
+                    <div className="text-xs font-semibold">{preview.ci === "builtin" ? "Platform builds" : "Jenkins jobs"}</div>
                     {preview.jobs.map((j) => (
                       <div key={j.name} className="flex flex-wrap gap-x-2">
                         <span className="font-mono font-semibold text-[var(--accent)]">{j.name}</span>
                         <span className="text-[var(--text-muted)]">{j.what}</span>
-                        <span className="font-mono text-[var(--text-muted)]">← {j.file}</span>
+                        {j.file && <span className="font-mono text-[var(--text-muted)]">← {j.file}</span>}
                       </div>
                     ))}
-                    <div className="text-[var(--text-muted)]">
-                      GitLab token stored in Jenkins as credential <span className="font-mono">{preview.credential}</span>.
-                    </div>
+                    {preview.credential && (
+                      <div className="text-[var(--text-muted)]">
+                        GitLab token stored in Jenkins as credential <span className="font-mono">{preview.credential}</span>.
+                      </div>
+                    )}
                   </div>
 
                   <div className="rounded-xl border border-[var(--border)] overflow-hidden">
@@ -606,6 +617,7 @@ export function NewProjectWizard({ onClose, onCreated, initialTemplate }: Props)
                           {f.path}
                         </button>
                       ))}
+                      {preview.ci !== "builtin" && (
                       <label className="ml-auto flex items-center gap-1.5 text-[11px] cursor-pointer">
                         <input
                           type="checkbox"
@@ -618,6 +630,7 @@ export function NewProjectWizard({ onClose, onCreated, initialTemplate }: Props)
                         />
                         Edit the Jenkinsfiles by hand
                       </label>
+                      )}
                     </div>
                     {(() => {
                       const f = preview.files.find((x) => x.path === fileTab) ?? preview.files[0];
@@ -742,7 +755,7 @@ export function NewProjectWizard({ onClose, onCreated, initialTemplate }: Props)
                     {body.fields.extra_scope && <> · also in scope: <span className="font-mono">{body.fields.extra_scope}</span></>}
                   </div>
                 )}
-                <div>Workspaces: a sandbox (Kata VM) per agent</div>
+                <div>Workspaces: a sandbox per agent</div>
               </div>
               <div className="rounded-xl border border-[var(--border)] p-3 space-y-1">
                 <div className="font-semibold flex items-center gap-1.5">

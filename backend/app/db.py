@@ -301,6 +301,25 @@ CREATE TABLE IF NOT EXISTS environments (
     PRIMARY KEY (project_id, name)
 );
 
+-- Builds of the platform's own CI (services/builder.py): mr (test a merge request head), ci (test, build, deploy a
+-- merge), release (one environment's version to another). number counts per project.
+CREATE TABLE IF NOT EXISTS builds (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    number INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    ref TEXT NOT NULL DEFAULT '',
+    sha TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL DEFAULT 'queued',    -- queued | running | success | failed
+    detail TEXT NOT NULL DEFAULT '',
+    log TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    started_at TEXT NOT NULL DEFAULT '',
+    finished_at TEXT NOT NULL DEFAULT '',
+    UNIQUE (project_id, number)
+);
+
 -- A person's approval to release one version to one protected environment; used once, expires.
 CREATE TABLE IF NOT EXISTS release_approvals (
     id TEXT PRIMARY KEY,
@@ -368,7 +387,7 @@ PLAYWRIGHT_BLOCKED_TOOLS = ["browser_run_code_unsafe", "browser_file_upload", "b
 
 def _servers_to_sandboxes(conn: Conn) -> None:
     """Agents run only in sandboxes (2026-12-25). A member's workspace that was a folder on this machine (local), an
-    ssh host or a docker container becomes that member's Kata sandbox, under the same server id so agents and chat
+    ssh host or a docker container becomes that member's sandbox, under the same server id so agents and chat
     history keep pointing at it; the sandbox is made on first use and clones the project from GitLab. Rows without an
     owner (the old shared environments) stay retired. Projects whose code is not in GitLab are left alone."""
     from app.services.sandbox import sandbox_name
@@ -379,7 +398,7 @@ def _servers_to_sandboxes(conn: Conn) -> None:
     ).fetchall():
         conn.execute(
             "UPDATE servers SET exec_mode = 'sandbox', host = ?, port = 0, username = 'sandbox', ssh_key_path = '', "
-            "docker_container = '', work_dir = '/workspace/repo', runtime_stack = 'Kata sandbox', "
+            "docker_container = '', work_dir = '/workspace/repo', runtime_stack = 'Sandbox', "
             "status = 'configured' WHERE id = ?", (sandbox_name({"id": sid}), sid))
 
 
@@ -458,4 +477,6 @@ def init_db() -> None:
     with get_conn() as conn:
         conn.execute(SCHEMA_SQL)
         _point_jira_mcps(conn)
+        # sandboxes run on the default runtime since 2026-12-28, no longer in Kata VMs
+        conn.execute("UPDATE servers SET runtime_stack = 'Sandbox' WHERE runtime_stack = 'Kata sandbox'")
 

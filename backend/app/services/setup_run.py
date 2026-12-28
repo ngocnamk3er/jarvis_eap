@@ -28,9 +28,10 @@ STEPS = [
     ("tools", "MCP tools: list their functions"),
     ("jenkins", "Jenkins: credential and jobs"),
     ("pipeline_mr", "GitLab: merge request with the Jenkinsfiles"),
-    ("sandboxes", "Sandboxes: one Kata VM per agent"),
+    ("build", "First build of the default branch (the platform's own CI)"),
+    ("sandboxes", "Sandboxes: one per agent"),
 ]
-RETRYABLE = {"argocd", "tools", "jenkins", "pipeline_mr", "sandboxes"}
+RETRYABLE = {"argocd", "tools", "jenkins", "pipeline_mr", "build", "sandboxes"}
 
 _runs: dict[str, dict[str, Any]] = {}
 _tasks: set[asyncio.Task] = set()
@@ -164,6 +165,22 @@ async def _pipeline_mr(project_id: str) -> tuple[str, str]:
     return f"MR !{mr.iid} opened from {pipeline.PIPELINE_BRANCH}, waiting for a maintainer to merge it", mr.url
 
 
+async def _build(project_id: str) -> tuple[str, str]:
+    """With the platform's own CI there is no pipeline to merge first: build what the default branch holds now (the
+    starter app of a new repository), so the environments deployed by CI come up."""
+    from app.services import builder
+    from app.services.code_host import RestGitLab
+    from app.services.deploy import deploy_config
+
+    project = _project(project_id)
+    host = RestGitLab(project)
+    sha = await host.branch_sha(host.default_branch)
+    if not sha:
+        return f"nothing to build yet: {host.default_branch} has no commit (the first merge starts CI)", ""
+    b = builder.start_ci(project, deploy_config(project) or {}, sha)
+    return f"build #{b['number']} of {sha[:7]} started (Deployments shows it)", ""
+
+
 async def _sandboxes(project_id: str) -> tuple[str, str]:
     from app.services import code_host
 
@@ -174,7 +191,8 @@ async def _sandboxes(project_id: str) -> tuple[str, str]:
     return "; ".join(report) or "no sandboxes", ""
 
 
-RUNNERS = {"argocd": _argocd, "tools": _tools, "jenkins": _jenkins, "pipeline_mr": _pipeline_mr, "sandboxes": _sandboxes}
+RUNNERS = {"argocd": _argocd, "tools": _tools, "jenkins": _jenkins, "pipeline_mr": _pipeline_mr, "build": _build,
+           "sandboxes": _sandboxes}
 
 
 async def run_step(project_id: str, step_id: str) -> None:
@@ -196,11 +214,12 @@ def _background(coro: Any) -> None:
 def start(project_id: str, gitops_detail: str, repos_detail: str = "") -> dict[str, Any]:
     """Called right after the project is written: the first steps are done, the rest start now."""
     project = _project(project_id)
-    has_pipeline = bool(_cfg(project).get("pipeline"))
+    own_ci = _cfg(project).get("ci") == "builtin"
+    has_pipeline = bool(_cfg(project).get("pipeline")) and not own_ci
     has_argocd = bool(gitops_detail and _cfg(project).get("argocd_url"))
     on_docker = _cfg(project).get("cd") == "docker"
     applies = {"argocd": has_argocd and bool(argocd_auth(project_id)), "tools": True, "jenkins": has_pipeline,
-               "pipeline_mr": has_pipeline, "sandboxes": settings.start_workspaces_on_create}
+               "pipeline_mr": has_pipeline, "build": own_ci, "sandboxes": settings.start_workspaces_on_create}
     _runs[project_id] = {"state": "running", "started_at": now_iso(), "todo": [], "steps": [
         {"id": sid, "label": label, "state": "pending", "detail": "", "link": ""} for sid, label in STEPS]}
     _set(project_id, "repos", "done" if repos_detail else "skipped", repos_detail or "existing repositories")
@@ -210,6 +229,9 @@ def start(project_id: str, gitops_detail: str, repos_detail: str = "") -> dict[s
         if not on:
             _set(project_id, sid, "skipped", {
                 "sandboxes": "sandboxes start on first use",
+                "jenkins": "not used: the platform builds itself" if own_ci else "not part of this project",
+                "pipeline_mr": "not used: no Jenkinsfiles to merge" if own_ci else "not part of this project",
+                "build": "not part of this project",
                 "argocd": "no ArgoCD API token: make the repository and ApplicationSet by hand "
                           "(infra/deploy/README.md)" if has_argocd else (
                               "not used: Docker runs the environments; the platform starts each one's container "
@@ -217,7 +239,7 @@ def start(project_id: str, gitops_detail: str, repos_detail: str = "") -> dict[s
             }.get(sid, "not part of this project"))
 
     async def pipeline_steps() -> None:
-        for sid in ("argocd", "tools", "jenkins", "pipeline_mr"):
+        for sid in ("argocd", "tools", "jenkins", "pipeline_mr", "build"):
             if applies[sid]:
                 await run_step(project_id, sid)
 

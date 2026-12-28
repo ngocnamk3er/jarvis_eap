@@ -1,12 +1,19 @@
-# Workspace sandboxes (agent-sandbox on Kata)
+# Workspace sandboxes (agent-sandbox)
 
 A server row with `exec_mode = "sandbox"` is not a machine we connect to: it is a
-[agent-sandbox](https://github.com/kubernetes-sigs/agent-sandbox) `Sandbox` in our own cluster,
-running as a **Kata Containers microVM** (its own kernel, KVM-isolated). The backend creates it on
-first use, and the agent's `bash` tool runs inside it.
+[agent-sandbox](https://github.com/kubernetes-sigs/agent-sandbox) `Sandbox` in our own cluster: one pod per agent,
+run by the cluster's **default runtime (runc)**. The backend creates it on first use, and the agent's `bash` tool
+runs inside it.
+
+Until 2026-12-28 each sandbox was a **Kata Containers microVM**. Kata is no longer used: runc needs no KVM, no
+`/dev/shm` fix after each restart and no ~300 MB per VM. The price: a sandbox shares the kernel of the node, and the
+node (`minikube` with the docker driver) is a container on this machine, so it is this machine's kernel. The pod is
+locked down for that (`backend/app/services/sandbox.py`): uid 1000, `runAsNonRoot`, all capabilities dropped, no
+privilege escalation, seccomp `RuntimeDefault`, no Kubernetes API token. A sandbox made on Kata is moved off it the
+next time the platform starts it (its volume stays). For a shared server, put a VM boundary back (Kata or gVisor).
 
 ```
-backend ──kubectl──▶ Sandbox ws-<server id>  (ns jarvis-ws, runtimeClass kata-qemu-runtime-rs)
+backend ──kubectl──▶ Sandbox ws-<server id>  (ns jarvis-ws, default runtime, locked-down pod)
    │                     ▲  PVC "workspace" 5Gi at /workspace, HOME=/workspace/.home
    └──HTTP + token──▶ sandbox-router (NodePort 30880) ──▶ POST :8888/execute
 sandbox ──git over HTTP, the project's token──▶ GitLab (localhost becomes 192.168.67.1, sandbox_host_address)
@@ -20,7 +27,7 @@ sandbox ──git over HTTP, the project's token──▶ GitLab (localhost beco
   clone. Creating a project from a template sets up its sandboxes at once, three at a time.
 - `main` is protected in GitLab (Developers cannot push or merge): merges stay human-only.
 - The agent's prompt says each turn whether the workspace holds the clone (origin, branch), checked then.
-- Deleting the server row **suspends** the VM and keeps the Sandbox and its volume. Removing them is a
+- Deleting the server row **suspends** the pod and keeps the Sandbox and its volume. Removing them is a
   manual `kubectl -n jarvis-ws delete sandbox ws-…` once the member's files are no longer wanted.
 
 ## Preview: open a web server running in a sandbox
@@ -53,7 +60,7 @@ browser ─▶ app.preview (127.0.0.1:8102) ──token + X-Sandbox-Pod-IP──
 
 ## Install (the `kata-poc` minikube profile on this machine)
 
-Needs KVM on the host (`/dev/kvm`), containerd as the node runtime, and no sudo except the sysctl step.
+The profile keeps its old name. No sudo except the sysctl step.
 
 ```bash
 # 0. host, once (sudo): kube-proxy dies with "too many open files" otherwise
@@ -62,11 +69,8 @@ echo -e 'fs.inotify.max_user_instances=1024\nfs.inotify.max_user_watches=524288'
 
 # 1. cluster
 minikube start -p kata-poc --driver=docker --container-runtime=containerd --memory=4096 --cpus=4 --keep-context
-# virtio-fs needs shared memory; the node's /dev/shm is 64M. NOT persistent: redo after every node restart.
-minikube -p kata-poc ssh -- sudo mount -o remount,size=3G /dev/shm
 
-# 2. Kata 4.5.0 (chart from the GitHub release kata-deploy-4.5.0.tgz) -> RuntimeClass kata-qemu-runtime-rs
-helm --kube-context kata-poc install kata-deploy kata-deploy-4.5.0.tgz -n kube-system -f kata-values.yaml --wait
+# 2. (no longer needed) Kata 4.5.0, still installed on this machine's cluster; kata-values.yaml is its chart values
 
 # 3. agent-sandbox v1.0.15 (sandbox.yaml + extensions.yaml from the release)
 kubectl --context kata-poc apply -f sandbox.yaml -f extensions.yaml
@@ -79,9 +83,10 @@ kubectl --context kata-poc -n agent-sandbox-system create secret generic sandbox
 kubectl --context kata-poc apply -f router.yaml -f workspaces.yaml
 
 # 5. let sandboxes reach the dev/staging/production services on the pay-mvp cluster (TESTER/DEVOPS curl them).
-#    The two minikube networks are isolated by docker; this gives the kata-poc node a second NIC (192.168.77.3).
-#    It survives node restarts; undo with `docker network disconnect pay-mvp kata-poc`.
-docker network connect pay-mvp kata-poc
+#    The two minikube networks are isolated by docker; this gives the kata-poc node a second NIC (192.168.77.3,
+#    given explicitly: without --ip it may take 192.168.77.2, the pay-mvp node's own address, while pay-mvp is
+#    stopped). Undo with `docker network disconnect pay-mvp kata-poc`.
+docker network connect --ip 192.168.77.3 pay-mvp kata-poc
 
 # 6. workspace image (python-runtime-sandbox + git, make, pytest…), built inside the node
 minikube -p kata-poc image build -t jarvis-ws:0.3 -f Dockerfile.workspace .
@@ -90,22 +95,24 @@ minikube -p kata-poc image build -t jarvis-ws:0.3 -f Dockerfile.workspace .
 `.env` holds `SANDBOX_ROUTER_TOKEN=…` (mode 600) for the router's Secret; put the same line in `backend/.env`, where the
 backend reads it.
 Settings (`backend/app/config.py`, env prefix as for the others): `sandbox_kube_context`, `sandbox_namespace`,
-`sandbox_router_url` (`http://192.168.67.2:30880`), `sandbox_image`, `sandbox_runtime_class`,
+`sandbox_router_url` (`http://192.168.67.2:30880`), `sandbox_image`,
 `sandbox_cpu`/`sandbox_memory`/`sandbox_disk`, `sandbox_host_address` (`192.168.67.1`: this machine as the
 sandboxes reach it, used for a code host at localhost).
 
 ## Run (after every reboot)
 
 ```bash
+# minikube sees two addresses and refuses to start while the node is on the pay-mvp network: off, start, on again
+docker network disconnect pay-mvp kata-poc 2>/dev/null || true
 minikube start -p kata-poc --keep-context
-minikube -p kata-poc ssh -- sudo mount -o remount,size=3G /dev/shm
+docker network connect --ip 192.168.77.3 pay-mvp kata-poc
 # preview proxy (its own port = its own origins)
 cd backend && .venv/bin/uvicorn app.preview:app --host 127.0.0.1 --port 8102
 ```
 
 Then **Code → Set up workspaces** (or any command on the server) creates/starts the sandboxes.
 
-## Measured on this machine (2026-12-21)
+## Measured on this machine (2026-12-21, when sandboxes were Kata VMs)
 
 | | Kata | runc |
 |---|---|---|
@@ -120,5 +127,5 @@ Then **Code → Set up workspaces** (or any command on the server) creates/start
 - No egress policy: sandboxes can reach anything the node can (incl. the pay-mvp services and NodePorts).
 - Changing the image: build a new tag, set `sandbox_image`, then for each existing sandbox patch
   `/spec/podTemplate/spec/containers/0/image` and suspend + resume it (`operatingMode`); the volume is kept.
-- `kubectl port-forward` to a Kata pod does not work; traffic goes through the router (pod IP / Service).
-- The node has 4 GB: about 4–5 sandboxes at a time.
+- Traffic to a sandbox goes through the router (pod IP / Service), as it had to with Kata.
+- The node has 4 GB; without the VM overhead each sandbox uses what its processes use (limit 1.5 GB each).

@@ -10,9 +10,9 @@ and sandboxes itself when the project is created.
 |---|---|---|---|
 | [postgres](postgres/README.md) | The platform's database and the agents' checkpoints (`jarvis-postgres`) | `127.0.0.1:5433` | yes |
 | [gitlab](gitlab/README.md) | GitLab CE 17.5.2: code and GitOps repositories | `localhost:8929` (SSH 2224) | yes |
-| [jenkins](jenkins/README.md) | Jenkins + MCP Server plugin: MR CI, CI, release jobs | `localhost:8080` | yes |
+| [jenkins](jenkins/README.md) | Jenkins + MCP Server plugin: MR CI, CI, release jobs. Only for projects that pick Jenkins as CI (the default, Platform build, needs none) | `localhost:8080` | yes |
 | [deploy](deploy/README.md) | minikube `pay-mvp` with ArgoCD, and the image registry `pay-registry` | ArgoCD `https://192.168.77.2:30443`, registry push `127.0.0.1:5001` | registry yes; cluster `minikube start` |
-| [sandbox](sandbox/README.md) | minikube `kata-poc`: Kata microVM per agent, sandbox router, workspace image, Preview | router `192.168.67.2:30880` | no: `minikube start` + remount `/dev/shm` |
+| [sandbox](sandbox/README.md) | minikube `kata-poc`: a locked-down sandbox pod per agent, sandbox router, workspace image, Preview | router `192.168.67.2:30880` | no: `minikube start` + remount `/dev/shm` |
 | [mermaid](mermaid/README.md) | Mermaid MCP (BA, DEV check their diagrams) | `127.0.0.1:1122/mcp` | yes |
 | [drawio](drawio/README.md) | draw.io MCP (BA, DEV make `.drawio`) and the viewer of the Specification page | MCP `127.0.0.1:3001/mcp`, viewer `127.0.0.1:8095` | yes |
 | [penpot](penpot/README.md) | Penpot + its MCP (BA draws wireframes), and the bridge tab | UI `localhost:9001`, MCP `127.0.0.1:4401/mcp` | Penpot yes; bridge no (`node bridge.mjs`) |
@@ -32,8 +32,8 @@ In this order (each README has the commands):
    the user `jarvis-agent` and its API token.
 3. **deploy**: minikube `pay-mvp`, `pay-registry` on it at `192.168.77.250`, ArgoCD, the ArgoCD account `jarvis` and
    its token in `deploy/.env`.
-4. **sandbox**: minikube `kata-poc` with Kata, agent-sandbox, the router (token in `sandbox/.env` and
-   `backend/.env`), the workspace image; connect `kata-poc` to the `pay-mvp` network.
+4. **sandbox**: minikube `kata-poc` (no Kata since 2026-12-28), agent-sandbox, the router (token in `sandbox/.env` and
+   `backend/.env`), the workspace image; connect `kata-poc` to the `pay-mvp` network (`--ip 192.168.77.3`).
 5. **mermaid**, **drawio**, and **penpot** if the projects use it.
 6. The platform: `backend/.env` (model key, `DATABASE_URL`, `SANDBOX_ROUTER_TOKEN`), backend, Jira MCP, frontend:
    `README.md` at the top and `docs/HANDOVER.md`, section 3, which also has the order after every reboot.

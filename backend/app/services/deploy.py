@@ -1,11 +1,12 @@
-"""Deployments: Jenkins builds and releases, ArgoCD (or with Docker the platform, services/docker_cd.py) deploys
-(GitOps). The platform starts CI after a merge, reads
+"""Deployments: Jenkins (or the platform's own CI, services/builder.py) builds and releases, ArgoCD (or with Docker
+the platform, services/docker_cd.py) deploys (GitOps). The platform starts CI after a merge, reads
 status, and starts a release when the DEVOPS agent asks for one and the environment's rules allow it.
 
 A project's deploy config (projects.deploy_json):
   {"jenkins_url": ..., "ci_job": ..., "promote_job": ..., "argocd_url": ..., "gitops_repo": ...,
    "namespace_prefix": ..., "env_url_template": ..., "node_ports": [lo, hi], "cd": "argocd" | "docker"}
   (with Docker: no argocd_url and namespace_prefix; bind_address instead; "cd" is missing on projects made before)
+  (with the platform's own CI: "ci": "builtin" and no jenkins_url, ci_job, promote_job)
 Its environments are rows of the environments table (services/environments.py); deploy_config adds them as "envs".
 Jenkins credentials are not stored here: the platform uses the project's Jenkins MCP credentials.
 """
@@ -18,7 +19,7 @@ from typing import Any
 import httpx
 
 from app.db import get_conn
-from app.services import docker_cd, environments
+from app.services import builder, docker_cd, environments
 from app.services.pipeline import rollout_by
 
 
@@ -27,7 +28,7 @@ def deploy_config(project: dict[str, Any]) -> dict[str, Any] | None:
         cfg = json.loads(project.get("deploy_json") or "")
     except (TypeError, json.JSONDecodeError):
         return None
-    if not (isinstance(cfg, dict) and cfg.get("jenkins_url")):
+    if not (isinstance(cfg, dict) and (cfg.get("jenkins_url") or builder.is_builtin(cfg))):
         return None
     return {**cfg, "project_id": project["id"], "envs": environments.list_envs(project["id"])}
 
@@ -84,6 +85,9 @@ async def trigger_ci(project: dict[str, Any], sha: str) -> tuple[bool, str]:
     cfg = deploy_config(project)
     if not cfg:
         return False, "no deploy pipeline configured"
+    if builder.is_builtin(cfg):
+        b = builder.start_ci(project, cfg, sha)
+        return True, f"platform build #{b['number']}"
     auth = jenkins_auth(project["id"])
     if not auth:
         return False, "no Jenkins credentials (set them on a Jenkins MCP in Agent Studio)"
@@ -137,13 +141,20 @@ async def status(project: dict[str, Any]) -> dict[str, Any]:
     cfg = deploy_config(project)
     if not cfg:
         return {"configured": False}
-    auth = jenkins_auth(project["id"])
+    own = builder.is_builtin(cfg)
+    auth = "" if own else jenkins_auth(project["id"])
+
+    async def nothing() -> list[dict[str, Any]]:
+        return []
+
     async with httpx.AsyncClient(timeout=4) as client:
         health, ci, rel = await asyncio.gather(
             asyncio.gather(*(_health(client, e, health_path(cfg)) for e in cfg["envs"])),
-            _builds(client, cfg, cfg["ci_job"], auth),
-            _builds(client, cfg, cfg["promote_job"], auth),
+            nothing() if own else _builds(client, cfg, cfg["ci_job"], auth),
+            nothing() if own or not cfg.get("promote_job") else _builds(client, cfg, cfg["promote_job"], auth),
         )
+    if own:
+        ci = [_own_build(b) for b in builder.list_builds(project["id"])]
     tags = await asyncio.to_thread(lambda: {e["name"]: environments.read_tag(cfg, e["name"]) for e in cfg["envs"]})
     envs = []
     for e, h in zip(cfg["envs"], health):
@@ -152,11 +163,27 @@ async def status(project: dict[str, Any]) -> dict[str, Any]:
                      "runtime": docker_cd.env_state(project["id"], e["name"]) if docker_cd.is_docker(cfg) else None,
                      "ready_version": source if source and source != tags.get(e["name"]) else "",
                      "approval": environments.active_approval(project["id"], e["name"]) if e["protected"] else None})
-    return {"configured": True, "jenkins_url": cfg["jenkins_url"], "argocd_url": cfg.get("argocd_url", ""),
-            "cd": cfg.get("cd") or ("argocd" if cfg.get("argocd_url") else ""),
-            "ci_job": cfg["ci_job"], "promote_job": cfg["promote_job"], "envs": envs,
+    return {"configured": True, "jenkins_url": cfg.get("jenkins_url", ""), "argocd_url": cfg.get("argocd_url", ""),
+            "cd": cfg.get("cd") or ("argocd" if cfg.get("argocd_url") else ""), "ci": "builtin" if own else "jenkins",
+            "ci_job": cfg.get("ci_job", ""), "promote_job": cfg.get("promote_job", ""), "envs": envs,
             "manager_roles": sorted(environments.MANAGER_ROLES),
             "builds": sorted([*ci, *rel], key=lambda b: b.get("timestamp") or 0, reverse=True)[:8]}
+
+
+_STATE = {"success": "SUCCESS", "failed": "FAILURE", "running": "RUNNING", "queued": "RUNNING"}
+
+
+def _own_build(b: dict[str, Any]) -> dict[str, Any]:
+    """A platform build in the shape of a Jenkins one (the Deployments page lists both alike)."""
+    from datetime import datetime
+
+    def ms(t: str) -> int | None:
+        return int(datetime.fromisoformat(t).timestamp() * 1000) if t else None
+
+    start, end = ms(b["started_at"] or b["created_at"]), ms(b["finished_at"])
+    return {"job": b["kind"], "number": b["number"], "name": f"#{b['number']} {b['title']}",
+            "result": _STATE.get(b["state"], b["state"].upper()), "timestamp": start,
+            "duration_ms": (end - start) if start and end else None, "url": "", "detail": b["detail"]}
 
 
 def releasable(cfg: dict[str, Any] | None) -> list[str]:
@@ -196,6 +223,16 @@ async def release(cfg: dict[str, Any] | None, env_name: str, role: str, already:
             return False, f"Release to {env_name} needs a new approval", (
                 f"{approval['member_name']} approved {approval['version']}, but {env['promote_from']} now has {tag}. "
                 f"A {who} must approve {tag}. Tell the human and stop.")
+    by = f" (approved by {approval['member_name']})" if approval else ""
+    if builder.is_builtin(cfg):
+        b = await builder.release(cfg["project_id"], cfg, env["promote_from"], env_name, tag, by)
+        if b["state"] != "success":
+            return False, "Release failed", f"Platform build #{b['number']} failed: {b['detail']}"
+        if approval:
+            environments.use_approval(approval["id"])
+        return True, f"Release {tag}: {env['promote_from']} → {env_name}{by}", (
+            f"Platform build #{b['number']}: {b['detail']}. {rollout_by(cfg)} rolls it out within a minute. Wait "
+            f"until {env['url']}{health_path(cfg)} shows version {tag}, smoke-test it, report and stop.")
     auth = jenkins_auth(cfg["project_id"])
     if not auth:
         return False, "Release failed", "No Jenkins credentials (set them on a Jenkins MCP in Agent Studio)."
@@ -210,7 +247,6 @@ async def release(cfg: dict[str, Any] | None, env_name: str, role: str, already:
         return False, "Release failed", f"Jenkins answered HTTP {resp.status_code}"
     if approval:
         environments.use_approval(approval["id"])
-    by = f" (approved by {approval['member_name']})" if approval else ""
     return True, f"Release {tag}: {env['promote_from']} → {env_name}{by}", (
         f"Jenkins job {cfg['promote_job']} started: {tag} from {env['promote_from']} to {env_name}{by}. It changes "
         f"overlays/{env_name} in Git and {rollout_by(cfg)} rolls it out. Check the build with jenkins__getBuild "

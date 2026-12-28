@@ -1,4 +1,4 @@
-"""Commands and files in a member's workspace. Agents only ever run in their own Kata sandbox (services/sandbox.py)."""
+"""Commands and files in a member's workspace. Agents only ever run in their own sandbox (services/sandbox.py)."""
 from __future__ import annotations
 
 import shlex
@@ -15,7 +15,7 @@ MUTATING_TOKENS = (
     "git push", "git reset", "sudo ", ">", ">>", "tee ", "sed -i", "kill ",
 )
 
-NOT_A_SANDBOX = ("'{name}' is not a sandbox ({mode}): agents run only in their own Kata sandbox. "
+NOT_A_SANDBOX = ("'{name}' is not a sandbox ({mode}): agents run only in their own sandbox. "
                  "Give the member a sandbox on the Servers page.")
 
 

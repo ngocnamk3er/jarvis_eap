@@ -79,6 +79,7 @@ export interface ProjectTemplate {
 export interface PipelinePreview {
   files: { path: string; repo: string; content: string; if_missing?: boolean }[];
   jobs: { name: string; what: string; file: string }[];
+  ci?: "builtin" | "jenkins"; // builtin: the platform's own CI (no Jenkinsfiles, no jobs)
   credential?: string;
   branch?: string;
   error: string | null;
@@ -248,6 +249,17 @@ export interface DeployBuild {
   timestamp: number | null;
   duration_ms: number | null;
   url: string;
+  detail?: string; // the platform's own CI: what happened
+}
+
+export interface PlatformBuild {
+  id: string;
+  number: number;
+  kind: "mr" | "ci" | "release";
+  title: string;
+  state: string;
+  detail: string;
+  log: string;
 }
 
 export interface DeployStatus {
@@ -255,6 +267,7 @@ export interface DeployStatus {
   jenkins_url?: string;
   argocd_url?: string;
   cd?: "argocd" | "docker" | "";
+  ci?: "builtin" | "jenkins";
   ci_job?: string;
   promote_job?: string;
   manager_roles?: RoleType[];
@@ -395,6 +408,8 @@ export const api = {
   setupStatus: (projectId: string) => req<SetupStatus>(`/api/projects/${projectId}/setup`),
   retrySetupStep: (projectId: string, step: string) =>
     req<SetupStatus>(`/api/projects/${projectId}/setup/${step}/retry`, { method: "POST" }),
+  getBuild: (projectId: string, number: number) =>
+    req<PlatformBuild>(`/api/projects/${projectId}/deploy/builds/${number}`),
   previewPipeline: (body: ProjectFromTemplate) =>
     req<PipelinePreview>("/api/projects/pipeline-preview", { method: "POST", body: JSON.stringify(body) }),
   checkTools: (body: ProjectFromTemplate) =>

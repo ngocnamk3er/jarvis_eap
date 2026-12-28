@@ -4,7 +4,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 RoleType = Literal["PO", "PM", "BA", "DEV", "REVIEWER", "TESTER", "DEVOPS", "PENTEST", "TECH_LEAD"]  # TECH_LEAD: a person, no agent
-# Agents run only in their own Kata sandbox. Rows made before that may still say project_env / ssh / docker / local:
+# Agents run only in their own sandbox. Rows made before that may still say project_env / ssh / docker / local:
 # they are listed but run nothing.
 ServerScope = str
 EnvTier = str
@@ -57,12 +57,12 @@ class MemberOut(BaseModel):
 
 
 class ServerCreate(BaseModel):
-    """A member's sandbox: a Kata VM in the cluster that clones with the project's GitLab token."""
+    """A member's sandbox: a pod in the cluster that clones with the project's GitLab token."""
     project_id: str
     name: str
     owner_member_id: str
     work_dir: str = "/workspace/repo"
-    runtime_stack: str = "Kata sandbox"
+    runtime_stack: str = "Sandbox"
     read_only: bool = False
 
 

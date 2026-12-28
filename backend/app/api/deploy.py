@@ -66,6 +66,18 @@ async def deploy_status(project_id: str) -> dict[str, Any]:
     return await deploy.status(_load_project(project_id))
 
 
+@router.get("/builds/{number}")
+async def build_detail(project_id: str, number: int) -> dict[str, Any]:
+    """One build of the platform's own CI, with its log."""
+    from app.services import builder
+
+    _load_project(project_id)
+    b = builder.get_build(project_id, number)
+    if not b:
+        raise HTTPException(404, f"No build #{number}")
+    return b
+
+
 @router.post("/environments")
 async def add_environment(project_id: str, body: EnvBody) -> dict[str, Any]:
     project = _load_project(project_id)

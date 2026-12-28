@@ -47,7 +47,7 @@ def seed_demo(conn: Conn) -> None:
     # One sandbox per member (agents run nowhere else)
     servers = [
         (sid, proj_id, name, "personal", "personal", owner, "sandbox", f"ws-{sid.replace('_', '-')}", 0, "sandbox",
-         "", "", "/workspace/repo", "Kata sandbox", 0, "configured")
+         "", "", "/workspace/repo", "Sandbox", 0, "configured")
         for sid, name, owner in (("srv_u_nam", "ws-nam-dev", "mem_dev"), ("srv_u_minh", "ws-minh-qa", "mem_tester"),
                                  ("srv_u_linh", "ws-linh-ba", "mem_ba"), ("srv_u_huy", "ws-huy-ops", "mem_devops"))
     ]

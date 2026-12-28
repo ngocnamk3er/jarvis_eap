@@ -31,16 +31,17 @@ def _f(key: str, label: str, kind: str = "text", *, required: bool = True, defau
     return out
 
 
-# The pipeline a Dev project is made with (services/pipeline.py writes it): Jenkinsfiles in the code repository,
-# Jenkins jobs that read them from there, and (with CD) the base of the GitOps repository.
+# The pipeline a Dev project is made with: how its code is tested and built, and (with CD) the base of the GitOps
+# repository. With the platform's own CI (services/builder.py) that is all; with Jenkins (services/pipeline.py) it
+# also becomes Jenkinsfiles in the code repository and Jenkins jobs that read them from there.
 PIPELINE = {
-    "requires": {"ci": "jenkins"},
+    "requires": {},  # every CI tool has one
     "fields": [
         _f("jenkins_gitlab_url", "GitLab URL seen from Jenkins", "url", required=False,
            placeholder="same as the GitLab URL",
            help="Where Jenkins reaches GitLab, if not at the same address (e.g. http://gitlab:8929 when both run in "
-                "Docker)"),
-        _f("mr_job", "Merge request test job", default="{key}-mr-ci"),
+                "Docker)", skip_when={"ci": "builtin"}),
+        _f("mr_job", "Merge request test job", default="{key}-mr-ci", skip_when={"ci": "builtin"}),
         _f("test_image", "Test image", default="python:3.13-slim",
            help="The Docker image the tests run in, with the repository as the working directory"),
         _f("test_command", "Test command", default="pip install -q --user pytest && python -m pytest -q -p no:cacheprovider"),
@@ -125,6 +126,12 @@ DEV_TEMPLATE: dict[str, Any] = {
             "label": "CI",
             "required": True,
             "providers": [
+                {"id": "builtin", "label": "Platform build (no CI server)", "type": "builtin",
+                 "help": "The platform tests every merge request head (its result shows on the merge request as "
+                         "status jarvis-ci) and, after each merge, tests, builds the image and deploys it, with Docker "
+                         "on the machine it runs on. No Jenkins, no jobs, no Jenkinsfiles; builds and their logs are "
+                         "in Deployments, and agents read a merge request's log with mr_get.",
+                 "fields": []},
                 {"id": "jenkins", "label": "Jenkins", "type": "mcp",
                  "help": "Jenkins checks every merge request commit (its status shows on the MR) and builds every "
                          "merge to the default branch. Agents read Jenkins through its MCP plugin (read-only tools).",
@@ -144,8 +151,7 @@ DEV_TEMPLATE: dict[str, Any] = {
             "label": "CD",
             "required": False,
             "providers": [
-                {"id": "argocd", "label": "ArgoCD (GitOps; releases through a Jenkins job)", "type": "builtin",
-                 "requires": {"ci": "jenkins"},
+                {"id": "argocd", "label": "ArgoCD (GitOps)", "type": "builtin",
                  "help": "Each environment is an overlay in the GitOps repository; the project's ApplicationSet "
                          "turns each overlay into an ArgoCD app. With an API token the platform registers the "
                          "repository and creates the ApplicationSet itself.",
@@ -162,7 +168,7 @@ DEV_TEMPLATE: dict[str, Any] = {
                      _f("gitops_repo", "GitOps repository", placeholder="http://localhost:8929/root/{key}-deploy.git",
                         help="On the same GitLab as the code (read and written with its token), or a path on "
                              "this machine", skip_when={"vcs": "gitlab_new"}),
-                     _f("promote_job", "Jenkins release job", default="{key}-promote"),
+                     _f("promote_job", "Jenkins release job", default="{key}-promote", skip_when={"ci": "builtin"}),
                      _f("namespace_prefix", "Namespace prefix", default="{key}-"),
                      _f("env_url_template", "Environment URL", placeholder="http://<node-ip>:{node_port}",
                         help="{node_port} is replaced by the environment's NodePort"),
@@ -172,20 +178,20 @@ DEV_TEMPLATE: dict[str, Any] = {
                  "environments": DEFAULT_ENVIRONMENTS,
                  "env_help": "Each one gets its own overlay in the GitOps repository and its own namespace."},
                 {"id": "docker", "label": "Docker on this machine (the platform runs the containers)",
-                 "type": "builtin", "requires": {"ci": "jenkins"},
+                 "type": "builtin",
                  "help": "No cluster and no ArgoCD. The GitOps repository still holds each environment and its "
-                         "version (overlays/<env>; Jenkins changes the versions, as with ArgoCD), and the platform "
+                         "version (overlays/<env>; CI changes the versions, as with ArgoCD), and the platform "
                          "makes the Docker containers on the machine it runs on match it: one container per "
-                         "environment, on its own port. Jenkins must build on the same Docker (its socket mounted, as "
-                         "in infra/jenkins): the images are not pushed anywhere.",
+                         "environment, on its own port. The images are built on the same Docker (the platform's own "
+                         "CI does; Jenkins needs its socket mounted, as in infra/jenkins) and not pushed anywhere.",
                  "fields": [
                      _f("gitops_repo", "GitOps repository", placeholder="http://localhost:8929/root/{key}-deploy.git",
                         help="On the same GitLab as the code (read and written with its token), or a path on "
                              "this machine", skip_when={"vcs": "gitlab_new"}),
-                     _f("promote_job", "Jenkins release job", default="{key}-promote"),
+                     _f("promote_job", "Jenkins release job", default="{key}-promote", skip_when={"ci": "builtin"}),
                      _f("env_url_template", "Environment URL", placeholder="http://<this machine's IP>:{node_port}",
                         help="{node_port} is replaced by the environment's port on this machine. Use an address the "
-                             "agents' sandboxes reach too (e.g. http://192.168.67.1:{node_port} with the Kata sandboxes "
+                             "agents' sandboxes reach too (e.g. http://192.168.67.1:{node_port} with the sandboxes "
                              "on minikube), not localhost"),
                      _f("node_ports", "Port range on this machine", default="30100-30199",
                         help="Each environment takes the next free port; keep each project's range apart"),

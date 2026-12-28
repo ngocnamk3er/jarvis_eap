@@ -123,7 +123,7 @@ export function ServersView({ projectId, ownerId, servers, onRefresh, onOpenTerm
           <div className="flex justify-between">
             <span className="text-[var(--text-muted)] font-sans">Mode</span>
             <span className="font-bold text-[var(--accent)]">
-              {srv.exec_mode === "sandbox" ? "SANDBOX (KATA)" : `${srv.exec_mode.toUpperCase()} (retired)`}
+              {srv.exec_mode === "sandbox" ? "SANDBOX" : `${srv.exec_mode.toUpperCase()} (retired)`}
             </span>
           </div>
           <div className="flex justify-between">
@@ -221,7 +221,7 @@ export function ServersView({ projectId, ownerId, servers, onRefresh, onOpenTerm
             <Server className="w-5 h-5 text-[var(--accent)]" /> Sandboxes
           </h2>
           <p className="text-xs text-[var(--text-muted)]">
-            Every agent works only in its own Kata microVM in the cluster. It clones the project from GitLab and keeps
+            Every agent works only in its own sandbox (a locked-down container) in the cluster. It clones the project from GitLab and keeps
             its files on a 5 GiB volume. Releases go through Jenkins and ArgoCD, never through a server here.
           </p>
         </div>

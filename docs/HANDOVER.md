@@ -14,13 +14,18 @@ Cập nhật: **2026-12-28**. Đọc mục 1–3 là đủ để làm tiếp; c�
   tạo repo GitLab (kèm app mẫu), job Jenkins, MR pipeline, ApplicationSet ArgoCD trên cluster minikube `pay-mvp` (tên
   cluster cũ, dùng chung). Môi trường là dữ liệu, thêm/bớt trên UI. Từ 2026-12-28 CD có lựa chọn thứ hai:
   **Docker trên máy này** (không cần cluster/ArgoCD/registry, platform tự chạy container; mục 4).
-- **Workspace của từng agent** là **microVM Kata** trên cluster minikube `kata-poc` (agent-sandbox), tạo ngay khi
+- **Workspace của từng agent** là **pod sandbox** (runc, đã siết quyền; bỏ Kata 2026-12-28) trên cluster minikube
+  `kata-poc` (agent-sandbox), tạo ngay khi
   tạo dự án (mỗi agent một VM), clone code từ GitLab, xem web app trong VM bằng **Preview**.
 - **Code:** `~/workspace/jarvis-all/jarvis-platform-mvp`, git, remote `origin` =
   `git@github.com:ngocnamk3er/jarvis_eap.git` (private). Không có trong git: mọi `.env`, `backend/data/`, video demo.
 - Mở **http://localhost:3000** → chọn vai trò ở thanh trên cùng (không có đăng nhập).
 
 ### Luồng hiện tại
+
+Từ 2026-12-28 CI mặc định là **Platform build**: platform tự test MR (status `jarvis-ci`), sau merge tự test → build
+image → sửa overlay, release tự sửa overlay; không Jenkins, không job, không Jenkinsfile, không MR pipeline, build đầu
+tiên chạy ngay khi tạo dự án. Mô tả dưới đây là luồng **Jenkins** (vẫn chọn được, dự án TODO dùng nó).
 
 1. **Tạo dự án** (form "+ New project"): Template → Project → Tools → **Pipeline** → Agents → Review → Create. Form
    chuyển sang màn tiến độ: (nếu chọn "GitLab: create new repositories") group + 2 repo + app mẫu + token Developer,
@@ -68,9 +73,8 @@ cd ~/workspace/jarvis-all/jarvis-platform-mvp
 minikube start -p pay-mvp --keep-context
 docker network disconnect pay-mvp kata-poc 2>/dev/null || true       # BẮT BUỘC trước khi start, xem dưới
 minikube start -p kata-poc --keep-context
-minikube -p kata-poc ssh -- sudo mount -o remount,size=3G /dev/shm   # BẮT BUỘC, mất sau mỗi lần restart node
 docker inspect kata-poc --format '{{json .NetworkSettings.Networks}}' | grep -q pay-mvp \
-  || docker network connect pay-mvp kata-poc                         # để sandbox gọi được dev/staging/prod
+  || docker network connect --ip 192.168.77.3 pay-mvp kata-poc       # để sandbox gọi được dev/staging/prod (ArgoCD)
 
 # 2. các process (mỗi lệnh một terminal, hoặc chạy nền)
 (cd backend && .venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload --reload-dir app)
@@ -90,7 +94,7 @@ curl -s localhost:8011/health                                   # Jira MCP giả
 kubectl --context kata-poc -n jarvis-ws get sandbox            # sandbox tạo khi agent dùng lần đầu
 kubectl --context pay-mvp -n argocd get applications           # <key>-<env> Synced (khi đã có dự án)
 curl -s -X POST localhost:8000/api/servers/<server id>/exec -H 'content-type: application/json' \
-  -d '{"command":"uname -r; git log -1 --oneline"}'            # kernel 6.18.x = trong VM Kata
+  -d '{"command":"id; git log -1 --oneline"}'                  # uid=1000(jarvis)
 ```
 
 Start `kata-poc` khi node còn gắn mạng `pay-mvp` thì minikube thấy 2 IP, báo "container addresses should have 2
@@ -123,15 +127,16 @@ Form "+ New project", template **Development project**:
 |---|---|
 | Project | Tên, key (vd `TODO`) |
 | Version control | **GitLab: create new repositories** — URL `http://localhost:8929`, group cha (trống = group gốc tên `<key>` viết thường), setup token |
-| CI | Jenkins `http://localhost:8080`, user `jarvis-agent`, API token |
+| CI | **Platform build** (mặc định, không điền gì; cần Docker trên máy chạy backend). Hoặc Jenkins `http://localhost:8080`, user `jarvis-agent`, API token |
 | CD | **ArgoCD**: `https://192.168.77.2:30443`, token trong `infra/deploy/.env`, GitLab seen from ArgoCD `http://192.168.77.1:8929`, Environment URL `http://192.168.77.2:{node_port}`. **Hoặc Docker on this machine**: Environment URL `http://192.168.67.1:{node_port}` (sandbox vào được), port range riêng cho từng dự án, publish `0.0.0.0`; không cần cluster `pay-mvp` |
-| Pipeline | GitLab seen from Jenkins `http://gitlab:8929` → bấm **Check** (GitLab, ArgoCD, Jenkins phải xanh) |
-| Agents | Chỉ bật agent cần dùng: node `kata-poc` 4 GB, mỗi agent một VM ~0,5 GB → 2–4 agent |
+| Pipeline | Test image/command, Dockerfile, cổng app, health path. Jenkins thì thêm GitLab seen from Jenkins `http://gitlab:8929`. Bấm **Check connections** (GitLab, Docker/ArgoCD/Jenkins phải xanh) |
+| Agents | Chỉ bật agent cần dùng: node `kata-poc` 4 GB, mỗi sandbox giới hạn 1,5 GB (không còn ~0,3 GB phí VM) |
 
 Bấm **Create** → màn tiến độ 8 bước (repo + app mẫu → project → GitOps → ArgoCD → MCP → Jenkins → MR pipeline →
 sandbox); bước lỗi có Retry. Không có token ArgoCD thì bước ArgoCD bị bỏ qua, tạo Secret + ApplicationSet tay theo
 `infra/deploy/README.md`. Chọn Docker thì bước ArgoCD ghi "not used"; container của mỗi môi trường lên sau build CI
-đầu tiên (Deployments → dòng "Docker: …" trên thẻ môi trường).
+đầu tiên (Deployments → dòng "Docker: …" trên thẻ môi trường). Platform build: bước Jenkins và MR pipeline ghi "not
+used", có thêm bước **First build** (build ngay `main`, app mẫu lên dev mà không cần ai merge gì).
 
 **Sau khi tạo:**
 
@@ -146,6 +151,30 @@ sandbox); bước lỗi có Retry. Không có token ArgoCD thì bước ArgoCD b
 xong (Jira MCP đã tách ra :8011 nên agent vẫn dùng được Jira).
 
 ## 4. Đã làm
+
+### 2026-12-28: Platform build thay Jenkins, sandbox bỏ Kata
+
+- **CI "Platform build"** (`backend/app/services/builder.py`), lựa chọn CI đầu tiên (mặc định) trên form; Jenkins vẫn
+  là lựa chọn thứ hai. Mỗi build là một dòng bảng `builds` (số thứ tự theo dự án, log tối đa 60k ký tự, che token):
+  - **mr**: clone đúng commit, `docker run <test image> sh -c <test command>` (user của backend, mạng mặc định của
+    Docker), gắn status `jarvis-ci` lên commit (running → success/failed). Watcher 30 s và `mr_create` khởi động nó.
+    `mr_get` của agent lấy cuối log từ bảng này.
+  - **ci** (sau merge, và bước "First build" khi tạo dự án): test → `docker build -t <key>-app:<sha7>` (ArgoCD thì
+    thêm tag registry + push) → `environments.set_versions` sửa 2 dòng version trong overlay các env "deployed by CI".
+  - **release**: deploy.release kiểm luật như cũ rồi sửa overlay env đích sang version của env nguồn.
+  - ci/release một cái một lúc mỗi dự án; tối đa `BUILD_PARALLEL` (2) build cùng lúc; restart thì build dở thành
+    failed. Deployments: danh sách build, bấm để xem log (`GET /api/projects/<id>/deploy/builds/<n>`); agent DEVOPS
+    thấy build + cuối log build lỗi trong `deploy_status`.
+- **Sandbox bỏ Kata**: pod chạy runc, siết quyền (uid 1000, `runAsNonRoot`, drop ALL capabilities, không leo quyền,
+  seccomp `RuntimeDefault`, không token API). Sandbox cũ trên Kata: lần bật sau platform bỏ `runtimeClassName` khỏi
+  template, tạm dừng rồi bật lại (giữ volume). Bỏ setting `sandbox_runtime_class`.
+- Thử: 78 test pass (+4 Platform build, sửa test manifest sandbox) + 1 test chạy thật (`JARVIS_REAL_DOCKER=1`): app mẫu
+  test trong `python:3.13-slim`, build image, overlay dev đổi, `docker_cd` chạy container, `/health` đúng version; đã
+  dọn. Sandbox runc thử thật trên `kata-poc` (sandbox mới + sandbox tạo kiểu Kata được chuyển sang), đã xoá 2 sandbox thử.
+  Hai sandbox của TODO đang `Unknown` (pod Kata cũ), sẽ chuyển sang runc khi bật lại. **Chưa** chạy trọn một dự án
+  Platform build với GitLab thật (cần setup token).
+- Gặp khi start `kata-poc`: node bị gắn mạng `pay-mvp` với IP `192.168.77.2` (trùng node `pay-mvp`), minikube không
+  lên. Đã gỡ, start, gắn lại với `--ip 192.168.77.3`.
 
 ### 2026-12-28: Docker là lựa chọn CD thứ hai (commit 4a1130f)
 
@@ -385,12 +414,16 @@ Test backend: **38 passed** (`cd backend && .venv/bin/python -m pytest -q tests`
 - GitLab (8929, 2224, 5050) và Jenkins (8080, 50000) nghe trên **mọi interface**, không chỉ loopback. GitLab cần
   vì ArgoCD/sandbox gọi qua `192.168.77.1` / `192.168.67.1`; Jenkins thì không. Máy ra mạng chung thì chặn bằng
   firewall hoặc bind vào các địa chỉ đó.
-- `/dev/shm` của node kata-poc chỉ 64 MB → qemu lỗi "kvm run failed Bad address". Phải remount sau mỗi lần restart.
+- Sandbox chạy runc từ 2026-12-28: **dùng chung kernel của máy này** (node minikube là một container). Pod đã siết
+  (uid 1000, không capability, không leo quyền, seccomp, không token API). Đưa lên server dùng chung thì cần lại một
+  lớp VM (Kata hoặc gVisor). Sandbox cũ tạo trên Kata tự chuyển sang runc khi platform bật nó lần sau.
+- Mạng `pay-mvp` gắn vào node `kata-poc` phải có `--ip 192.168.77.3`: không ghi thì Docker có thể cấp
+  `192.168.77.2` (IP của node `pay-mvp` khi nó đang tắt), lần sau `pay-mvp` không lên được (gặp 2026-12-28).
 - inotify của host phải ≥ 1024 instances (đã đặt vĩnh viễn ở `/etc/sysctl.d/99-inotify.conf`), nếu không kube-proxy chết.
-- `kubectl port-forward` không vào được pod Kata; mọi lưu lượng đi qua sandbox-router (NodePort 30880, cần token).
+- Mọi lưu lượng vào sandbox đi qua sandbox-router (NodePort 30880, cần token).
 - Router: không nhận HEAD/OPTIONS, giải nén gzip mà vẫn để header `Content-Encoding`, bỏ header `Authorization` của
   app. Preview proxy đã xử lý hai cái đầu; cái thứ ba là giới hạn (cookie thì vẫn qua).
-- Node kata-poc có 4 GB, mỗi VM ~0,5 GB: một dự án Dev có ~7 sandbox, đừng bật hết cùng lúc. Chưa có tự tạm dừng VM khi
+- Node kata-poc có 4 GB: một dự án Dev có ~7 sandbox, đừng bật hết cùng lúc. Chưa có tự tạm dừng sandbox khi
   rảnh, chưa có chặn egress.
 - Backend chạy `--reload`: sửa `backend/app/db.py` là nó khởi động lại và chạy `init_db` ngay trên DB thật. Sửa
   file backend **khi agent đang chạy**: uvicorn đóng cổng 8000 ngay nhưng đợi lượt agent xong mới lên lại (có thể
@@ -406,6 +439,9 @@ Test backend: **38 passed** (`cd backend && .venv/bin/python -m pytest -q tests`
   chạy trong cluster.
 - Dải cổng chỉ tránh cổng trùng **trong cùng dự án**: hai dự án cùng `30100-30199` (ArgoCD hay Docker) sẽ đụng cổng;
   Docker báo "port is already allocated" trên thẻ môi trường. Mỗi dự án một dải riêng.
+- Platform build chạy trên **máy của backend**: test của dự án chạy trong container với mạng Docker mặc định (ra
+  internet được, không vào `--network host`), user là user chạy backend. Backend tắt giữa chừng thì build thành failed,
+  merge trong lúc backend tắt được watcher bắt lại khi lên.
 - CD Docker không dọn image cũ: mỗi build để lại một `<key>-app:<sha>` trên máy (ổ đang ~95%). Dọn tay:
   `docker image ls <key>-app`.
 
@@ -429,10 +465,11 @@ Test backend: **38 passed** (`cd backend && .venv/bin/python -m pytest -q tests`
 | `backend/app/services/repo_setup.py`, `starter.py` | tạo group + repo + token Developer trên GitLab, app mẫu |
 | `backend/app/services/environments.py` | bảng môi trường, ghi overlay GitOps, duyệt release |
 | `backend/app/services/docker_cd.py` | CD Docker: cho container trên máy khớp overlay GitOps (thay ArgoCD) |
+| `backend/app/services/builder.py` | CI "Platform build": test MR, build + deploy sau merge, release (thay Jenkins) |
 | `backend/app/db.py` | schema, pool Postgres, `get_conn()` |
 | `infra/postgres/` | compose của Postgres; `backend/scripts/sqlite_to_postgres.py` chép DB SQLite cũ sang |
 | `frontend/src/components/` | các màn hình (ServersView, CodeView, SpecView, WorkspaceView…) |
-| `infra/sandbox/` | Kata, router, namespace, image workspace — **README có toàn bộ bước cài** |
+| `infra/sandbox/` | agent-sandbox, router, namespace, image workspace — **README có toàn bộ bước cài** |
 | `infra/deploy/` | dựng cluster deploy + registry + ArgoCD (chung, không gắn dự án nào) |
 | `infra/penpot/`, `infra/mermaid/`, `infra/drawio/` | Penpot + bridge, Mermaid MCP, draw.io MCP + viewer |
 | `infra/README.md`, `infra/postgres/README.md` | tổng quan infra: từng thư mục, thứ tự dựng máy mới, các `.env`, dữ liệu nào backup có/không; Postgres: DB giữ gì, dump/restore |

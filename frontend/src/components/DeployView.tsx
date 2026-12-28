@@ -29,14 +29,13 @@ function envStyle(e: DeployEnv): string {
   return "border-amber-400/60 bg-amber-500/5";
 }
 
-function how(e: DeployEnv, docker: boolean): string {
+function how(e: DeployEnv, docker: boolean, own: boolean): string {
+  const ci = own ? "the platform tests and builds the image" : `Jenkins CI tests, builds${docker ? "" : " and pushes"} the image`;
   if (e.auto_deploy)
-    return docker
-      ? "Automatic: every merge to main → Jenkins CI tests and builds the image → the platform runs it in Docker."
-      : "Automatic: every merge to main → Jenkins CI tests, builds and pushes the image → ArgoCD deploys it.";
+    return `Automatic: every merge to main → ${ci} → ${docker ? "the platform runs it in Docker" : "ArgoCD deploys it"}.`;
   return e.protected
     ? `${e.approver_roles.join(" or ")} approves the version here, then @devops releases ${e.promote_from} → ${e.name}.`
-    : `A human asks @devops → Jenkins release job (${e.promote_from} → ${e.name}) → ${docker ? "Docker" : "ArgoCD"}.`;
+    : `A human asks @devops → ${own ? "the platform" : "Jenkins release job"} (${e.promote_from} → ${e.name}) → ${docker ? "Docker" : "ArgoCD"}.`;
 }
 
 const RUNTIME_STYLE: Record<string, string> = {
@@ -46,29 +45,46 @@ const RUNTIME_STYLE: Record<string, string> = {
   error: "text-red-500",
 };
 
-function BuildRow({ b }: { b: DeployBuild }) {
+function BuildRow({ b, projectId }: { b: DeployBuild; projectId: string }) {
+  const [log, setLog] = useState<string | null>(null);
   const icon =
     b.result === "SUCCESS" ? <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500" />
     : b.result === "RUNNING" ? <Loader2 className="w-3.5 h-3.5 text-sky-500 animate-spin" />
     : b.result ? <XCircle className="w-3.5 h-3.5 text-red-500" />
     : <CircleDashed className="w-3.5 h-3.5 text-[var(--text-muted)]" />;
   const when = b.timestamp ? new Date(b.timestamp).toLocaleTimeString() : "";
-  return (
-    <a href={b.url} target="_blank" rel="noreferrer"
-       className="flex items-center gap-2.5 px-3 py-2 text-xs hover:bg-[var(--surface-subtle)]">
+  const row = (
+    <>
       {icon}
       <span className="font-mono text-[11px] text-[var(--text-muted)] w-44 truncate">{b.job}</span>
-      <span className="font-semibold flex-1 truncate">{b.name}</span>
+      <span className="font-semibold flex-1 truncate" title={b.detail}>{b.name}{b.detail ? ` · ${b.detail}` : ""}</span>
       <span className={b.result === "SUCCESS" ? "text-emerald-600 dark:text-emerald-400 font-bold" : b.result === "RUNNING" ? "text-sky-600 font-bold" : "text-red-500 font-bold"}>
         {b.result || "QUEUED"}
       </span>
       <span className="text-[var(--text-muted)] w-20 text-right">{when}</span>
-    </a>
+    </>
+  );
+  const cls = "flex items-center gap-2.5 px-3 py-2 text-xs hover:bg-[var(--surface-subtle)]";
+  if (b.url)
+    return <a href={b.url} target="_blank" rel="noreferrer" className={cls}>{row}</a>;
+  // the platform's own CI: its log opens here
+  return (
+    <div>
+      <button className={`${cls} w-full text-left cursor-pointer`} data-build={b.number}
+              onClick={async () => setLog(log === null ? (await api.getBuild(projectId, b.number)).log || "(no log)" : null)}>
+        {row}
+      </button>
+      {log !== null && (
+        <pre className="mx-3 mb-2 max-h-80 overflow-auto rounded-lg bg-[var(--bg)] p-2 font-mono text-[10px] leading-relaxed whitespace-pre-wrap" data-build-log>
+          {log}
+        </pre>
+      )}
+    </div>
   );
 }
 
-function EnvCard({ e, member, busy, docker, onApprove, onRevoke }: {
-  e: DeployEnv; member: Member; busy: boolean; docker: boolean; onApprove: () => void; onRevoke: () => void;
+function EnvCard({ e, member, busy, docker, own, onApprove, onRevoke }: {
+  e: DeployEnv; member: Member; busy: boolean; docker: boolean; own: boolean; onApprove: () => void; onRevoke: () => void;
 }) {
   const approver = e.approver_roles.includes(member.role);
   const rolling = e.target_version && e.version && e.target_version !== e.version;
@@ -129,7 +145,7 @@ function EnvCard({ e, member, busy, docker, onApprove, onRevoke }: {
           )
         ) : null
       )}
-      <p className="text-[11px] text-[var(--text-muted)] leading-snug pt-1">{how(e, docker)}</p>
+      <p className="text-[11px] text-[var(--text-muted)] leading-snug pt-1">{how(e, docker, own)}</p>
     </div>
   );
 }
@@ -339,6 +355,7 @@ export function DeployView({ project, member }: { project: Project; member: Memb
 
   const envs = status?.envs ?? [];
   const docker = status?.cd === "docker";
+  const own = status?.ci === "builtin";
   const canManage = (status?.manager_roles ?? []).includes(member.role) || member.is_maintainer;
 
   return (
@@ -347,7 +364,7 @@ export function DeployView({ project, member }: { project: Project; member: Memb
         <div>
           <h1 className="text-xl font-bold flex items-center gap-2"><Rocket className="w-5 h-5" /> Deployments — {project.name}</h1>
           <p className="text-xs text-[var(--text-muted)] mt-1 max-w-3xl">
-            Jenkins tests and builds every merge and changes the version in the GitOps repository;{" "}
+            {own ? "The platform" : "Jenkins"} tests and builds every merge and changes the version in the GitOps repository;{" "}
             {docker ? "the platform makes each environment's Docker container on this machine" : "ArgoCD makes each environment"} match it. No agent deploys with a shell; an environment released from another moves only when a
             human asks @devops, and a protected one only with an approval for that exact version.
           </p>
@@ -380,7 +397,7 @@ export function DeployView({ project, member }: { project: Project; member: Memb
         {envs.map((e, i) => (
           <div key={e.name} className="flex items-stretch gap-2 flex-1">
             {i > 0 && <ArrowRight className="w-5 h-5 self-center text-[var(--text-muted)] shrink-0" />}
-            <EnvCard e={e} member={member} busy={busy} docker={docker}
+            <EnvCard e={e} member={member} busy={busy} docker={docker} own={own}
                      onApprove={() => act(async () => {
                        const a = await api.approveRelease(project.id, member.id, e.name);
                        return `Approved ${a.version} for ${e.name}. Ask @devops to release ${e.name}.`;
@@ -399,12 +416,12 @@ export function DeployView({ project, member }: { project: Project; member: Memb
       )}
 
       <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)]">
-        <div className="px-3 py-2 border-b border-[var(--border)] text-xs font-bold">Latest Jenkins builds</div>
+        <div className="px-3 py-2 border-b border-[var(--border)] text-xs font-bold">{own ? "Latest builds (the platform's own CI)" : "Latest Jenkins builds"}</div>
         {(status?.builds ?? []).length === 0 ? (
           <div className="px-3 py-3 text-xs text-[var(--text-muted)]">No builds yet.</div>
         ) : (
           <div className="divide-y divide-[var(--border)]">
-            {status!.builds.map((b) => <BuildRow key={`${b.job}-${b.number}`} b={b} />)}
+            {status!.builds.map((b) => <BuildRow key={`${b.job}-${b.number}`} b={b} projectId={project.id} />)}
           </div>
         )}
       </div>

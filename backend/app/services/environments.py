@@ -18,7 +18,7 @@ import tempfile
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from app.db import get_conn, new_id, now_iso
 
@@ -206,9 +206,25 @@ def overlay_yaml(cfg: dict[str, Any], env: dict[str, Any], tag: str) -> str:
     )
 
 
-def _commit_overlays(cfg: dict[str, Any], changes: dict[str, str | None], message: str, author: str,
+def set_versions(cfg: dict[str, Any], names: list[str], tag: str, message: str) -> str:
+    """Point overlays/<name> of each environment at version <tag> (the two version lines, as the Jenkinsfiles do) and
+    push. The platform's own CI and releases (services/builder.py). Raises EnvError for an environment with no
+    overlay."""
+    def to(name: str) -> Callable[[str | None], str]:
+        def change(text: str | None) -> str:
+            if text is None:
+                raise EnvError(f"no environment {name} (overlays/{name} is missing)")
+            text = re.sub(r'^( *newTag: ).*$', rf'\g<1>"{tag}"', text, flags=re.M)
+            return re.sub(r'^( *- APP_VERSION=).*$', rf'\g<1>{tag}', text, flags=re.M)
+        return change
+
+    return _commit_overlays(cfg, {n: to(n) for n in names}, message, "jarvis-ci")
+
+
+def _commit_overlays(cfg: dict[str, Any], changes: dict[str, Any], message: str, author: str,
                      if_missing: dict[str, str] | None = None) -> str:
     """Write (or with None, delete) overlays/<name>/kustomization.yaml and push; retried when Jenkins pushed first.
+    A change may also be a function of the file as it is on the tip (None when it is missing) giving the new text.
     if_missing: other files (by path) written only where the repository has none yet (a new project's base/)."""
     src, secret = _source(cfg)
     _snapshots.pop(cfg.get("gitops_repo") or "", None)
@@ -218,6 +234,9 @@ def _commit_overlays(cfg: dict[str, Any], changes: dict[str, str | None], messag
             _git("clone", "-q", src, str(work), secret=secret)
             for name, content in changes.items():
                 d = work / "overlays" / name
+                if callable(content):
+                    f = d / "kustomization.yaml"
+                    content = content(f.read_text() if f.is_file() else None)
                 if content is None:
                     if d.is_dir():
                         _git("rm", "-r", "-q", f"overlays/{name}", cwd=work)

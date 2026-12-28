@@ -1,5 +1,7 @@
-"""The pipeline a Dev project is made with: Jenkinsfiles in the code repository, Jenkins jobs that read them from there
-(pipeline from SCM, always from the default branch), and with CD the base of the GitOps repository.
+"""The pipeline a Dev project is made with: how it is tested and built (the context below) and with CD the base of the
+GitOps repository. With the platform's own CI (ci_kind "builtin", services/builder.py) that is all. With Jenkins it also
+becomes Jenkinsfiles in the code repository and Jenkins jobs that read them from there (pipeline from SCM, always from
+the default branch):
 
 Three jobs, named on the creation form:
 - <mr_job>: tests one commit of a merge request and posts the result on it as GitLab commit status "jenkins-ci".
@@ -41,14 +43,17 @@ def _groovy(s: str) -> str:
 
 def context(key: str, vcs: dict[str, str], ci: dict[str, str], cd: dict[str, str] | None,
             values: dict[str, str]) -> dict[str, Any]:
-    """Everything the files and jobs are made from (nothing secret). Raises PipelineError."""
+    """Everything the files and jobs are made from (nothing secret). Raises PipelineError. ci: the CI tool's values,
+    with "kind" (builtin | jenkins)."""
     base = vcs["base_url"].rstrip("/")
     seen = (values.get("jenkins_gitlab_url") or base).rstrip("/")
+    jenkins = (ci.get("kind") or "jenkins") == "jenkins"
     ctx: dict[str, Any] = {
-        "key": key.lower(), "gitlab_url": base, "jenkins_gitlab_url": seen,
+        "key": key.lower(), "gitlab_url": base, "jenkins_gitlab_url": seen, "ci_kind": "jenkins" if jenkins else "builtin",
         "app_path": vcs["project_path"].strip("/"), "branch": vcs.get("default_branch") or "main",
-        "credential_id": f"{key.lower()}-gitlab", "jenkins_url": ci["url"].rstrip("/"),
-        "mr_job": values.get("mr_job") or f"{key.lower()}-mr-ci", "ci_job": ci["ci_job"],
+        "credential_id": f"{key.lower()}-gitlab", "jenkins_url": ci["url"].rstrip("/") if jenkins else "",
+        "mr_job": (values.get("mr_job") or f"{key.lower()}-mr-ci") if jenkins else "",
+        "ci_job": ci["ci_job"] if jenkins else "",
         "promote_job": "", "test_image": values.get("test_image") or "python:3.13-slim",
         "test_command": values.get("test_command") or "true", "dockerfile": values.get("dockerfile") or "Dockerfile",
         "image": f"{key.lower()}-app", "app_name": key.lower(), "has_cd": bool(cd),
@@ -68,7 +73,7 @@ def context(key: str, vcs: dict[str, str], ci: dict[str, str], cd: dict[str, str
         port = values.get("app_port") or "8080"
         if not port.isdigit() or not 0 < int(port) < 65536:
             raise PipelineError("Port the app listens on: a number from 1 to 65535")
-        ctx.update(promote_job=cd["promote_job"], deploy_path=deploy_path, deploy_repo=deploy_repo,
+        ctx.update(promote_job=cd["promote_job"] if jenkins else "", deploy_path=deploy_path, deploy_repo=deploy_repo,
                    registry=(values.get("registry") or "").rstrip("/"),
                    registry_pull=(values.get("registry_pull") or "").rstrip("/"),
                    app_port=int(port), health_path="/" + (values.get("health_path") or "health").lstrip("/"))
@@ -76,6 +81,8 @@ def context(key: str, vcs: dict[str, str], ci: dict[str, str], cd: dict[str, str
             ctx.update(registry="", registry_pull="")
         elif not ctx["registry"] or not ctx["registry_pull"]:
             raise PipelineError("A deploying pipeline needs both image registry addresses")
+    if not jenkins:
+        return ctx
     for job in ("mr_job", "ci_job", "promote_job"):
         if ctx[job] and not NAME_RE.match(ctx[job]):
             raise PipelineError(f"'{ctx[job]}' is not a Jenkins job name (letters, digits, . _ -)")
@@ -293,6 +300,10 @@ pipeline {{
 """
 
 
+def is_builtin(ctx: dict[str, Any]) -> bool:
+    return ctx.get("ci_kind") == "builtin"
+
+
 def rollout_by(ctx_or_cfg: dict[str, Any]) -> str:
     """Who makes the environments match the GitOps repository: ArgoCD, or with Docker the platform."""
     kind = ctx_or_cfg.get("cd_kind") or ctx_or_cfg.get("cd") or "argocd"
@@ -300,7 +311,9 @@ def rollout_by(ctx_or_cfg: dict[str, Any]) -> str:
 
 
 def render(ctx: dict[str, Any]) -> dict[str, str]:
-    """The Jenkinsfiles for the code repository, by path."""
+    """The Jenkinsfiles for the code repository, by path (none with the platform's own CI)."""
+    if is_builtin(ctx):
+        return {}
     files = {JENKINSFILES["ci"]: _ci_file(ctx), JENKINSFILES["mr"]: _mr_file(ctx)}
     if ctx["has_cd"]:
         files[JENKINSFILES["promote"]] = _promote_file(ctx)
@@ -354,7 +367,16 @@ spec:
 
 
 def jobs(ctx: dict[str, Any]) -> list[dict[str, str]]:
-    """The Jenkins jobs: name, what it does, the Jenkinsfile it reads."""
+    """The Jenkins jobs: name, what it does, the Jenkinsfile it reads. With the platform's own CI: its builds."""
+    if is_builtin(ctx):
+        out = [{"name": "MR test", "what": f"tests every merge request head in {ctx['test_image']}; status "
+                                           "jarvis-ci on the merge request", "file": ""},
+               {"name": "CI", "what": "after each merge: test, build the image" + (
+                   (", push it" if ctx["registry"] else "") + ", deploy" if ctx["has_cd"] else ""), "file": ""}]
+        if ctx["has_cd"]:
+            out.append({"name": "Release", "what": "sets one environment's version in another's overlay "
+                                                   "(when DEVOPS releases)", "file": ""})
+        return out
     out = [{"name": ctx["mr_job"], "what": "tests every merge request head", "file": JENKINSFILES["mr"]},
            {"name": ctx["ci_job"], "what": "after each merge: test, build" + (
                (", push, deploy" if ctx["registry"] else ", deploy") if ctx["has_cd"] else ""),

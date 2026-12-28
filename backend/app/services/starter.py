@@ -9,8 +9,14 @@ from __future__ import annotations
 import json
 
 
-def files(name: str, key: str, port: int, health_path: str) -> dict[str, str]:
+def files(name: str, key: str, port: int, health_path: str, ci: str = "jenkins") -> dict[str, str]:
     title = json.dumps(name)  # a Python string literal, safe for any project name
+    ci_note = ("Every merge request commit is tested by the Jarvis platform (status `jarvis-ci` on the commit); every "
+               "merge to\n`main` is tested, built and deployed by it. Builds and logs: Deployments in Jarvis."
+               if ci == "builtin" else
+               f"Every merge request commit is tested by Jenkins (`{key.lower()}-mr-ci`, status `jenkins-ci` on the "
+               f"commit); every merge to\n`main` is built and deployed by `{key.lower()}-ci` once the merge request "
+               "\"Add CI pipeline\" is merged.")
     k = key.lower()
     health = "/" + health_path.lstrip("/")
     return {
@@ -80,8 +86,7 @@ CMD ["python", "-u", "app.py"]
 Starter service made by Jarvis with the project: `python app.py` serves on :{port}; `GET {health}` returns
 `{{"status", "env", "version"}}` (the platform's Deployments page reads it). Tests: `python -m pytest -q`.
 
-Every merge request commit is tested by Jenkins (`{k}-mr-ci`, status `jenkins-ci` on the commit); every merge to
-`main` is built and deployed by `{k}-ci` once the merge request "Add CI pipeline" is merged.
+{ci_note}
 ''',
     }
 

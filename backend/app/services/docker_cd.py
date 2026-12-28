@@ -11,7 +11,8 @@ platform makes the Docker containers on the machine it runs on match it, as Argo
   one stopped by hand is started again (ArgoCD's self-heal);
 - an overlay still waiting for its first build (version 0000000) gets no container yet.
 
-Jenkins builds the images on the same Docker (its socket is mounted, infra/jenkins), so nothing is pushed or pulled.
+CI builds the images on the same Docker (the platform's own CI, services/builder.py; or Jenkins with the socket
+mounted, infra/jenkins), so nothing is pushed or pulled.
 The containers carry labels (jarvis.project, jarvis.env, jarvis.image, jarvis.port, jarvis.bind) and only containers
 with the project's label are ever touched. watch() looks every settings.docker_cd_seconds, and at once after the
 platform itself commits to a Docker project's GitOps repository (kick()). A repository that cannot be read changes

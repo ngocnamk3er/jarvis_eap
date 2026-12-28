@@ -6,7 +6,9 @@ of a GitLab webhook (which a Developer token cannot create):
 - every merge noticed in GitLab starts CI (<ci_job>): a ticket's merge request through workspace.on_merged (which
   also notes it in the ticket), any other one (e.g. "Add CI pipeline") directly.
 
-watch() looks every settings.mr_watch_seconds; an agent's mr_create also starts the test job at once.
+watch() looks every settings.mr_watch_seconds; an agent's mr_create also starts the test job at once. With the
+platform's own CI (services/builder.py) the same happens with its builds instead of Jenkins jobs, from the start (there
+is no pipeline merge request to wait for).
 """
 from __future__ import annotations
 
@@ -43,16 +45,30 @@ async def _pipeline_merged(project: dict[str, Any]) -> bool:
     return True
 
 
+def _cfg(project: dict[str, Any]) -> dict[str, Any]:
+    return json.loads(project.get("deploy_json") or "{}") if project.get("deploy_json") else {}
+
+
 def _mr_job(project: dict[str, Any]) -> str:
-    cfg = json.loads(project.get("deploy_json") or "{}") if project.get("deploy_json") else {}
-    return cfg.get("mr_job") or ""
+    return _cfg(project).get("mr_job") or ""
+
+
+def _watched(project: dict[str, Any]) -> bool:
+    """A project whose merge requests and merges the platform builds: a generated Jenkins pipeline, or its own CI."""
+    return bool(_mr_job(project)) or _cfg(project).get("ci") == "builtin"
 
 
 async def test_head(project: dict[str, Any], mr: Any) -> bool:
     """Start the test job for this merge request head unless it has a CI status or was started already."""
-    from app.services import pipeline
+    from app.services import builder, pipeline
     from app.services.deploy import deploy_config, jenkins_auth
 
+    if _cfg(project).get("ci") == "builtin":
+        if not mr.sha or mr.pipeline != "none" or (project["id"], mr.sha) in _started:
+            return False
+        _started.add((project["id"], mr.sha))
+        builder.start_mr(project, deploy_config(project) or {}, mr.sha, mr.source_branch)
+        return True
     job = _mr_job(project)
     if not job or not mr.sha or mr.pipeline != "none" or (project["id"], mr.sha) in _started:
         return False
@@ -78,7 +94,7 @@ async def sweep() -> None:
     with get_conn() as conn:
         projects = [dict(r) for r in conn.execute("SELECT * FROM projects WHERE git_mode = 'gitlab'")]
     for project in projects:
-        if not _mr_job(project):
+        if not _watched(project):
             continue
         try:
             host = RestGitLab(project)

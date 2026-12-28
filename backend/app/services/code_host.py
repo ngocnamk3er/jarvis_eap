@@ -125,6 +125,13 @@ def issue_key_for(title: str, branch: str, jira_key: str) -> str:
 
 # ------------------------------------------------------------------ GitLab mode
 
+def _build_log(project_id: str, sha: str) -> str:
+    """The platform's own CI keeps its merge request logs (services/builder.py); Jenkins's are read through its MCP."""
+    from app.services.builder import log_for
+
+    return log_for(project_id, sha)
+
+
 class RestGitLab:
     mode = "gitlab"
 
@@ -176,6 +183,11 @@ class RestGitLab:
         b = await self._req("GET", f"/repository/branches/{quote(branch, safe='')}")
         return b["commit"]["id"] if b else None
 
+    async def post_status(self, sha: str, state: str, name: str, description: str = "") -> None:
+        """Put a CI result on a commit (the platform's own CI; Jenkins posts its own)."""
+        await self._req("POST", f"/statuses/{sha}", data={"state": state, "name": name,
+                                                          "description": description[:250]})
+
     async def _pipeline(self, sha: str) -> str:
         statuses = await self._req("GET", f"/repository/commits/{sha}/statuses") or [] if sha else []
         latest: dict[str, str] = {}
@@ -208,6 +220,7 @@ class RestGitLab:
             pipeline=await self._pipeline(sha), approved_by=approved,
             changes_requested=any(n["body"].startswith("**Changes requested**") for n in notes[-5:]),
             merged_by=((m.get("merged_by") or {}).get("username", "")), notes=notes,
+            pipeline_log=_build_log(self.project_id, sha) if detail else "",
         )
 
     async def create_mr(self, source: str, title: str, description: str, author: str, issue_key: str) -> MergeRequest:
@@ -348,7 +361,7 @@ def code_host_for(project: dict[str, Any]) -> RestGitLab:
 
 # ------------------------------------------------------------------ connecting server workspaces to the repository
 
-SANDBOX_STARTS = 3  # Kata VMs started at once; each one boots a VM, so more at once only queues on the node
+SANDBOX_STARTS = 3  # sandboxes started at once (each clones and provisions; more at once only queues)
 
 
 async def setup_sandboxes(servers: list[dict[str, Any]]) -> list[str]:

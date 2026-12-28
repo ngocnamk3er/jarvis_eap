@@ -211,7 +211,7 @@ def _plan_pipeline(template: dict[str, Any], key: str, chosen: dict[str, Any], b
     fields = _asked([f for f in spec["fields"] if has_cd or not f.get("cd_only")], picks)
     values = _values(fields, given.get("values") or {}, key, "Pipeline")
     try:
-        ctx = pipeline.context(key, chosen["vcs"][1], chosen["ci"][1], _cd_values(chosen), values)
+        ctx = pipeline.context(key, chosen["vcs"][1], _ci_values(chosen), _cd_values(chosen), values)
     except pipeline.PipelineError as exc:
         raise SetupError(f"Pipeline: {exc}") from exc
     known = set(pipeline.render(ctx))
@@ -219,6 +219,12 @@ def _plan_pipeline(template: dict[str, Any], key: str, chosen: dict[str, Any], b
     if set(edited) - known:
         raise SetupError(f"Pipeline: there is no file {', '.join(sorted(set(edited) - known))} to edit")
     return {"ctx": ctx, "files": edited}
+
+
+def _ci_values(chosen: dict[str, Any]) -> dict[str, str]:
+    """The CI tool's values for the pipeline, with which tool it is ("kind": builtin | jenkins)."""
+    provider, values = chosen["ci"]
+    return {**values, "kind": provider["id"]}
 
 
 def _cd_values(chosen: dict[str, Any]) -> dict[str, str] | None:
@@ -305,17 +311,18 @@ def preview_pipeline(body: dict[str, Any]) -> dict[str, Any]:
     if not template or not template.get("pipeline"):
         return {"files": [], "jobs": [], "error": "This template has no pipeline"}
     chosen, values = _lenient(template, body, key)
-    if chosen.get("ci", ({}, {}))[0].get("id") != "jenkins" or "vcs" not in chosen:
-        return {"files": [], "jobs": [], "error": "Pick GitLab and Jenkins on the Tools step first"}
+    if "ci" not in chosen or "vcs" not in chosen:
+        return {"files": [], "jobs": [], "error": "Pick GitLab and a CI tool on the Tools step first"}
     try:
-        ctx = pipeline.context(key, chosen["vcs"][1], chosen["ci"][1], _cd_values(chosen), values)
+        ctx = pipeline.context(key, chosen["vcs"][1], _ci_values(chosen), _cd_values(chosen), values)
     except pipeline.PipelineError as exc:
         return {"files": [], "jobs": [], "error": str(exc)}
     files = [{"path": path, "repo": ctx["app_path"], "content": text} for path, text in pipeline.render(ctx).items()]
     if ctx["has_cd"]:
         files += [{"path": path, "repo": ctx["deploy_path"], "content": text, "if_missing": True}
                   for path, text in pipeline.gitops_base(ctx).items()]
-    return {"files": files, "jobs": pipeline.jobs(ctx), "credential": ctx["credential_id"],
+    return {"files": files, "jobs": pipeline.jobs(ctx), "ci": ctx["ci_kind"],
+            "credential": "" if pipeline.is_builtin(ctx) else ctx["credential_id"],
             "branch": pipeline.PIPELINE_BRANCH, "error": None}
 
 
@@ -367,7 +374,7 @@ async def check_tools(body: dict[str, Any]) -> list[dict[str, Any]]:
             out.append({"name": "ArgoCD", "ok": True, "detail": line})
         except argocd.ArgoError as exc:
             out.append({"name": "ArgoCD", "ok": False, "detail": str(exc)})
-    if chosen.get("cd", ({}, {}))[0].get("id") == "docker":
+    if chosen.get("cd", ({}, {}))[0].get("id") == "docker" or chosen.get("ci", ({}, {}))[0].get("id") == "builtin":
         from app.services import docker_cd
 
         try:
@@ -406,12 +413,15 @@ def _project_row(p: dict[str, Any]) -> dict[str, Any]:
             row.update(git_mode="gitlab", git_base_url=v["base_url"].rstrip("/"),
                        git_project_path=v["project_path"].strip("/"), git_token=v["token"],
                        git_default_branch=v["default_branch"])
-    if "jenkins" == p["chosen"].get("ci", ({}, {}))[0].get("id"):
+    ci_kind = p["chosen"].get("ci", ({}, {}))[0].get("id")
+    if ci_kind in ("jenkins", "builtin"):
         v = p["chosen"]["ci"][1]
-        deploy: dict[str, Any] = {"jenkins_url": v["url"].rstrip("/"), "ci_job": v["ci_job"]}
+        deploy: dict[str, Any] = {"ci": ci_kind}
+        if ci_kind == "jenkins":
+            deploy.update(jenkins_url=v["url"].rstrip("/"), ci_job=v["ci_job"])
         if "cd" in p["chosen"]:
             kind, cd = p["chosen"]["cd"][0]["id"], p["chosen"]["cd"][1]
-            deploy.update(cd=kind, gitops_repo=cd["gitops_repo"], promote_job=cd["promote_job"],
+            deploy.update(cd=kind, gitops_repo=cd["gitops_repo"], promote_job=cd.get("promote_job", ""),
                           env_url_template=cd["env_url_template"], node_ports=_node_ports(cd["node_ports"]),
                           # the names in the GitOps base: Deployment/Service <app_name>, image <image>
                           app_name=p["key"].lower(), image=f"{p['key'].lower()}-app")
@@ -455,7 +465,8 @@ def _tool_rows(p: dict[str, Any], project_id: str) -> list[dict[str, Any]]:
 
 
 def workspace_server(conn: Conn, project_id: str, name: str, member_id: str) -> str:
-    """The member's sandbox (a Kata VM, created when the project's workspaces start). Agents run nowhere else."""
+    """The member's sandbox (a pod in the cluster, created when the project's workspaces start). Agents run nowhere
+    else."""
     from app.services.sandbox import sandbox_name
 
     sid = new_id("srv")
@@ -463,7 +474,7 @@ def workspace_server(conn: Conn, project_id: str, name: str, member_id: str) -> 
         """INSERT INTO servers (id, project_id, name, scope, env_tier, owner_member_id, exec_mode, host, port,
                                 username, ssh_key_path, docker_container, work_dir, runtime_stack, read_only, status)
            VALUES (?, ?, ?, 'personal', 'personal', ?, 'sandbox', ?, 0, 'sandbox', '', '', '/workspace/repo',
-                   'Kata sandbox', 0, 'configured')""",
+                   'Sandbox', 0, 'configured')""",
         (sid, project_id, name, member_id, sandbox_name({"id": sid})),
     )
     return sid
@@ -481,7 +492,8 @@ async def make_repositories(body: dict[str, Any]) -> tuple[str, str] | None:
             raise SetupError(f"A project with key {p['key']} exists")
     v = p["chosen"]["vcs"][1]
     ctx = (p.get("pipeline") or {}).get("ctx") or {}
-    code = starter.files(p["name"], p["key"], ctx.get("app_port") or 8080, ctx.get("health_path") or "/health")
+    code = starter.files(p["name"], p["key"], ctx.get("app_port") or 8080, ctx.get("health_path") or "/health",
+                         ctx.get("ci_kind") or "jenkins")
     try:
         made = await repo_setup.provision(v["base_url"], v["setup_token"], v.get("parent_group") or "", p["key"],
                                           p["name"], v["default_branch"] or "main", code,

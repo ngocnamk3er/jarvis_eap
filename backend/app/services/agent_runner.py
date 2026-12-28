@@ -338,6 +338,17 @@ def spec_flow(role: str, branch_hint: str, ctx: TurnContext) -> str:
     return text
 
 
+def ci_name(deploy: dict[str, Any], job: bool = False) -> str:
+    """Who builds: the platform's own CI or Jenkins (with its job's name)."""
+    if deploy.get("ci") == "builtin":
+        return "the platform's own CI"
+    return f"Jenkins job {deploy.get('ci_job', '')}" if job else "Jenkins"
+
+
+def ci_check(deploy: dict[str, Any]) -> str:
+    return "deploy_status (it lists the latest builds)" if deploy.get("ci") == "builtin" else "jenkins__getBuild"
+
+
 def mcp_slug(mcp: dict[str, Any]) -> str:
     """'Jira MCP' -> 'jira', 'Jenkins MCP' -> 'jenkins': the prefix of that server's function names."""
     slug = re.sub(r"[^a-z0-9]+", "_", mcp["name"].lower()).strip("_")
@@ -444,6 +455,15 @@ async def _execute_tool(name: str, args: dict[str, Any], ctx: TurnContext) -> tu
                 line += (f"; protected, approved for {a['version']} by {a['member_name']}" if a
                          else f"; protected, no approval (needs {' or '.join(e['approver_roles'])})")
             lines.append(line)
+        if st.get("ci") == "builtin" and st.get("builds"):
+            from app.services import builder
+
+            lines.append("Latest builds (the platform's own CI):")
+            for b in st["builds"][:5]:
+                lines.append(f"- {b['name']}: {b['result']}" + (f" ({b['detail']})" if b.get("detail") else ""))
+                if b["result"] == "FAILURE":
+                    full = builder.get_build(ctx.deploy["project_id"], b["number"]) or {}
+                    lines.append("  log (end):\n" + (full.get("log") or "")[-1200:])
         return True, "Deploy status", "\n".join(lines) or "(no environments)"
 
     if name == "release":
@@ -714,7 +734,7 @@ async def _run_llm_agent(
     )
     srv = ctx.server
     srv_desc = (
-        f"your sandbox {srv['name']} (a Kata VM of your own with Node 20 and Python; read_only={bool(srv['read_only'])}). "
+        f"your sandbox {srv['name']} (a container of your own with Node 20 and Python; read_only={bool(srv['read_only'])}). "
         f"bash starts in the workspace root {srv.get('work_dir') or '.'}; use paths relative to it and do not cd "
         "outside it. To let a human see a web server (dev server, API, report), start it in the background "
         "listening on 0.0.0.0, e.g. `npm run dev -- --host 0.0.0.0 --port 5173 > dev.log 2>&1 &`, then tell them to "
@@ -786,11 +806,11 @@ async def _run_llm_agent(
             )
         if ctx.deploy and ctx.deploy.get("envs"):
             code_flow += (
-                f"Deployments (Jenkins builds, {rollout_by(ctx.deploy)} deploys from Git). Environments, in pipeline "
-                "order:\n"
+                f"Deployments ({ci_name(ctx.deploy)} builds, {rollout_by(ctx.deploy)} deploys from Git). Environments, "
+                "in pipeline order:\n"
                 + describe_pipeline(ctx.deploy) + "\n"
                 "GET <url>/health shows the version (the 7-letter commit) an environment runs. Every merge to main is "
-                "tested and built by Jenkins job " + ctx.deploy["ci_job"] + ", which deploys it to the environments "
+                f"tested and built by {ci_name(ctx.deploy, job=True)}, which deploys it to the environments "
                 "deployed by CI; nobody deploys with bash.\n"
             )
             qa = qa_env(ctx.deploy)
@@ -805,7 +825,7 @@ async def _run_llm_agent(
                 code_flow += (
                     "Release flow: deploy_status shows what runs where and what is ready. Release with the `release` "
                     "tool, one environment per turn, the one the human asked for (or the next one after QA when "
-                    "work was handed to you). Then check the build with jenkins__getBuild, wait until that "
+                    f"work was handed to you). Then check the build with {ci_check(ctx.deploy)}, wait until that "
                     "environment's /health shows the new version, smoke-test it (health + one API call), report, and "
                     "stop: the next environment needs a human to ask again. If release says the environment needs an "
                     "approval, tell the human who must approve it in Deployments and stop. If a check fails, say so "

@@ -64,8 +64,8 @@ def test_templates_are_listed_without_mcp_wiring(client):
     slots = {s["id"]: s for s in ts["dev"]["slots"]}
     # both on GitLab (no repository kept by the platform): existing ones, or made by the platform there
     assert [p["id"] for p in slots["vcs"]["providers"]] == ["gitlab", "gitlab_new"]
-    assert [p["id"] for p in slots["ci"]["providers"]] == ["jenkins"]
-    jenkins = slots["ci"]["providers"][0]
+    assert [p["id"] for p in slots["ci"]["providers"]] == ["builtin", "jenkins"]  # the platform's own CI first
+    jenkins = slots["ci"]["providers"][1]
     assert jenkins["type"] == "mcp" and "mcp" not in jenkins and jenkins["roles"] == ["DEVOPS", "REVIEWER"]
     assert ts["pv"]["fields"][0]["key"] == "target_url"
 
@@ -933,3 +933,217 @@ def test_docker_deployer_changes_nothing_when_git_cannot_be_read(client, gitops,
     project = _load_project(pid)
     states = asyncio.run(docker_cd.reconcile(project, deploy_config(project)))
     assert calls == [] and {s["state"] for s in states.values()} == {"error"}
+
+
+# ------------------------------------------------------------------------------------------------ the platform's own CI
+
+def _own_ci_body(gitops: Path) -> dict:
+    body = _docker_body(gitops)
+    body["slots"]["ci"] = {"provider": "builtin"}
+    return body
+
+
+@pytest.fixture()
+def code_repo(tmp_path: Path) -> tuple[Path, str]:
+    """The project's code repository (a bare repository standing in for GitLab) with one commit on main."""
+    bare, work = tmp_path / "code.git", tmp_path / "code"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
+    subprocess.run(["git", "init", "-q", "-b", "main", str(work)], check=True)
+    (work / "app.py").write_text("print('hi')\n")
+    (work / "Dockerfile").write_text("FROM scratch\n")
+    for cmd in (["add", "-A"], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "first"],
+                ["push", "-q", str(bare), "main"]):
+        subprocess.run(["git", "-C", str(work), *cmd], check=True)
+    sha = subprocess.run(["git", "-C", str(work), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    return bare, sha
+
+
+def _fake_builds(monkeypatch, code_repo, *, tests_pass=True):
+    """Git runs for real (from the local code repository); docker is answered here. Returns the docker calls and the
+    statuses posted to GitLab."""
+    from app.services import builder
+    from app.services.code_host import RestGitLab
+
+    docker: list[tuple] = []
+    statuses: list[tuple] = []
+    real = builder._exec
+
+    async def fake_exec(argv, cwd, timeout):
+        if argv[0] == "docker":
+            docker.append(tuple(argv))
+            if argv[1] == "run" and not tests_pass:
+                return 1, "1 failed, 3 passed"
+            return 0, "ok"
+        return await real(argv, cwd, timeout)
+
+    async def post_status(self, sha, state, name, description=""):
+        statuses.append((sha, state, name))
+
+    monkeypatch.setattr(builder, "_exec", fake_exec)
+    monkeypatch.setattr(builder, "clone_url", lambda project: (str(code_repo[0]), "glpat-secret"))
+    monkeypatch.setattr(RestGitLab, "post_status", post_status)
+    builder._locks.clear()
+    builder._slots = None
+    return docker, statuses
+
+
+def test_platform_build_replaces_jenkins(client, gitops):
+    from app.db import get_conn
+    from app.services import project_setup
+
+    res = client.post("/api/projects/from-template", json=_own_ci_body(gitops))
+    assert res.status_code == 200, res.text
+    pid = res.json()["id"]
+    with get_conn() as conn:
+        cfg = json.loads(conn.execute("SELECT deploy_json FROM projects WHERE id = ?", (pid,)).fetchone()[0])
+    assert cfg["ci"] == "builtin" and "jenkins_url" not in cfg and cfg["promote_job"] == "" and cfg["mr_job"] == ""
+    assert project_setup.pipeline_files(cfg) == {}  # no Jenkinsfiles
+    tools = client.get(f"/api/projects/{pid}/tools").json()
+    assert not any(t["provider"] == "jenkins" for t in tools)
+
+    preview = client.post("/api/projects/pipeline-preview", json=_own_ci_body(gitops)).json()
+    assert preview["ci"] == "builtin" and preview["credential"] == ""
+    assert [f["path"] for f in preview["files"]] == ["base/kustomization.yaml", "base/deployment.yaml",
+                                                     "base/service.yaml"]
+    assert [j["name"] for j in preview["jobs"]] == ["MR test", "CI", "Release"]
+
+    status = _wait_setup(client, pid)
+    steps = {s["id"]: s for s in status["steps"]}
+    assert steps["jenkins"]["state"] == "skipped" and "builds itself" in steps["jenkins"]["detail"]
+    assert steps["pipeline_mr"]["state"] == "skipped"
+    assert steps["build"]["state"] in ("done", "failed")  # GitLab is not there in this test: it tried
+
+
+def test_platform_ci_build_tests_builds_and_deploys(client, gitops, code_repo, monkeypatch):
+    import asyncio
+
+    from app.api.workspace import _load_project
+    from app.services import builder, environments
+    from app.services.deploy import deploy_config
+
+    pid = client.post("/api/projects/from-template", json=_own_ci_body(gitops)).json()["id"]
+    docker, _ = _fake_builds(monkeypatch, code_repo)
+    project = _load_project(pid)
+    cfg = deploy_config(project)
+    build = builder._insert(pid, "ci", "main", code_repo[1], "CI")
+    asyncio.run(builder._run(project, cfg, build, ordered=True))
+
+    b = builder.get_build(pid, build["number"])
+    tag = code_repo[1][:7]
+    assert b["state"] == "success", b["log"]
+    assert f"shop-app:{tag} built, deployed to dev" in b["detail"]
+    assert "glpat-secret" not in b["log"]
+    run = next(c for c in docker if c[1] == "run")
+    assert "python:3.13-slim" in run and "--user" in run
+    build_cmd = next(c for c in docker if c[1] == "build")
+    assert build_cmd[build_cmd.index("-t") + 1] == f"shop-app:{tag}" and build_cmd.count("-t") == 1
+    assert not [c for c in docker if c[1] == "push"]  # Docker as CD: the image stays here
+    environments._snapshots.clear()
+    assert environments.read_tag(cfg, "dev") == tag and environments.read_tag(cfg, "test") == ""
+
+    # the Deployments page lists it
+    status = client.get(f"/api/projects/{pid}/deploy").json()
+    assert status["ci"] == "builtin" and status["builds"][0]["result"] == "SUCCESS"
+
+
+def test_platform_mr_build_posts_its_status(client, gitops, code_repo, monkeypatch):
+    import asyncio
+
+    from app.api.workspace import _load_project
+    from app.services import builder
+    from app.services.deploy import deploy_config
+
+    pid = client.post("/api/projects/from-template", json=_own_ci_body(gitops)).json()["id"]
+    _, statuses = _fake_builds(monkeypatch, code_repo, tests_pass=False)
+    project = _load_project(pid)
+    build = builder._insert(pid, "mr", "feature/x", code_repo[1], "MR test")
+    asyncio.run(builder._run(project, deploy_config(project), build, ordered=False))
+
+    b = builder.get_build(pid, build["number"])
+    assert b["state"] == "failed" and "test failed" in b["detail"]
+    assert [s[1] for s in statuses] == ["running", "failed"] and {s[2] for s in statuses} == {"jarvis-ci"}
+    assert "1 failed, 3 passed" in builder.log_for(pid, code_repo[1])  # what mr_get shows the agent
+
+
+def test_platform_release_moves_the_version(client, gitops, code_repo, monkeypatch, tmp_path):
+    import asyncio
+
+    from app.api.workspace import _load_project
+    from app.services import deploy, environments
+
+    pid = client.post("/api/projects/from-template", json=_own_ci_body(gitops)).json()["id"]
+    _fake_builds(monkeypatch, code_repo)
+    _set_version(gitops, tmp_path, "dev", "abc1234")
+    environments._snapshots.clear()
+    cfg = deploy.deploy_config(_load_project(pid))
+
+    ok, title, out = asyncio.run(deploy.release(cfg, "test", "DEVOPS", 0))
+    assert ok, out
+    environments._snapshots.clear()
+    assert environments.read_tag(cfg, "test") == "abc1234"
+    ok, title, _ = asyncio.run(deploy.release(cfg, "test", "DEVOPS", 0))
+    assert not ok and "already runs" in title
+    ok, title, _ = asyncio.run(deploy.release(cfg, "staging", "DEVOPS", 0))
+    assert ok
+    environments._snapshots.clear()
+    ok, title, _ = asyncio.run(deploy.release(deploy.deploy_config(_load_project(pid)), "production", "DEVOPS", 0))
+    assert not ok and "needs approval" in title  # protected: rules as with Jenkins
+
+
+@pytest.mark.skipif(not __import__("os").environ.get("JARVIS_REAL_DOCKER"),
+                    reason="real Docker build and container: JARVIS_REAL_DOCKER=1")
+def test_real_docker_build_and_deploy(client, gitops, tmp_path, monkeypatch):
+    """The starter app, built for real by the platform's own CI and run by the Docker deployer (project DKTEST,
+    127.0.0.1:30190). Removes its container and images afterwards."""
+    import asyncio
+    import time
+    import urllib.request
+
+    from app.api.workspace import _load_project
+    from app.services import builder, docker_cd, environments, starter
+    from app.services.code_host import RestGitLab
+    from app.services.deploy import deploy_config
+
+    bare, work = tmp_path / "code.git", tmp_path / "code"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
+    subprocess.run(["git", "init", "-q", "-b", "main", str(work)], check=True)
+    for path, text in starter.files("Docker test", "DKTEST", 8080, "/health", "builtin").items():
+        (work / path).write_text(text)
+    for cmd in (["add", "-A"], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "starter"],
+                ["push", "-q", str(bare), "main"]):
+        subprocess.run(["git", "-C", str(work), *cmd], check=True)
+    sha = subprocess.run(["git", "-C", str(work), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+
+    body = _own_ci_body(gitops)
+    body.update(key="DKTEST", name="Docker test")
+    body["slots"]["cd"]["values"].update(bind_address="127.0.0.1", node_ports="30190-30199",
+                                         env_url_template="http://127.0.0.1:{node_port}")
+    pid = client.post("/api/projects/from-template", json=body).json()["id"]
+
+    async def no_status(self, sha, state, name, description=""):
+        return None
+
+    monkeypatch.setattr(builder, "clone_url", lambda project: (str(bare), ""))
+    monkeypatch.setattr(RestGitLab, "post_status", no_status)
+    builder._locks.clear()
+    builder._slots = None
+    try:
+        project = _load_project(pid)
+        build = builder._insert(pid, "ci", "main", sha, "CI")
+        asyncio.run(builder._run(project, deploy_config(project), build, ordered=True))
+        b = builder.get_build(pid, build["number"])
+        assert b["state"] == "success", b["log"][-3000:]
+        environments._snapshots.clear()
+        states = asyncio.run(docker_cd.reconcile(project, deploy_config(project)))
+        assert states["dev"]["state"] == "running", states
+        for _ in range(20):
+            try:
+                with urllib.request.urlopen("http://127.0.0.1:30190/health", timeout=2) as r:
+                    health = json.loads(r.read())
+                break
+            except OSError:
+                time.sleep(0.5)
+        assert health == {"status": "ok", "env": "dev", "version": sha[:7]}
+    finally:
+        subprocess.run(["docker", "rm", "-f", "jarvis-dktest-dev"], capture_output=True)
+        subprocess.run(["docker", "rmi", f"dktest-app:{sha[:7]}"], capture_output=True)

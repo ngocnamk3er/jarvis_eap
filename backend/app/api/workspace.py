@@ -541,10 +541,11 @@ async def on_merged(project: dict[str, Any], mr: MergeRequest, by: str) -> None:
         ok, detail = await trigger_ci(project, sha) if sha else (False, "merge commit not found")
         targets = ", ".join(f"{e['name']} ({e['url']})" for e in auto_envs(cfg)) or "no environment"
         qa = qa_env(cfg) or {"name": "dev", "url": ""}
-        ci_note = (f" Jenkins ({cfg['ci_job']}) is testing and building {sha} and will deploy it to {targets} "
+        who = detail if cfg.get("ci") == "builtin" else f"Jenkins ({cfg['ci_job']})"
+        ci_note = (f" {who} is testing and building {sha} and will deploy it to {targets} "
                    f"through {rollout_by(cfg)}." if ok else f" CI could not start: {detail}.")
         summary = (f"MR !{mr.iid} ({mr.source_branch}) was merged into {mr.target_branch} by {by} as commit {sha}. "
-                   f"Jenkins deploys it to {qa['name']} ({qa['url']}); verify the ticket's acceptance criteria "
+                   f"CI deploys it to {qa['name']} ({qa['url']}); verify the ticket's acceptance criteria "
                    f"there once {qa['name']} runs that version.")
         where = f"on {qa['name']}"
     else:

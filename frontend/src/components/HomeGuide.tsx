@@ -42,7 +42,7 @@ export function HomeGuide({
             </h1>
             <p className="text-sm text-[var(--text-muted)] max-w-2xl">
               Work on Jira tickets with your role-specific AI Agent (PO, PM, BA, Dev, Tester, DevOps). Each agent works
-              in its own sandbox (a Kata VM) with the project cloned from GitLab: no local laptop coding needed.
+              in its own sandbox (a container in the cluster) with the project cloned from GitLab: no local laptop coding needed.
             </p>
           </div>
           <div className="flex flex-col items-end gap-1.5 text-xs">
@@ -117,7 +117,7 @@ export function HomeGuide({
               <ArrowRight className="w-4 h-4 text-[var(--text-muted)] group-hover:text-[var(--accent)] transition" />
             </h3>
             <p className="text-xs text-[var(--text-muted)] leading-relaxed">
-              One Kata VM per agent, cloned from GitLab. Open a terminal in it or preview a web server running inside.
+              One sandbox per agent, cloned from GitLab. Open a terminal in it or preview a web server running inside.
             </p>
           </button>
         </div>

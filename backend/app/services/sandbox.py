@@ -1,7 +1,10 @@
-"""Workspace sandboxes: a member's server is a kubernetes-sigs/agent-sandbox `Sandbox` running on Kata.
+"""Workspace sandboxes: a member's server is a kubernetes-sigs/agent-sandbox `Sandbox`.
 
-One Sandbox per server row with exec_mode "sandbox" (a member's personal workspace): its own VM (Kata), a
-persistent volume at /workspace, a Service the sandbox-router reaches it by. The platform:
+One Sandbox per server row with exec_mode "sandbox" (a member's personal workspace): its own pod, a persistent volume
+at /workspace, a Service the sandbox-router reaches it by. The pod runs with the cluster's default runtime (runc; Kata
+VMs until 2026-12-28), so it shares the node's kernel: it runs as uid 1000 with no capabilities, no privilege
+escalation, the default seccomp profile and no Kubernetes API token. A sandbox made on Kata is moved off it the next
+time it is started (its volume stays). The platform:
 - creates it on first use and resumes it when it was suspended (spec.operatingMode);
 - provisions it once: git identity, git credentials and a clone of the project's repository into the server's
   work_dir, straight from GitLab with the project's token (GitLab's protected main keeps agents off main). No
@@ -64,6 +67,12 @@ async def _kubectl(*args: str, stdin: str | None = None, timeout: int = 60) -> t
     return proc.returncode or 0, out.decode(errors="replace")
 
 
+# The pod's own settings: no runtime class (the default runtime), locked down since it shares the node's kernel.
+POD_SECURITY = {"runAsNonRoot": True, "runAsUser": 1000, "runAsGroup": 1000, "fsGroup": 1000,
+                "seccompProfile": {"type": "RuntimeDefault"}}
+CONTAINER_SECURITY = {"allowPrivilegeEscalation": False, "capabilities": {"drop": ["ALL"]}}
+
+
 def manifest(name: str, server: dict[str, Any]) -> dict[str, Any]:
     return {
         "apiVersion": API,
@@ -73,7 +82,8 @@ def manifest(name: str, server: dict[str, Any]) -> dict[str, Any]:
         "spec": {
             "service": True,
             "podTemplate": {"spec": {
-                "runtimeClassName": settings.sandbox_runtime_class,
+                "automountServiceAccountToken": False,
+                "securityContext": POD_SECURITY,
                 "containers": [{
                     "name": "runtime",
                     "image": settings.sandbox_image,
@@ -83,6 +93,7 @@ def manifest(name: str, server: dict[str, Any]) -> dict[str, Any]:
                     "resources": {"limits": {"cpu": settings.sandbox_cpu, "memory": settings.sandbox_memory},
                                   "requests": {"cpu": "250m", "memory": "512Mi"}},
                     "volumeMounts": [{"name": "workspace", "mountPath": "/workspace"}],
+                    "securityContext": CONTAINER_SECURITY,
                 }],
             }},
             "volumeClaimTemplates": [{
@@ -106,10 +117,40 @@ async def state(server: dict[str, Any]) -> str:
     return "running" if ready else "starting"
 
 
+async def _off_kata(name: str, st: str) -> str:
+    """A sandbox made on Kata: its pod template loses the runtime class and gets the security settings above; a
+    running one is stopped so that it starts again from the new template (the volume stays). Returns the new state."""
+    code, out = await _kubectl("get", "sandbox", name, "-o", "json")
+    if code:
+        return st
+    spec = ((json.loads(out).get("spec") or {}).get("podTemplate") or {}).get("spec") or {}
+    if not spec.get("runtimeClassName"):
+        return st
+    ops = [{"op": "remove", "path": "/spec/podTemplate/spec/runtimeClassName"},
+           {"op": "add", "path": "/spec/podTemplate/spec/automountServiceAccountToken", "value": False},
+           {"op": "add", "path": "/spec/podTemplate/spec/securityContext", "value": POD_SECURITY},
+           {"op": "add", "path": "/spec/podTemplate/spec/containers/0/securityContext", "value": CONTAINER_SECURITY}]
+    code, out = await _kubectl("patch", "sandbox", name, "--type", "json", "-p", json.dumps(ops))
+    if code:
+        raise SandboxError(f"Could not move sandbox {name} off Kata: {out.strip()[-400:]}")
+    if st == "suspended":
+        return st
+    _ready.discard(name)
+    await _kubectl("patch", "sandbox", name, "--type", "merge", "-p", '{"spec":{"operatingMode":"Suspended"}}')
+    for _ in range(60):  # its pod goes away; the next start makes one from the new template
+        code, out = await _kubectl("get", "pod", name, "-o", "name")
+        if code and "NotFound" in out:
+            break
+        await asyncio.sleep(2)
+    return "suspended"
+
+
 async def ensure(server: dict[str, Any], wait_seconds: int = 180) -> str:
     """Create or resume the server's sandbox and wait until it is ready. Returns its name."""
     name = sandbox_name(server)
     st = await state(server)
+    if st in ("running", "starting", "suspended"):
+        st = await _off_kata(name, st)
     if st == "missing":
         code, out = await _kubectl("apply", "-f", "-", stdin=json.dumps(manifest(name, server)))
         if code:
@@ -130,7 +171,7 @@ async def ensure(server: dict[str, Any], wait_seconds: int = 180) -> str:
 
 
 async def suspend(server: dict[str, Any]) -> None:
-    """Stop the VM; the volume (and the clone in it) stays."""
+    """Stop the pod; the volume (and the clone in it) stays."""
     _ready.discard(sandbox_name(server))
     await _kubectl("patch", "sandbox", sandbox_name(server), "--type", "merge",
                    "-p", '{"spec":{"operatingMode":"Suspended"}}')
@@ -279,9 +320,9 @@ async def provision(server: dict[str, Any], name: str) -> str:
             err = err.replace(access[1], "<credentials>")
         raise SandboxError(f"Provisioning {name} failed: {err}")
     if not access:
-        return f"{server['name']}: sandbox {name} (Kata) ready, no repository (workspace {work_dir}) as {owner['name']}"
+        return f"{server['name']}: sandbox {name} ready, no repository (workspace {work_dir}) as {owner['name']}"
     how = "already had the clone, fetched" if "already-cloned" in (d.get("stdout") or "") else "cloned"
-    return f"{server['name']}: sandbox {name} (Kata) ready, {how} {access[0]} into {work_dir} as {owner['name']}"
+    return f"{server['name']}: sandbox {name} ready, {how} {access[0]} into {work_dir} as {owner['name']}"
 
 
 async def _prepared(server: dict[str, Any]) -> str:

@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 
 def fake_sandboxes(monkeypatch, root: Path) -> None:
     """Sandboxes for the tests: each server's workspace is a folder under `root` and commands run there in bash.
-    The real sandbox (a Kata VM through the router) is tested on its own below."""
+    The real sandbox (a pod through the router) is tested on its own below."""
     import subprocess
 
     from app.services import sandbox
@@ -931,7 +931,10 @@ def test_sandbox_commands_run_under_timeout_and_bash_in_the_workspace(monkeypatc
     assert sandbox.sandbox_name({"id": "srv_U_nam"}) == "ws-srv-u-nam"
     m = sandbox.manifest("ws-x", {"id": "srv_u_nam", "project_id": "p"})
     pod = m["spec"]["podTemplate"]["spec"]
-    assert pod["runtimeClassName"].startswith("kata") and m["spec"]["service"] is True
+    assert "runtimeClassName" not in pod and m["spec"]["service"] is True  # the default runtime (runc)
+    assert pod["automountServiceAccountToken"] is False and pod["securityContext"]["runAsNonRoot"] is True
+    box = pod["containers"][0]["securityContext"]
+    assert box == {"allowPrivilegeEscalation": False, "capabilities": {"drop": ["ALL"]}}
     assert m["spec"]["volumeClaimTemplates"][0]["metadata"]["name"] == "workspace"
 
 
