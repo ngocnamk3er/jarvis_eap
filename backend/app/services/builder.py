@@ -185,7 +185,8 @@ async def _image(run: _Run, ctx: dict[str, Any], work: Path, tag: str) -> str:
     return image
 
 
-async def _status(project: dict[str, Any], sha: str, state: str, description: str) -> None:
+async def post_status(project: dict[str, Any], sha: str, state: str, description: str) -> None:
+    """The jarvis-ci commit status on GitLab, best effort."""
     from app.services.code_host import CodeHostError, RestGitLab
 
     try:
@@ -197,7 +198,7 @@ async def _status(project: dict[str, Any], sha: str, state: str, description: st
 # ------------------------------------------------------------------------------------------------ builds
 
 async def _mr_build(project: dict[str, Any], cfg: dict[str, Any], build: dict[str, Any]) -> None:
-    await _status(project, build["sha"], "running", f"build #{build['number']}: testing")
+    await post_status(project, build["sha"], "running", f"build #{build['number']}: testing")
     run = _Run(build, clone_url(project)[1])
     with tempfile.TemporaryDirectory(prefix=f"build-{project['key'].lower()}-") as tmp:
         try:
@@ -208,7 +209,7 @@ async def _mr_build(project: dict[str, Any], cfg: dict[str, Any], build: dict[st
             state, detail = "failed", str(exc)
     run.say(f"== {state}: {detail}")
     _update(build["id"], state=state, detail=detail, log=run.text, finished_at=now_iso())
-    await _status(project, build["sha"], "success" if state == "success" else "failed",
+    await post_status(project, build["sha"], "success" if state == "success" else "failed",
                   f"build #{build['number']}: {detail}")
 
 
@@ -263,7 +264,7 @@ async def _run(project: dict[str, Any], cfg: dict[str, Any], build: dict[str, An
         log.exception("build %s of %s", build["number"], project["key"])
         _update(build["id"], state="failed", detail=f"platform error: {exc}"[:500], finished_at=now_iso())
         if build["kind"] == "mr":
-            await _status(project, build["sha"], "failed", f"build #{build['number']}: platform error")
+            await post_status(project, build["sha"], "failed", f"build #{build['number']}: platform error")
 
 
 def _background(coro: Any) -> asyncio.Task:

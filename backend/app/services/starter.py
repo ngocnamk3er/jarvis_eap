@@ -75,16 +75,21 @@ def test_page_shows_the_version(monkeypatch):
 ''',
         "Dockerfile": f'''FROM python:3.13-slim
 WORKDIR /app
-COPY app.py .
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY . .
 EXPOSE {port}
 CMD ["python", "-u", "app.py"]
 ''',
-        ".dockerignore": ".git\n__pycache__\n.pytest_cache\ntest_*.py\n",
+        "requirements.txt": "# Python packages the app and its tests need, one per line. CI installs them before the tests\n"
+                            "# and the Dockerfile into the image.\n",
+        ".dockerignore": ".git\n__pycache__\n.pytest_cache\ntest_*.py\ndocs\n",
         ".gitignore": "__pycache__/\n.pytest_cache/\n",
         "README.md": f'''# {name}
 
 Starter service made by Jarvis with the project: `python app.py` serves on :{port}; `GET {health}` returns
 `{{"status", "env", "version"}}` (the platform's Deployments page reads it). Tests: `python -m pytest -q`.
+Dependencies go in `requirements.txt` (none yet): CI installs it before the tests and the Dockerfile into the image.
 
 {ci_note}
 ''',

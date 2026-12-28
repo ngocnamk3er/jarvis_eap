@@ -731,6 +731,12 @@ def test_the_starter_app_passes_its_own_tests(tmp_path):
     run = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"], cwd=tmp_path,
                          capture_output=True, text=True)
     assert run.returncode == 0, run.stdout + run.stderr
+    files = starter.files("Shop", "SHOP", 8080, "/health")
+    # what the app needs goes in requirements.txt: CI installs it (the default test command) and so does the image
+    assert "requirements.txt" in files and "pip install --no-cache-dir -r requirements.txt" in files["Dockerfile"]
+    assert "COPY . ." in files["Dockerfile"] and "test_*.py" in files[".dockerignore"]
+    from app.project_templates import DEFAULT_TEST_COMMAND
+    assert "-r requirements.txt" in DEFAULT_TEST_COMMAND
     other = starter.files("Shop", "SHOP", 9000, "/ready")  # the port and health path on the form
     assert "EXPOSE 9000" in other["Dockerfile"] and '"/ready"' in other["app.py"] and '"9000"' in other["app.py"]
 
@@ -1063,6 +1069,40 @@ def test_platform_mr_build_posts_its_status(client, gitops, code_repo, monkeypat
     assert b["state"] == "failed" and "test failed" in b["detail"]
     assert [s[1] for s in statuses] == ["running", "failed"] and {s[2] for s in statuses} == {"jarvis-ci"}
     assert "1 failed, 3 passed" in builder.log_for(pid, code_repo[1])  # what mr_get shows the agent
+
+
+def test_platform_mr_build_shows_pending_at_once(client, gitops, code_repo, monkeypatch):
+    """A new MR head gets its jarvis-ci status before the build has a slot: no "no CI" after a push."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from app.api.workspace import _load_project
+    from app.services import builder, mr_ci
+
+    pid = client.post("/api/projects/from-template", json=_own_ci_body(gitops)).json()["id"]
+    _, statuses = _fake_builds(monkeypatch, code_repo)
+    started = []
+    monkeypatch.setattr(builder, "start_mr", lambda project, cfg, sha, branch: started.append((sha, branch)))
+    mr_ci._started.clear()
+    mr = SimpleNamespace(sha=code_repo[1], pipeline="none", source_branch="TDL-1-x")
+    assert asyncio.run(mr_ci.test_head(_load_project(pid), mr))
+    assert statuses == [(code_repo[1], "pending", "jarvis-ci")] and started == [(code_repo[1], "TDL-1-x")]
+    assert not asyncio.run(mr_ci.test_head(_load_project(pid), mr))  # once per head
+
+
+def test_dev_prompt_tells_what_ci_installs(client, gitops):
+    from app.api.workspace import _load_project
+    from app.services.deploy import deploy_config
+
+    from app.services.agent_runner import ci_test_note
+
+    pid = client.post("/api/projects/from-template", json=_own_ci_body(gitops)).json()["id"]
+    note = ci_test_note(deploy_config(_load_project(pid)))
+    assert "-r requirements.txt" in note and "python:3.13-slim" in note and "Put every package" in note
+    old = ci_test_note({"pipeline": {"ctx": {"test_image": "python:3.13-slim",
+                                              "test_command": "pip install -q --user pytest && python -m pytest -q"}}})
+    assert "only the standard library" in old  # a project made before the command installed requirements.txt
+    assert ci_test_note(None) == "" and ci_test_note({"pipeline": {"ctx": {"test_command": "true"}}}) == ""
 
 
 def test_platform_release_moves_the_version(client, gitops, code_repo, monkeypatch, tmp_path):

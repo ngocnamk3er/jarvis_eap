@@ -34,6 +34,10 @@ def _f(key: str, label: str, kind: str = "text", *, required: bool = True, defau
 # The pipeline a Dev project is made with: how its code is tested and built, and (with CD) the base of the GitOps
 # repository. With the platform's own CI (services/builder.py) that is all; with Jenkins (services/pipeline.py) it
 # also becomes Jenkinsfiles in the code repository and Jenkins jobs that read them from there.
+# What the tests get: pytest, plus the repository's requirements.txt when there is one (the starter app has one).
+DEFAULT_TEST_COMMAND = ("pip install -q --user pytest && { [ ! -f requirements.txt ] || pip install -q --user -r "
+                        "requirements.txt; } && python -m pytest -q -p no:cacheprovider")
+
 PIPELINE = {
     "requires": {},  # every CI tool has one
     "fields": [
@@ -44,7 +48,8 @@ PIPELINE = {
         _f("mr_job", "Merge request test job", default="{key}-mr-ci", skip_when={"ci": "builtin"}),
         _f("test_image", "Test image", default="python:3.13-slim",
            help="The Docker image the tests run in, with the repository as the working directory"),
-        _f("test_command", "Test command", default="pip install -q --user pytest && python -m pytest -q -p no:cacheprovider"),
+        _f("test_command", "Test command", default=DEFAULT_TEST_COMMAND,
+           help="Runs in the test image as a user without root; requirements.txt is installed when the repository has one"),
         _f("dockerfile", "Dockerfile", default="Dockerfile", help="Path in the repository; the build context is its folder"),
         # With Docker the image stays on the machine Jenkins built it on, where the platform runs it: no registry.
         _f("registry", "Image registry (Jenkins pushes to)", default="127.0.0.1:5001", cd_only=True,

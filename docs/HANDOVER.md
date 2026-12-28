@@ -152,6 +152,29 @@ xong (Jira MCP đã tách ra :8011 nên agent vẫn dùng được Jira).
 
 ## 4. Đã làm
 
+### 2026-12-28: Chạy thử dự án Todolist (TDL) từ đầu, sửa 4 lỗi tìm thấy
+
+- **Chạy thử** qua form thật: Mock Jira, GitLab tạo repo mới (token root tạm, đã thu hồi), Platform build, Docker CD
+  (`http://localhost:{node_port}`, cổng 30120-30139), 4 agent BA/DEV/REVIEWER/TESTER. Setup xong ~10 s, build #1
+  10 s, `jarvis-tdl-dev` chạy ở :30120. Prompt: `@ba` viết spec → tự chuyển DEV → DEV viết app (REST + giao diện, 25
+  test) trên `TDL-1-spec`, MR !1; build #3 fail (test dùng `requests`, CI chỉ cài pytest) → `@dev` đọc log CI, sửa,
+  build #4 pass → `@reviewer` approve. MR !1 **chờ Tech Lead duyệt spec + người merge** (chưa merge). Đã build nhánh
+  thành container riêng và bấm thử giao diện: thêm / xong / xoá / lọc đều chạy, dữ liệu trong bộ nhớ.
+  URL env đặt `localhost` nên TESTER trong sandbox không mở được app (form có nhắc; dự án sau dùng IP).
+- **Sửa** (cùng commit với mục này):
+  1. Prompt DEV nói CI test ở image nào, bằng lệnh gì, chỉ có cái lệnh cài (`ci_test_note`, agent_runner.py). Lệnh
+     test mặc định cài thêm `requirements.txt` khi có (`DEFAULT_TEST_COMMAND`); app mẫu có `requirements.txt`,
+     Dockerfile cài nó và `COPY . .` (trước chỉ copy `app.py`). Dự án đã tạo (TDL) giữ lệnh cũ: prompt bảo dùng thư
+     viện chuẩn.
+  2. Commit mới của MR có status `pending` ngay (mr_ci.test_head, trước khi build có slot); `mr_get` thấy CI "none"
+     thì khởi động build luôn, không chờ watcher.
+  3. Danh sách MR đọc approval + note review cho từng MR (song song), badge không còn "awaiting review" sai. Note đọc
+     30 cái mới nhất (trước là 30 cái cũ nhất).
+  4. Spec + code chung một MR là thiết kế, giữ nguyên; BA không tự mở MR khi ticket còn code (DEV mở, đặt tên theo
+     việc ticket làm). Tin nhắn cuối của agent là báo cáo ngắn, không suy nghĩ thành tiếng.
+- Thử: 80 test pass + test Docker thật; lệnh test mới chạy thật trong `python:3.13-slim` với `requests` trong
+  `requirements.txt`.
+
 ### 2026-12-28: Platform build thay Jenkins, sandbox bỏ Kata (commit 89bac71)
 
 - **CI "Platform build"** (`backend/app/services/builder.py`), lựa chọn CI đầu tiên (mặc định) trên form; Jenkins vẫn

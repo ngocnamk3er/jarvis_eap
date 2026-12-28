@@ -67,6 +67,8 @@ async def test_head(project: dict[str, Any], mr: Any) -> bool:
         if not mr.sha or mr.pipeline != "none" or (project["id"], mr.sha) in _started:
             return False
         _started.add((project["id"], mr.sha))
+        # Shown on the MR at once, before the build gets a slot: no "no CI" window after a push.
+        await builder.post_status(project, mr.sha, "pending", "queued")
         builder.start_mr(project, deploy_config(project) or {}, mr.sha, mr.source_branch)
         return True
     job = _mr_job(project)

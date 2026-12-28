@@ -296,6 +296,22 @@ async def repo_note(ctx: TurnContext) -> str:
     )
 
 
+def ci_test_note(deploy: dict[str, Any] | None) -> str:
+    """For DEV: where and how CI runs the tests, so a test does not lean on what only the sandbox has."""
+    test = ((deploy or {}).get("pipeline") or {}).get("ctx") or {}
+    cmd = test.get("test_command") or ""
+    if not cmd or cmd == "true":
+        return ""
+    return (
+        f"CI tests each MR head in a fresh `{test.get('test_image') or 'python:3.13-slim'}` container, as a user "
+        f"without root, with: `{cmd}`. It has only what that command installs, not what your sandbox has: a test "
+        "that imports anything else fails in CI though it passes for you."
+        + (" Put every package the app or its tests need in requirements.txt." if "requirements.txt" in cmd else
+           " Use only the standard library and what that command installs.")
+        + " Run the same command in your sandbox before you push.\n"
+    )
+
+
 def spec_flow(role: str, branch_hint: str, ctx: TurnContext) -> str:
     """How a role uses the project specification in the repository (docs/spec)."""
     slugs = {mcp_slug(m) for m in ctx.enabled_mcps}
@@ -314,8 +330,10 @@ def spec_flow(role: str, branch_hint: str, ctx: TurnContext) -> str:
             f"origin && git checkout -B {branch_hint} origin/{main}, or the ticket's branch if it already exists), "
             "edit the Markdown in docs/spec/ (rules with IDs, acceptance criteria, API, UI), add a line to "
             "docs/spec/changelog.md, commit and `git push -u origin <branch>`. DEV continues on the same branch, so "
-            "spec and code reach main together in one merge request; for a change that is only spec, open the merge "
-            "request yourself with mr_create. Put the branch name and the spec files you changed in the Jira ticket.\n"
+            "spec and code reach main together in one merge request, which DEV opens when the code is ready: when the "
+            "ticket needs code, do not open it yourself, hand off to DEV. Only for a change that is spec alone, open "
+            "the merge request yourself with mr_create. Put the branch name and the spec files you changed in the "
+            "Jira ticket.\n"
         )
         if spec_tools.MERMAID_SLUG in slugs:
             text += ("Diagrams in the text are ```mermaid blocks (flowchart, sequenceDiagram, stateDiagram-v2, "
@@ -327,8 +345,10 @@ def spec_flow(role: str, branch_hint: str, ctx: TurnContext) -> str:
                      "draw.io XML; draw_io__search_shapes finds icon styles) and save_as=<that path>, then link it "
                      "from the Markdown like [Deployment](diagrams/deployment.drawio).\n")
     elif role == "DEV":
-        text += ("If the BA pushed the ticket's branch with the spec change, continue on that branch. When your code "
-                 "changes documented behaviour, update docs/spec on the same branch.\n")
+        text += ("If the BA pushed the ticket's branch with the spec change, continue on that branch and open the "
+                 "merge request for both (title: what the ticket delivers, not only the spec); if one is already open "
+                 "for that branch, push to it and set nothing up again. When your code changes documented behaviour, "
+                 "update docs/spec on the same branch.\n")
     elif role == "REVIEWER":
         text += ("Review the code against docs/spec as well as the ticket (repo_read_file reads it at the MR branch): "
                  "behaviour that differs from the spec, or a behaviour change without the matching spec change, is a "
@@ -627,6 +647,11 @@ async def _execute_code_tool(name: str, args: dict[str, Any], ctx: TurnContext) 
         iid = int(args.get("iid") or 0) if name != "repo_read_file" else 0
         if name == "mr_get":
             mr = await code.get_mr(iid)
+            if mr.state == "opened" and mr.pipeline == "none":  # a push the platform has not seen yet: test it now
+                from app.services import mr_ci
+
+                if await mr_ci.test_head(code.project, mr):
+                    mr.pipeline = "running"
             notes = "\n".join(f"- [{n['kind']}] {n['author']}: {n['body'][:600]}" for n in mr.notes[-8:])
             log = f"\nCI log (end):\n{mr.pipeline_log[-1500:]}" if mr.pipeline_log else ""
             spec = spec_review.agent_line(await spec_review.status(code.project["id"], code, mr))
@@ -777,6 +802,7 @@ async def _run_llm_agent(
                 "mr_create, then hand off to REVIEWER. When review asks for changes, fix them on the same branch and "
                 "push again: the MR and its CI update.\n"
             )
+            code_flow += ci_test_note(ctx.deploy)
         elif ctx.code and agent_cfg["role"] == "REVIEWER":
             code_flow = (
                 "Review flow: find this ticket's open MR with mr_list, read it with mr_get (CI result) and mr_diff; "
@@ -860,7 +886,8 @@ async def _run_llm_agent(
             f"{jira_how}"
             "Use tools when helpful. Record meaningful progress on the ticket as a Jira comment.\n"
             f"{handoff_rule}"
-            "Respond concisely with clear next steps."
+            "Your final message is the report the human reads: what you did, the result, and what comes next. "
+            "Keep it short. Do not think aloud in it, quote these instructions or change your mind mid-message."
         )
 
     tools = _openai_tool_specs(ctx.enabled_mcps, ctx.jira_key, ctx.mode, ctx.role, has_code=ctx.code is not None,

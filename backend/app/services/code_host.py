@@ -204,14 +204,14 @@ class RestGitLab:
 
     async def _to_mr(self, m: dict[str, Any], detail: bool) -> MergeRequest:
         sha = m.get("sha") or ""
-        notes: list[dict[str, Any]] = []
-        approved: list[str] = []
-        if detail:
-            raw = await self._req("GET", f"/merge_requests/{m['iid']}/notes", params={"sort": "asc", "per_page": 30}) or []
-            notes = [{"author": n["author"]["username"], "body": n["body"], "created_at": n["created_at"],
-                      "kind": "system" if n.get("system") else "comment"} for n in raw]
-            appr = await self._req("GET", f"/merge_requests/{m['iid']}/approvals") or {}
-            approved = [a["user"]["username"] for a in appr.get("approved_by", [])]
+        # The list needs the review state too (its badges), so notes and approvals are read for every MR; the
+        # list asks for all its MRs at once (list_mrs).
+        raw, appr = await asyncio.gather(
+            self._req("GET", f"/merge_requests/{m['iid']}/notes", params={"sort": "desc", "per_page": 30}),
+            self._req("GET", f"/merge_requests/{m['iid']}/approvals"))
+        notes = [{"author": n["author"]["username"], "body": n["body"], "created_at": n["created_at"],
+                  "kind": "system" if n.get("system") else "comment"} for n in reversed(raw or [])]
+        approved = [a["user"]["username"] for a in (appr or {}).get("approved_by", [])]
         jira_key = self.project.get("jira_project_key") or ""
         return MergeRequest(
             iid=m["iid"], title=m["title"], description=m.get("description") or "", source_branch=m["source_branch"],
@@ -219,7 +219,7 @@ class RestGitLab:
             issue_key=issue_key_for(m["title"], m["source_branch"], jira_key), url=m.get("web_url", ""), sha=sha,
             pipeline=await self._pipeline(sha), approved_by=approved,
             changes_requested=any(n["body"].startswith("**Changes requested**") for n in notes[-5:]),
-            merged_by=((m.get("merged_by") or {}).get("username", "")), notes=notes,
+            merged_by=((m.get("merged_by") or {}).get("username", "")), notes=notes if detail else [],
             pipeline_log=_build_log(self.project_id, sha) if detail else "",
         )
 
