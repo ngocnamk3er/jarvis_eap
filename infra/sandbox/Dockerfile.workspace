@@ -1,4 +1,5 @@
-# Image of a member's workspace sandbox: the upstream agent-sandbox runtime (the :8888 API the router talks to)
+# jarvis-ws:<version> (backend setting sandbox_image). Build a new tag for every change: see README.md,
+# "The workspace image". Image of a member's workspace sandbox: the upstream agent-sandbox runtime (the :8888 API the router talks to)
 # plus the tools a developer agent needs (incl. Node + npm for front-end work, iproute2 for `ss`). The base is pinned by digest so a rebuild cannot change the runtime.
 ARG BASE=us-central1-docker.pkg.dev/k8s-staging-images/agent-sandbox/python-runtime-sandbox@sha256:1ba60c793e7bd628ca6c21cac7204823cdde7869305b3923086c8a2b5ca96c69
 FROM ${BASE}

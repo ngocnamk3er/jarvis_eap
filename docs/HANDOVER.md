@@ -466,6 +466,10 @@ Test backend: **38 passed** (`cd backend && .venv/bin/python -m pytest -q tests`
 
 ## 5. Bẫy đã biết
 
+- **Image sandbox `jarvis-ws:0.3`** là máy làm việc của agent (runtime `:8888` + git, Node 20, pytest, user uid
+  1000), build **trong node `kata-poc`**, không qua registry. Đổi công cụ: build **tag mới** rồi đặt
+  `SANDBOX_IMAGE` trong `backend/.env`; sandbox **đã có giữ image cũ** (nằm trong template của từng `Sandbox`), phải
+  patch từng cái. Chi tiết: `infra/sandbox/README.md`, mục "The workspace image". `0.1`/`0.2` còn trong node, không dùng.
 - GitLab (8929, 2224, 5050) và Jenkins (8080, 50000) nghe trên **mọi interface**, không chỉ loopback. GitLab cần
   vì ArgoCD/sandbox gọi qua `192.168.77.1` / `192.168.67.1`; Jenkins thì không. Máy ra mạng chung thì chặn bằng
   firewall hoặc bind vào các địa chỉ đó.

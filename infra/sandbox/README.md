@@ -30,6 +30,48 @@ sandbox ──git over HTTP, the project's token──▶ GitLab (localhost beco
 - Deleting the server row **suspends** the pod and keeps the Sandbox and its volume. Removing them is a
   manual `kubectl -n jarvis-ws delete sandbox ws-…` once the member's files are no longer wanted.
 
+## The workspace image (`jarvis-ws`)
+
+Every sandbox pod runs one image, `jarvis-ws:<version>` (setting `sandbox_image`, default `jarvis-ws:0.3`). It is
+the agents' machine, not the product's: the apps a project deploys are built from the project's own Dockerfile by its
+CI. It has nothing to do with the image registry either.
+
+What is in it ([Dockerfile.workspace](Dockerfile.workspace)):
+
+| Part | What for |
+|---|---|
+| Base `python-runtime-sandbox` (agent-sandbox), pinned by digest | The runtime API on `:8888` the router sends commands to (`POST /execute`, files); Python 3. Pinned so a rebuild cannot change it. |
+| git, curl, make, jq, file, zip/unzip, less, procps, openssh-client, iproute2 | What a developer agent's shell needs (`git push`, `curl` an environment, `ss -ltn` for a preview port). |
+| Node 20 + npm | Front-end work (`npm install`, `npm run dev` for a preview). |
+| pytest | Running a project's tests (pip constrained to the runtime's own packages, so they stay as they are). |
+| User `jarvis`, uid/gid 1000, HOME `/workspace/.home` | The pod runs as uid 1000 (`runAsNonRoot`); git, ssh and pip need a name for it. HOME is on the volume, so a git config or a pip `--user` install survives a restart. |
+
+It is built **inside the `kata-poc` node** (install step 6), so pods find it there (`imagePullPolicy: IfNotPresent`)
+and no registry is involved; `docker images` on this machine does not show it, `minikube -p kata-poc image ls` does.
+
+To change it (a tool the agents miss):
+
+```bash
+cd infra/sandbox
+# edit Dockerfile.workspace, then build a NEW tag (never rebuild an existing one: pods keep whatever they started with)
+minikube -p kata-poc image build -t jarvis-ws:0.4 -f Dockerfile.workspace .
+# backend/.env: SANDBOX_IMAGE=jarvis-ws:0.4, restart the backend
+```
+
+New sandboxes get the new image. **Existing ones keep theirs**: the image is in each `Sandbox`'s pod template, set when
+it was created. To move one (its volume, so the clone and HOME, stays):
+
+```bash
+kubectl --context kata-poc -n jarvis-ws patch sandbox <ws-srv-…> --type json \
+  -p '[{"op":"replace","path":"/spec/podTemplate/spec/containers/0/image","value":"jarvis-ws:0.4"}]'
+# then suspend and resume it (Sandboxes page, or operatingMode Suspended → Running) so a new pod starts
+kubectl --context kata-poc -n jarvis-ws get sandbox \
+  -o jsonpath='{range .items[*]}{.metadata.name} {.spec.podTemplate.spec.containers[0].image}{"\n"}{end}'
+```
+
+On 2026-12-28 all six sandboxes run `jarvis-ws:0.3`. The node also holds `jarvis-ws:0.1` and `0.2`, earlier builds
+nothing uses (`minikube -p kata-poc image rm jarvis-ws:0.1 jarvis-ws:0.2` frees their space).
+
 ## Preview: open a web server running in a sandbox
 
 A front-end dev server, an API, Storybook or a test report started inside a sandbox opens in the browser at its
