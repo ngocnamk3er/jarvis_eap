@@ -15,6 +15,7 @@ and sandboxes itself when the project is created.
 | [sandbox](sandbox/README.md) | minikube `kata-poc`: a locked-down sandbox pod per agent, sandbox router, workspace image, Preview | router `192.168.67.2:30880` | no: `minikube start` + remount `/dev/shm` |
 | [mermaid](mermaid/README.md) | Mermaid MCP (BA, DEV check their diagrams) | `127.0.0.1:1122/mcp` | yes |
 | [drawio](drawio/README.md) | draw.io MCP (BA, DEV make `.drawio`) and the viewer of the Specification page | MCP `127.0.0.1:3001/mcp`, viewer `127.0.0.1:8095` | yes |
+| [playwright](playwright/README.md) | Playwright MCP: a headless browser the TESTER drives on the environments | `127.0.0.1:8931/mcp` | yes |
 | [penpot](penpot/README.md) | Penpot + its MCP (BA draws wireframes), and the bridge tab | UI `localhost:9001`, MCP `127.0.0.1:4401/mcp` | Penpot yes; bridge no (`node bridge.mjs`) |
 | [backup](backup/backup-data.sh) | Encrypted backup of the database, `backend/data` and every `.env` to the GitHub branch `backup-data` | run by hand | — |
 
@@ -34,7 +35,8 @@ In this order (each README has the commands):
    its token in `deploy/.env`.
 4. **sandbox**: minikube `kata-poc` (no Kata since 2026-12-28), agent-sandbox, the router (token in `sandbox/.env` and
    `backend/.env`), the workspace image; connect `kata-poc` to the `pay-mvp` network (`--ip 192.168.77.3`).
-5. **mermaid**, **drawio**, and **penpot** if the projects use it.
+5. **mermaid**, **drawio**, **playwright** (before creating a Dev project: the TESTER's browser), and **penpot** if
+   the projects use it.
 6. The platform: `backend/.env` (model key, `DATABASE_URL`, `SANDBOX_ROUTER_TOKEN`), backend, Jira MCP, frontend:
    `README.md` at the top and `docs/HANDOVER.md`, section 3, which also has the order after every reboot.
 

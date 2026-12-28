@@ -7,7 +7,8 @@ Cập nhật: **2026-12-28**. Một kịch bản, đi hết luồng của nền 
 
 - Hệ thống đã bật theo `docs/HANDOVER.md` mục 3 (Postgres, backend :8000, Jira MCP :8011, frontend :3000, GitLab,
   cluster `kata-poc`). `curl -s localhost:8000/api/health` phải có `"llm_configured":true`.
-- Playwright MCP chạy ở :8931 (lệnh trong `README.md`, "Optional services"): TESTER dùng nó để bấm thử giao diện.
+- Playwright MCP chạy ở :8931 (container `infra/playwright`, `docker ps | grep playwright-mcp`): TESTER dùng nó để
+  bấm thử giao diện.
 - Một **setup token GitLab** (Owner/Maintainer trên group cha, hoặc root; scope `api`). Thu hồi sau bước 1.
 - Làm trên dự án **mới**, không làm trên dự án đã có. Kịch bản dùng key `QD` và dải cổng `30200-30219` (2026-12-28 đã
   dùng: key `TODO`, `TDL`, `QA`, `QB`, `QC`; cổng `30120`–`30199`). Lần sau chọn key và dải cổng còn trống:

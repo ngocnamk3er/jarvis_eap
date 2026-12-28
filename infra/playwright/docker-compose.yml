@@ -1,0 +1,20 @@
+# Playwright MCP: a headless Chromium the TESTER agent drives (open pages, click, type, screenshots). Loopback only, no
+# token. The browser may open only the allowed origins: every port of the environments' hosts. See README.md.
+name: playwright
+
+services:
+  playwright-mcp:
+    image: mcr.microsoft.com/playwright/mcp:v0.0.88
+    container_name: playwright-mcp
+    # The image's entrypoint is tini + `node /app/cli.js --headless --browser chromium --no-sandbox`; these are added.
+    command:
+      - --isolated
+      - --port=8931
+      - --host=0.0.0.0
+      - --caps=vision
+      - --image-responses=allow
+      # Docker CD on this machine (192.168.67.1:<node port>) and the ArgoCD cluster pay-mvp (192.168.77.2:<node port>).
+      # A project whose Environment URL uses another host adds it here, then: docker compose up -d
+      - --allowed-origins=http://192.168.67.1:*;http://192.168.77.2:*
+    ports: ["127.0.0.1:8931:8931"]
+    restart: unless-stopped

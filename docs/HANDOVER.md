@@ -82,7 +82,7 @@ docker inspect kata-poc --format '{{json .NetworkSettings.Networks}}' | grep -q 
 (cd frontend && npm run dev)
 (cd backend && .venv/bin/uvicorn app.preview:app --host 127.0.0.1 --port 8102)
 (cd infra/penpot/bridge && set -a && . ../.env && set +a && node bridge.mjs)
-# Playwright MCP cho TESTER: lệnh đầy đủ trong README.md, mục "Optional services"
+# Playwright MCP cho TESTER: container infra/playwright (tự chạy lại sau khi khởi động máy)
 ```
 
 Kiểm tra nhanh:
@@ -167,7 +167,8 @@ xong (Jira MCP đã tách ra :8011 nên agent vẫn dùng được Jira).
      tác; orchestrator ghi tiêu chí chưa kiểm vào báo cáo cuối.
   3. **Template Dev có ô "Browser for the Tester"** (Playwright MCP cho TESTER), form chọn sẵn (`default` của slot,
      `public()` giữ lại). Dịch vụ Playwright MCP (:8931) phải chạy khi tạo dự án; `--allowed-origins` thêm
-     `http://192.168.67.1:*` và `http://192.168.77.2:*` (README, "Optional services"). Dự án đã tạo không có
+     `http://192.168.67.1:*` và `http://192.168.77.2:*`. Chạy bằng container `infra/playwright` (trước đó là
+     `npx` trên máy). Dự án đã tạo không có
      Playwright (tool cố định theo template).
 - **Đã thử bỏ rồi gỡ:** platform tự merge (token Maintainer riêng) — anh quyết giữ người merge. Cột
   `projects.git_merge_token` còn trong Postgres (rỗng, không dùng).
