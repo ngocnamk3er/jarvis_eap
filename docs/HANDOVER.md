@@ -152,7 +152,7 @@ xong (Jira MCP đã tách ra :8011 nên agent vẫn dùng được Jira).
 
 ## 4. Đã làm
 
-### 2026-12-28: Chạy thử dự án Todolist (TDL) từ đầu, sửa 4 lỗi tìm thấy
+### 2026-12-28: Chạy thử dự án Todolist (TDL) từ đầu, sửa 4 lỗi tìm thấy (commit 2a8c941)
 
 - **Chạy thử** qua form thật: Mock Jira, GitLab tạo repo mới (token root tạm, đã thu hồi), Platform build, Docker CD
   (`http://localhost:{node_port}`, cổng 30120-30139), 4 agent BA/DEV/REVIEWER/TESTER. Setup xong ~10 s, build #1
@@ -161,7 +161,7 @@ xong (Jira MCP đã tách ra :8011 nên agent vẫn dùng được Jira).
   build #4 pass → `@reviewer` approve. MR !1 **chờ Tech Lead duyệt spec + người merge** (chưa merge). Đã build nhánh
   thành container riêng và bấm thử giao diện: thêm / xong / xoá / lọc đều chạy, dữ liệu trong bộ nhớ.
   URL env đặt `localhost` nên TESTER trong sandbox không mở được app (form có nhắc; dự án sau dùng IP).
-- **Sửa** (cùng commit với mục này):
+- **Sửa** (commit 2a8c941):
   1. Prompt DEV nói CI test ở image nào, bằng lệnh gì, chỉ có cái lệnh cài (`ci_test_note`, agent_runner.py). Lệnh
      test mặc định cài thêm `requirements.txt` khi có (`DEFAULT_TEST_COMMAND`); app mẫu có `requirements.txt`,
      Dockerfile cài nó và `COPY . .` (trước chỉ copy `app.py`). Dự án đã tạo (TDL) giữ lệnh cũ: prompt bảo dùng thư
