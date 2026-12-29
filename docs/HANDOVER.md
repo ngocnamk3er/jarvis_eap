@@ -151,7 +151,7 @@ xong (Jira MCP đã tách ra :8011 nên agent vẫn dùng được Jira).
 
 ## 4. Đã làm
 
-### 2026-12-29: Agent không còn `cat docs/spec/README.md` khi dự án chưa có spec
+### 2026-12-29: Agent không còn `cat docs/spec/README.md` khi dự án chưa có spec (commit d028df2)
 
 - Triệu chứng: chat `@po` ở dự án mới (QD), thẻ live hiện `cat /workspace/repo/docs/spec/README.md` → ERR. Do
   `spec_flow` dặn mọi agent có repo "docs/spec/README.md is the index… read before you work", mà repo mới không có
