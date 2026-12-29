@@ -151,6 +151,14 @@ xong (Jira MCP đã tách ra :8011 nên agent vẫn dùng được Jira).
 
 ## 4. Đã làm
 
+### 2026-12-29: Gõ "@" trong ô chat gợi ý agent (commit 94769cc)
+
+- `frontend/src/components/MentionInput.tsx` thay ô chat của thread (`WorkspaceView`): gõ `@` hiện các agent dự án đang
+  bật (thứ tự PO, PM, BA, DEV, REVIEWER, TESTER, DEVOPS, PENTEST), lọc theo đầu tag / alias (`@qa`, `@review`, `@ops`,
+  `@security`) / chữ trong tên agent; ↑↓, Enter hoặc Tab chèn `@role `, Esc đóng; khi danh sách mở Enter không gửi.
+  Tag lấy theo `ROLE_MENTION_MAP` (`agent_runner.py`): thêm role mới thì sửa cả hai chỗ.
+- Thử trên app thật (dự án QC), không gửi tin nào.
+
 ### 2026-12-29: Kịch bản test đi hết luồng người dùng, có sẵn prompt (commit c43fd12, 1153888, 798fcbe, 87c58f5)
 
 - `docs/TEST_SCENARIO.md` viết lại: dự án mới `QD` (cổng `30200-30219`) bật PO, BA, DEV, REVIEWER, TESTER → mô tả dự án
