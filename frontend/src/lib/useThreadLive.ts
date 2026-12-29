@@ -42,13 +42,26 @@ export function useThreadLive(projectId: string, threadKey: string, onMessage: (
           setRuns((rs) => update(rs, ev.run, (r) => withItems(r, (it) => [...it, { kind: "text", text: "" }])));
           break;
         case "text":
+        case "thinking": {
+          const kind = ev.type;
           setRuns((rs) =>
             update(rs, ev.run, (r) =>
               withItems(r, (it) => {
                 const last = it[it.length - 1];
-                return last?.kind === "text"
-                  ? [...it.slice(0, -1), { kind: "text", text: last.text + ev.delta }]
-                  : [...it, { kind: "text", text: ev.delta }];
+                return last?.kind === kind
+                  ? [...it.slice(0, -1), { kind, text: last.text + ev.delta }]
+                  : [...it, { kind, text: ev.delta }];
+              }),
+            ),
+          );
+          break;
+        }
+        case "rethink":
+          setRuns((rs) =>
+            update(rs, ev.run, (r) =>
+              withItems(r, (it) => {
+                const from = it.findLastIndex((x) => x.kind === "tool") + 1;
+                return [...it.slice(0, from), ...it.slice(from).map((x) => (x.kind === "text" ? { kind: "thinking" as const, text: x.text } : x))];
               }),
             ),
           );

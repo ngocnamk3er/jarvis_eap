@@ -361,6 +361,7 @@ export interface ThreadMessage {
 /** One agent turn going on in a thread, as GET …/threads/{key}/live streams it (backend services/live.py). */
 export type LiveItem =
   | { kind: "text"; text: string } // what the model wrote in one call, growing token by token
+  | { kind: "thinking"; text: string } // the model's thinking (a field of its own or <think> tags)
   | { kind: "tool"; tool: string; hint: string; running: boolean; summary?: string; ok?: boolean; output?: string;
       images?: string[] };
 
@@ -378,6 +379,8 @@ export type LiveEvent =
   | ({ type: "run_start" } & LiveRun)
   | { type: "model_start"; run: string }
   | { type: "text"; run: string; delta: string }
+  | { type: "thinking"; run: string; delta: string }
+  | { type: "rethink"; run: string } // the text since the last tool call was thinking
   | { type: "step_start"; run: string; tool: string; hint: string }
   | { type: "step"; run: string; tool: string; summary: string; ok: boolean; output: string; images: string[] }
   | { type: "run_end"; run: string; role: RoleType; error: string }

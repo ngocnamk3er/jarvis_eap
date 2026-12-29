@@ -20,6 +20,7 @@ and the API, outside the agent loop.
 from __future__ import annotations
 
 import asyncio
+import functools
 import weakref
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, NotRequired
@@ -37,6 +38,7 @@ from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from psycopg.rows import dict_row
 
 from app.config import settings
+from app.services.thinking import split_thinking
 
 ExecuteFn = Callable[[str, dict[str, Any]], Awaitable[tuple[bool, str, str]]]
 ImagesFn = Callable[[], Awaitable[list[BaseMessage]]]
@@ -136,6 +138,22 @@ class TurnLimits(AgentMiddleware):
         return await handler(request)
 
 
+class SplitThinking(AgentMiddleware):
+    """Takes the model's <think>…</think> out of its reply, into additional_kwargs["reasoning"], before the reply
+    joins the conversation: the saved message, the ticket and the next model call get only what it said."""
+
+    async def awrap_model_call(self, request: ModelRequest, handler):
+        response = await handler(request)
+        for message in getattr(response, "result", None) or []:
+            if isinstance(message, AIMessage) and isinstance(message.content, str):
+                thinking, answer = split_thinking(message.content)
+                if thinking:
+                    before = message.additional_kwargs.get("reasoning") or ""
+                    message.additional_kwargs["reasoning"] = f"{before}\n{thinking}".strip()
+                    message.content = answer
+        return response
+
+
 # ---------------------------------------------------------------------------------------------------- the turn
 
 
@@ -177,13 +195,41 @@ def _as_tools(specs: list[dict[str, Any]], execute: ExecuteFn,
     return [make(s) for s in specs]
 
 
-def chat_model(model: str) -> BaseChatModel:
+def _with_reasoning(message: Any, fields: dict[str, Any]) -> None:
+    """The thinking an endpoint sent in a field of its own, which langchain-openai drops: `reasoning` (OpenRouter)
+    or `reasoning_content` (vLLM, DeepSeek). Kept in additional_kwargs["reasoning"] (see services/thinking.py)."""
+    reasoning = fields.get("reasoning") or fields.get("reasoning_content")
+    if isinstance(reasoning, str) and reasoning and isinstance(message, AIMessage):
+        message.additional_kwargs["reasoning"] = reasoning
+
+
+@functools.cache
+def _reasoning_chat_openai() -> type:
     from langchain_openai import ChatOpenAI  # an OpenAI-compatible endpoint (OpenRouter by default)
 
+    class ReasoningChatOpenAI(ChatOpenAI):
+        def _convert_chunk_to_generation_chunk(self, chunk, default_chunk_class, base_generation_info):
+            gen = super()._convert_chunk_to_generation_chunk(chunk, default_chunk_class, base_generation_info)
+            choices = chunk.get("choices") or []
+            if gen is not None and choices:
+                _with_reasoning(gen.message, choices[0].get("delta") or {})
+            return gen
+
+        def _create_chat_result(self, response, generation_info=None):
+            result = super()._create_chat_result(response, generation_info)
+            data = response if isinstance(response, dict) else response.model_dump()
+            for gen, choice in zip(result.generations, data.get("choices") or []):
+                _with_reasoning(gen.message, choice.get("message") or {})
+            return result
+
+    return ReasoningChatOpenAI
+
+
+def chat_model(model: str) -> BaseChatModel:
     # streaming: the reply arrives token by token, which the thread shows live (services/live.py); the turn still
     # gets the whole message at the end, as before.
-    return ChatOpenAI(model=model, base_url=settings.llm_base_url, api_key=settings.llm_api_key,
-                      timeout=60, max_retries=1, streaming=True)
+    return _reasoning_chat_openai()(model=model, base_url=settings.llm_base_url, api_key=settings.llm_api_key,
+                                    timeout=60, max_retries=1, streaming=True)
 
 
 def _new_input(history: list[dict[str, Any]], role: str, state: dict[str, Any], asked_msg_id: str | None,
@@ -239,6 +285,7 @@ async def run_graph_turn(
             SummarizationMiddleware(llm, backend=StateBackend(), trigger=("tokens", SUMMARIZE_AT_TOKENS),
                                     keep=("messages", KEEP_MESSAGES)),
             limits,
+            SplitThinking(),  # innermost: the reply as the model gave it
         ],
         checkpointer=saver,
         name=f"{role.lower()}-agent",

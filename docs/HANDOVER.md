@@ -151,6 +151,19 @@ xong (Jira MCP đã tách ra :8011 nên agent vẫn dùng được Jira).
 
 ## 4. Đã làm
 
+### 2026-12-29: Tách phần thinking của model (cách của jarvis-backend)
+
+- Hai kiểu model trả thinking, như `ThinkingChatOpenAI` + `ThinkingParser` bên jarvis-backend:
+  - **trường riêng** `reasoning` (OpenRouter) / `reasoning_content` (vLLM, DeepSeek): `langchain-openai` 1.6 bỏ
+    cả hai; `chat_model` (`agent_graph.py`) dùng lớp con giữ lại vào `additional_kwargs["reasoning"]`;
+  - **tag** `<think>…</think>` trong chữ: `backend/app/services/thinking.py` (parser theo token, giữ lại nửa tag).
+    Thêm so với jarvis-backend: chỉ có `</think>` (template Qwen mở `<think>` trong prompt) thì phần trước nó là
+    thinking (sự kiện live `rethink` đổi phần chữ đã hiện); `<think>` không đóng thì phần còn lại là thinking.
+- Middleware `SplitThinking` (trong cùng) bỏ thinking khỏi câu trả lời trước khi vào hội thoại: tin nhắn lưu, ticket và
+  lượt gọi model sau chỉ có câu trả lời. Thẻ live hiện thinking riêng (nghiêng, nhạt; thu gọn "Thought · N chars").
+- Thinking **không lưu** cùng tin nhắn cuối (jarvis-frontend có lưu); chưa thử với model thật (OpenRouter 402, Qwen ở
+  máy công ty): khi chạy Qwen, xem thẻ live có tách đúng không.
+
 ### 2026-12-29: Xem agent làm việc trực tiếp (stream từng tool call + token), Penpot không bị cắt, cheat sheet cho BA (commit faf515d)
 
 - **Live view.** `backend/app/services/live.py` là hub pub/sub trong process: mỗi lượt agent (`_run_llm_agent`) mở một

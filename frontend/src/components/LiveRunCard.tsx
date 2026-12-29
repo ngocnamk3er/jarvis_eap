@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { Loader2, Wrench } from "lucide-react";
+import { Brain, Loader2, Wrench } from "lucide-react";
 import type { LiveRun } from "@/lib/api";
 
 /** Tool calls some models write out as text (DeepSeek's <｜DSML｜tool_calls> markup), also while half written. */
@@ -23,7 +23,7 @@ export function LiveRunCard({ run, badge }: { run: LiveRun; badge: Record<string
 
   const items = run.items
     .map((it) => (it.kind === "text" ? { ...it, text: it.text.replace(TOOL_MARKUP, "").trim() } : it))
-    .filter((it) => it.kind === "tool" || it.text);
+    .filter((it) => it.kind === "tool" || it.text.trim());
   const last = items[items.length - 1];
   const tools = run.items.filter((i) => i.kind === "tool").length;
 
@@ -44,7 +44,9 @@ export function LiveRunCard({ run, badge }: { run: LiveRun; badge: Record<string
       {items.length === 0 && <div className="text-[11px] text-[var(--text-muted)]">Thinking…</div>}
       <div className="space-y-2">
         {items.map((it, i) =>
-          it.kind === "text" ? (
+          it.kind === "thinking" ? (
+            <Thinking key={i} text={it.text.trim()} live={it === last && !run.ended} />
+          ) : it.kind === "text" ? (
             <div
               key={i}
               className={`text-xs leading-relaxed whitespace-pre-wrap ${it === last ? "" : "text-[var(--text-muted)]"}`}
@@ -94,5 +96,35 @@ export function LiveRunCard({ run, badge }: { run: LiveRun; badge: Record<string
         )}
       </div>
     </div>
+  );
+}
+
+/** The model's thinking: while it goes on, its latest lines in a small box; once the model moved on, folded away. */
+function Thinking({ text, live }: { text: string; live: boolean }) {
+  const label = (
+    <span className="flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wide">
+      <Brain className="w-3 h-3" /> {live ? "Thinking" : `Thought · ${text.length.toLocaleString()} chars`}
+    </span>
+  );
+  if (live) {
+    return (
+      <div className="text-[var(--text-muted)]">
+        {label}
+        <div className="mt-1 max-h-28 overflow-hidden flex flex-col-reverse border-l-2 border-[var(--border)] pl-2">
+          <div className="text-[11px] italic leading-relaxed whitespace-pre-wrap">
+            {text}
+            <span className="inline-block w-1.5 h-3 ml-0.5 align-middle bg-[var(--text-muted)] animate-pulse" />
+          </div>
+        </div>
+      </div>
+    );
+  }
+  return (
+    <details className="text-[var(--text-muted)]">
+      <summary className="cursor-pointer list-none">{label}</summary>
+      <div className="mt-1 max-h-60 overflow-y-auto border-l-2 border-[var(--border)] pl-2 text-[11px] italic leading-relaxed whitespace-pre-wrap">
+        {text}
+      </div>
+    </details>
   );
 }

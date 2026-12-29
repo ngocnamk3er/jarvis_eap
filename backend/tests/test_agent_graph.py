@@ -228,3 +228,103 @@ def test_a_cut_tool_output_says_so_and_a_tool_can_have_a_longer_limit(ckpt):
     results = [m.text for m in llm.requests[-1][0] if isinstance(m, ToolMessage)]
     assert results[0] == "x" * 4000 + "\n[output cut at 4000 of 9000 characters]"  # the default limit, and it says so
     assert results[1] == long_output  # Penpot's guide reaches the model whole
+
+
+# ---------------------------------------------------------------------------------------------------- thinking
+
+
+class Reasoning(Streaming):
+    """Streams the thinking in a field of its own first (as OpenRouter's `reasoning` / vLLM's `reasoning_content`
+    arrive once agent_graph.chat_model kept them), then the text."""
+
+    def _stream(self, messages, stop=None, run_manager=None, **kwargs):
+        from langchain_core.messages import AIMessageChunk
+        from langchain_core.outputs import ChatGenerationChunk
+
+        reasoning = self.replies[0].additional_kwargs.get("reasoning", "") if self.replies else ""
+        for i in range(0, len(reasoning), 5):
+            chunk = ChatGenerationChunk(message=AIMessageChunk(content="",
+                                                               additional_kwargs={"reasoning": reasoning[i:i + 5]}))
+            if run_manager:
+                run_manager.on_llm_new_token("", chunk=chunk)
+            yield chunk
+        yield from super()._stream(messages, stop=stop, run_manager=run_manager, **kwargs)
+
+
+def _thinking_and_text(run) -> list[tuple[str, str]]:
+    return [(i["kind"], i["text"]) for i in run.items if i["kind"] != "tool" and i["text"]]
+
+
+def test_think_tags_are_shown_as_thinking_and_kept_out_of_the_reply(ckpt, monkeypatch):
+    executed: list = []
+    first = AIMessage("<think>The tests failed, run them again.</think>Running the tests.",
+                      tool_calls=[{"name": "bash", "args": {"command": "pytest"}, "id": "c1"}])
+    llm = Streaming(replies=[first, AIMessage("<think>\nAll green.\n</think>\n\nAll tests pass now.")], streaming=True)
+    turn, run, events = _live_run(llm, executed, monkeypatch)
+    assert turn.text == "All tests pass now."  # the saved message
+    assert _thinking_and_text(run) == [("thinking", "The tests failed, run them again."), ("text", "Running the tests."),
+                                       ("thinking", "\nAll green.\n"), ("text", "All tests pass now.")]
+    assert "<" not in "".join(e.get("delta", "") for e in events)  # no piece of a tag reached the browser
+    # The next model call is given the reply without the thinking, which is kept aside.
+    replied = [m for m in llm.requests[-1][0] if isinstance(m, AIMessage)]
+    assert replied[0].content == "Running the tests."
+    assert replied[0].additional_kwargs["reasoning"] == "The tests failed, run them again."
+
+
+def test_a_reply_with_only_the_closing_tag_was_thinking_up_to_it(ckpt, monkeypatch):
+    # Qwen's chat template opens <think> in the prompt, so the reply has only </think>.
+    llm = Streaming(replies=[AIMessage("Check the spec first.</think>Spec checked, nothing to change.")],
+                    streaming=True)
+    turn, run, events = _live_run(llm, [], monkeypatch)
+    assert turn.text == "Spec checked, nothing to change."
+    assert "rethink" in [e["type"] for e in events]
+    assert _thinking_and_text(run) == [("thinking", "Check the spec first."), ("text", "Spec checked, nothing to change.")]
+
+
+def test_thinking_in_a_field_of_its_own_is_shown_as_thinking(ckpt, monkeypatch):
+    reply = AIMessage("Done.", additional_kwargs={"reasoning": "Nothing left to do."})
+    turn, run, events = _live_run(Reasoning(replies=[reply], streaming=True), [], monkeypatch)
+    assert turn.text == "Done."
+    assert _thinking_and_text(run) == [("thinking", "Nothing left to do."), ("text", "Done.")]
+
+
+def test_a_model_that_does_not_stream_still_has_its_thinking_split_off(ckpt, monkeypatch):
+    turn, run, events = _live_run(Scripted(replies=[AIMessage("<think>hmm</think>Done.")]), [], monkeypatch)
+    assert turn.text == "Done."
+    assert _thinking_and_text(run) == [("thinking", "hmm"), ("text", "Done.")]
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("plain answer", ("", "plain answer")),
+    ("<think>a</think>b", ("a", "b")),
+    ("a</think>b", ("a", "b")),  # <think> was in the prompt
+    ("<think>cut off mid-thought", ("cut off mid-thought", "")),
+    ("x <think>a</think> y", ("a", "x y")),
+    ("use a <b> tag", ("", "use a <b> tag")),
+])
+def test_split_thinking(text, expected):
+    from app.services.thinking import split_thinking
+
+    assert split_thinking(text) == expected
+
+
+def test_a_tag_split_over_tokens_is_held_back_until_it_is_whole():
+    from app.services.thinking import ThinkingParser
+
+    parser = ThinkingParser()
+    pieces = [p for tok in ["Hi <th", "ink>pl", "an</th", "ink>ok <", "b>"] for p in parser.feed(tok)] + parser.flush()
+    assert [p for p in pieces if p[1]] == [("text", "Hi "), ("thinking", "pl"), ("thinking", "an"), ("text", "ok "),
+                                           ("text", "<b>")]
+
+
+def test_chat_model_keeps_the_thinking_field_langchain_drops():
+    from langchain_core.messages import AIMessageChunk
+
+    llm = agent_graph.chat_model("some/model")
+    for field in ("reasoning", "reasoning_content"):
+        chunk = {"choices": [{"index": 0, "delta": {"role": "assistant", "content": "", field: "step 1"}}]}
+        gen = llm._convert_chunk_to_generation_chunk(chunk, AIMessageChunk, {})
+        assert gen.message.additional_kwargs["reasoning"] == "step 1"
+        whole = {"choices": [{"index": 0, "finish_reason": "stop",
+                              "message": {"role": "assistant", "content": "Done.", field: "step 1"}}]}
+        assert llm._create_chat_result(whole).generations[0].message.additional_kwargs["reasoning"] == "step 1"
