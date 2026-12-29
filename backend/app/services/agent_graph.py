@@ -195,8 +195,9 @@ def _as_tools(specs: list[dict[str, Any]], execute: ExecuteFn,
 
         async def run(**kwargs: Any) -> str:
             async with lock:
-                _, _, output = await execute(name, kwargs)
-                return cut_output(output, limit)
+                ok, _, output = await execute(name, kwargs)
+                text = cut_output(output, limit)
+                return text if ok else f"[FAILED] {text}"  # the model sees only this text, not the ok flag
 
         return StructuredTool.from_function(
             coroutine=run, name=name, description=fn.get("description") or name,

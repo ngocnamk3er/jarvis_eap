@@ -347,9 +347,10 @@ async def repo_note(ctx: TurnContext) -> str:
     return (
         f"Repository: the workspace root {root} is already a clone of the project repository{where}: origin "
         f"{origin}, now on branch {branch}{dated}, default branch {main}. Nobody updates this clone for you: "
-        "others merge to it between your turns. Start with `git fetch origin`; on "
+        "others merge to it between your turns. Start with `git fetch --prune origin`; on "
         f"{main} with no changes of your own, `git pull --ff-only` before you read files; on another branch, "
-        f"`git log --oneline HEAD..origin/{main}` shows what you lack. "
+        f"`git log --oneline HEAD..origin/{main}` shows what you lack. A merged MR's branch is deleted on GitLab: "
+        f"do not reuse it (git pull on it fails), start new work on a new branch from origin/{main}. "
         "Your sandbox and its clone are yours alone: the other agents (BA, DEV, TESTER...) each work in a sandbox "
         "of their own and cannot see your files, branches or ports (only a human can open a port of yours, through "
         "Servers → Preview). They see only what you push to GitLab, write in Jira, or say in the thread. Commit and "
@@ -571,7 +572,9 @@ async def _execute_tool(name: str, args: dict[str, Any], ctx: TurnContext) -> tu
             return False, "Out of scope", (f"Refused: {', '.join(outside[:3])} is outside this project's scope "
                                            f"({', '.join(ctx.scope)}). Only those hosts may be tested.")
         res = await run_command_on_server(server, cmd, extra_env=ctx.git_env)
-        out = (res.stdout + ("\n" + res.stderr if res.stderr else "")).strip() or f"(exit {res.exit_code})"
+        out = (res.stdout + ("\n" + res.stderr if res.stderr else "")).strip()
+        if res.exit_code or not out:  # the model sees this, not the ok flag: a failure must show in the text
+            out = f"{out}\n(exit {res.exit_code})".strip()
         return res.exit_code == 0, f"{server['name']}: $ {cmd}", out
 
     if name.startswith("jira_"):
@@ -924,6 +927,11 @@ async def _execute_code_tool(name: str, args: dict[str, Any], ctx: TurnContext) 
                     mr.pipeline = "running"
             notes = "\n".join(f"- [{n['kind']}] {n['author']}: {n['body'][:600]}" for n in mr.notes[-8:])
             log = f"\nCI log (end):\n{mr.pipeline_log[-1500:]}" if mr.pipeline_log else ""
+            if mr.state == "opened" and await code.changed_file_count(mr.source_branch) == 0:
+                log += (f"\nNO CHANGES: this merge request changes no file against {mr.target_branch}, so its CI "
+                        "result is an old commit's and merging it does nothing. The work it names is not on its "
+                        "branch: it must be pushed there, or the MR closed and one opened from the branch with the "
+                        "work.")
             return True, f"MR !{iid}: CI {mr.pipeline}", (
                 f"{mr.line()}\nAuthor: {mr.author} · head {mr.sha[:10]}\n{mr.description}\n"
                 f"Notes:\n{notes or '(none)'}{log}"
@@ -1071,7 +1079,9 @@ async def _run_llm_agent(
                 f"from an up-to-date "
                 f"{ctx.code.default_branch} on a branch named like {branch_hint} "
                 f"(git fetch origin && git checkout -B <branch> origin/{ctx.code.default_branch}, or keep using the "
-                "ticket's branch if it exists). Commit, `git push -u origin <branch>`, open a merge request with "
+                "ticket's branch while its MR is open; once merged, GitLab deletes it). Commit, `git push -u origin "
+                f"<branch>`, check that `git log --oneline origin/{ctx.code.default_branch}..<branch>` lists your "
+                "commits, open a merge request with "
                 "mr_create, then hand off to REVIEWER. When review asks for changes, fix them on the same branch and "
                 "push again: the MR and its CI update.\n"
                 "Web pages: a test that only finds the right text in the HTML does not show the page works. Before "
@@ -1174,6 +1184,9 @@ async def _run_llm_agent(
             "Messages marked [colleague] come from other role agents working on this project; they are not yours. "
             f"{jira_how}"
             "Use tools when helpful. Record meaningful progress on the ticket as a Jira comment.\n"
+            "A tool result that starts with [FAILED] did not do what you asked; for commands chained with &&, the "
+            "ones after the failing command did not run. Fix it or report it as failed: never report, hand off or "
+            "build on a step whose result you have not seen succeed.\n"
             f"{handoff_rule}"
             "Your final message is the report the human reads: what you did, the result, and what comes next. "
             "Keep it short. Do not think aloud in it, quote these instructions or change your mind mid-message."

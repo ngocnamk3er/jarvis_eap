@@ -151,6 +151,26 @@ xong (Jira MCP đã tách ra :8011 nên agent vẫn dùng được Jira).
 
 ## 4. Đã làm
 
+### 2026-12-29: Không còn MR rỗng đi lọt pipeline; model thấy được lệnh fail
+
+- Gặp ở máy công ty: MR !3 (`QD-1-spec`, head đã nằm trong main) và !4 (`DEV-REPAIR-TIMEOUT`, nhánh 0 commit) được
+  tạo, "CI passed" (status `jarvis-ci` cũ trên commit đã test), REVIEWER approve, orchestrator chờ merge; fix thật nằm
+  trên nhánh khác không có MR.
+- Nguyên nhân: `create_mr` chỉ kiểm nhánh có trên GitLab; `mr_ci.test_head` không test lại commit đã có status; và
+  model **không nhận được** cờ `ok` của tool (chỉ UI thấy ERR) — `git checkout X && git pull` fail mà model chỉ thấy
+  "Switched to branch 'X'" + một dòng `fatal`. Nhánh `QD-1-spec` đã bị GitLab xoá khi merge MR !1
+  (`remove_source_branch`), clone local vẫn còn nên checkout được, pull thì fail.
+- Sửa:
+  - `RestGitLab.changed_file_count` (compare API, từ merge base): `create_mr` từ chối nhánh không đổi file nào so
+    với main, kèm hướng dẫn; `propose_files` coi như main đã có.
+  - `mr_get` ghi "NO CHANGES" cho MR mở mà rỗng; `mr_diff` rỗng bảo REVIEWER request changes.
+  - Kết quả tool fail gửi cho model bắt đầu bằng `[FAILED]`, bash thêm `(exit N)`; system prompt: sau `&&` các lệnh
+    không chạy, không báo cáo/bàn giao bước chưa thấy thành công.
+  - Prompt: `git fetch --prune origin`; nhánh của MR đã merge bị xoá, làm tiếp trên nhánh mới từ `origin/main`; DEV
+    kiểm `git log origin/main..<branch>` trước `mr_create`.
+- Chưa thử compare API trên GitLab thật (chỉ fake trong test). Chưa sửa: orchestrator gọi `wait_for human` thay vì
+  tự `mr_list` (cần log lượt đó).
+
 ### 2026-12-29: Cheat sheet Penpot nói rõ `storage` sống bao lâu và dùng chung với ai (commit a3d8d86)
 
 - Thử trên Penpot local: `storage` của `execute_code` nằm trong tab Penpot của bridge, mọi BA mọi dự án dùng chung

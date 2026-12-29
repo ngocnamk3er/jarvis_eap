@@ -398,12 +398,15 @@ def test_gitlab_client_requests(monkeypatch, client):
     gl = RestGitLab(project)
     assert gl.api == "http://gitlab:8929/api/v4/projects/demo%2Fpay" and gl.remote_url == "http://gitlab:8929/demo/pay.git"
     calls = []
-    state = {"mr": "opened"}
+    state = {"mr": "opened", "diffs": [{"new_path": "app.py"}]}
 
     async def fake_req(method, url, **kw):
         calls.append((method, url, kw))
         if url.startswith("/repository/branches/"):
             return {"commit": {"id": "abc123"}}
+        if url == "/repository/compare":
+            assert kw["params"] == {"from": "main", "to": kw["params"]["to"]}
+            return {"commits": [], "diffs": state["diffs"]}
         if url == "/merge_requests" and method == "GET":
             return []
         if url == "/merge_requests" and method == "POST":
@@ -435,6 +438,14 @@ def test_gitlab_client_requests(monkeypatch, client):
         asyncio.run(gl.merge(7, "someone"))  # merging happens in GitLab, by a maintainer
     with pytest.raises(CodeHostError):
         asyncio.run(gl.create_mr("main", "t", "d", "a", ""))
+    # a branch whose commits are all on main already (or that has none) would make an empty MR, its CI an old
+    # commit's green: refused, and nothing is posted
+    state["diffs"], posts = [], len([c for c in calls if c[0] == "POST"])
+    with pytest.raises(CodeHostError, match="nothing to merge"):
+        asyncio.run(gl.create_mr("PAY-2-y", "PAY-2: y", "d", "Dev Agent", "PAY-2"))
+    assert len([c for c in calls if c[0] == "POST"]) == posts
+    assert asyncio.run(gl.changed_file_count("PAY-2-y")) == 0
+    assert "nothing to review" in asyncio.run(gl.diff(7))  # an empty MR's diff says so to the reviewer
 
     assert asyncio.run(gl.sync()) == []  # still open
     state["mr"] = "merged"

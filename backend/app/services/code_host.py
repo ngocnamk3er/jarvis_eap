@@ -199,6 +199,12 @@ class RestGitLab:
         b = await self._req("GET", f"/repository/branches/{quote(branch, safe='')}")
         return b["commit"]["id"] if b else None
 
+    async def changed_file_count(self, source: str) -> int | None:
+        """How many files <source> changes against the default branch, as its merge request would show them (GitLab's
+        compare from the merge base). 0: an MR from it would be empty. None: GitLab cannot compare them."""
+        c = await self._req("GET", "/repository/compare", params={"from": self.default_branch, "to": source})
+        return len(c.get("diffs") or []) if isinstance(c, dict) else None
+
     async def post_status(self, sha: str, state: str, name: str, description: str = "") -> None:
         """Put a CI result on a commit (the platform's own CI; Jenkins posts its own)."""
         await self._req("POST", f"/statuses/{sha}", data={"state": state, "name": name,
@@ -248,6 +254,14 @@ class RestGitLab:
             raise CodeHostError(f"Open the MR from a feature branch (got {source}).")
         if not await self.branch_sha(source):
             raise CodeHostError(f"Branch {source} is not on GitLab yet. Push it first: git push -u origin {source}")
+        if await self.changed_file_count(source) == 0:  # GitLab opens an empty MR, and its old head's CI shows green
+            main = self.default_branch
+            raise CodeHostError(
+                f"Branch {source} has nothing to merge: on GitLab it changes no file against {main} (its commits, "
+                f"if any, are on {main} already), so its merge request would be empty. Commit your changes on "
+                f"{source} and push them, then call mr_create again; `git fetch origin && git diff --stat "
+                f"origin/{main}...origin/{source}` shows what GitLab has. If your work is on another branch, open "
+                "the merge request from that branch.")
         existing = await self._req("GET", "/merge_requests", params={"state": "opened", "source_branch": source}) or []
         m = existing[0] if existing else await self._req("POST", "/merge_requests", json={
             "source_branch": source, "target_branch": self.default_branch, "title": title,
@@ -281,7 +295,7 @@ class RestGitLab:
             await self._req("POST", "/repository/commits", json={
                 "branch": branch, **({} if on_branch else {"start_branch": main}), "commit_message": title,
                 "actions": actions, "author_name": author})
-        elif not on_branch:
+        elif not on_branch or await self.changed_file_count(branch) == 0:
             return None  # main already has them
         return await self.create_mr(branch, title, description, author, "")
 
@@ -316,7 +330,8 @@ class RestGitLab:
         if len(text) > DIFF_LIMIT:  # said, so the model reads the rest of a file instead of asking for the diff again
             return (text[:DIFF_LIMIT] + f"\n[diff cut at {DIFF_LIMIT} characters; changed files: "
                     + ", ".join(f["new_path"] for f in files) + ". Read the rest with repo_read_file.]")
-        return text or "(no changes)"
+        return text or (f"(no changes: this merge request changes no file against {self.default_branch}, so there "
+                        "is nothing to review or merge. Its work is not on its branch: request changes and say so.)")
 
     async def changed_files(self, iid: int) -> list[str]:
         files = await self._diff_files(iid, 100)

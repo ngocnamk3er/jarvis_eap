@@ -230,6 +230,31 @@ def test_a_cut_tool_output_says_so_and_a_tool_can_have_a_longer_limit(ckpt):
     assert results[1] == long_output  # Penpot's guide reaches the model whole
 
 
+def test_the_model_is_told_when_a_tool_failed(ckpt):
+    """The ok flag goes to the UI only: a failed command whose output reads like progress ("Switched to branch")
+    must still say it failed, or the model reports it as done."""
+    llm = Scripted(replies=[bash_call("git checkout x && git pull", 1), bash_call("ls", 2), AIMessage("done")])
+
+    async def execute(name, args):
+        if args["command"] == "ls":
+            return True, name, "app.py"
+        return False, name, "Switched to branch 'x'\nfatal: couldn't find remote ref x\n(exit 1)"
+
+    async def go():
+        try:
+            return await agent_graph.run_graph_turn(
+                thread_id="proj:PAY-1:DEV", role="DEV", model="scripted", system_prompt="You are DEV.",
+                tool_specs=SPECS, execute=execute, history=[], user_message="merge it", asked_msg_id=None,
+                to_chat=history_messages, max_rounds=24, warn_before=1, llm=llm)
+        finally:
+            await agent_graph.close_checkpointer()
+
+    asyncio.run(go())
+    results = [m.text for m in llm.requests[-1][0] if isinstance(m, ToolMessage)]
+    assert results[0].startswith("[FAILED] Switched to branch") and results[0].endswith("(exit 1)")
+    assert results[1] == "app.py"
+
+
 # ---------------------------------------------------------------------------------------------------- thinking
 
 
