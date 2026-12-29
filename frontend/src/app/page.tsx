@@ -360,6 +360,7 @@ export default function PlatformPage() {
               threadKey={threadKey}
               onSelectThread={setThreadKey}
               activeMember={activeMember}
+              agents={agents}
               servers={servers}
               selectedServerId={selectedServerId}
               onSelectServer={setSelectedServerId}

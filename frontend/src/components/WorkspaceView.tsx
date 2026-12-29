@@ -16,10 +16,12 @@ import {
   Terminal as TerminalIcon,
   Wrench,
 } from "lucide-react";
+import { MentionInput } from "@/components/MentionInput";
 import { OrchestratorBar } from "@/components/OrchestratorBar";
 import {
   api,
   PROJECT_THREAD,
+  type AgentConfig,
   type ExecResult,
   type JiraIssue,
   type Member,
@@ -38,6 +40,7 @@ interface Props {
   threadKey: string;
   onSelectThread: (key: string) => void;
   activeMember: Member;
+  agents: AgentConfig[]; // the project's agents: what "@" offers in the chat box
   servers: ServerItem[];
   selectedServerId: string;
   onSelectServer: (id: string) => void;
@@ -72,6 +75,7 @@ export function WorkspaceView({
   threadKey,
   onSelectThread,
   activeMember,
+  agents,
   servers,
   selectedServerId,
   onSelectServer,
@@ -388,7 +392,7 @@ export function WorkspaceView({
         <div className="flex-1 overflow-y-auto p-4 space-y-3.5">
           {messages.length === 0 && (
             <div className="text-xs text-[var(--text-muted)] text-center py-10">
-              No messages yet. Ask your agent, or tag <code>@dev</code>, <code>@tester</code>, <code>@devops</code> to hand off.
+              No messages yet. Ask your agent, or type <code>@</code> to pick an agent to talk to.
             </div>
           )}
           {messages.map((m) =>
@@ -506,16 +510,17 @@ export function WorkspaceView({
             ))}
           </div>
           <div className="flex gap-2">
-            <input
+            <MentionInput
               value={input}
-              onChange={(e) => setInput(e.target.value)}
-              onKeyDown={(e) => e.key === "Enter" && sendChat()}
+              onChange={setInput}
+              onSubmit={() => sendChat()}
+              agents={agents}
+              badge={ROLE_BADGE}
               placeholder={
                 isProjectThread
-                  ? "Ask about the project, e.g. what is blocked in Jira?"
-                  : `Work on ${threadKey}, tag @ba/@dev/@reviewer/@tester/@devops, or type 'run: docker ps'...`
+                  ? "Ask about the project, or type @ to talk to one agent (e.g. @po)"
+                  : `Work on ${threadKey}, type @ to pick an agent, or 'run: docker ps'...`
               }
-              className="flex-1 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-xs focus:outline-none focus:border-[var(--accent)]"
             />
             <button
               disabled={sending}
