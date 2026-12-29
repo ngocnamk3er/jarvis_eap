@@ -151,7 +151,7 @@ xong (Jira MCP đã tách ra :8011 nên agent vẫn dùng được Jira).
 
 ## 4. Đã làm
 
-### 2026-12-29: Agent tự fetch, và biết sandbox của mình không ai khác thấy
+### 2026-12-29: Agent tự fetch, và biết sandbox của mình không ai khác thấy (commit a32382d)
 
 - Clone trong sandbox chỉ được kéo **một lần** (`sandbox.provision`, khi sandbox được tạo; file
   `~/.jarvis-provisioned` chặn lần sau) và không ai cập nhật nó. BA/DEV vẫn mới nhờ prompt bắt `git fetch && checkout
