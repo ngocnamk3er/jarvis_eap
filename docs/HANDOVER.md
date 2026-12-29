@@ -151,7 +151,7 @@ xong (Jira MCP đã tách ra :8011 nên agent vẫn dùng được Jira).
 
 ## 4. Đã làm
 
-### 2026-12-29: Cheat sheet Penpot nói rõ `storage` sống bao lâu và dùng chung với ai
+### 2026-12-29: Cheat sheet Penpot nói rõ `storage` sống bao lâu và dùng chung với ai (commit a3d8d86)
 
 - Thử trên Penpot local: `storage` của `execute_code` nằm trong tab Penpot của bridge, mọi BA mọi dự án dùng chung
   (còn khoá từ lần thử hôm trước), khởi động lại bridge thì rỗng; bản thiết kế vẫn còn.
