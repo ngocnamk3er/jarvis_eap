@@ -316,7 +316,8 @@ def _openai_tool_specs(enabled_mcps: list[dict[str, Any]], jira_key: str = "", m
 # origin, then the current branch (also when it has no commit yet: a clone of an empty repository), or the
 # commit when HEAD is detached
 REPO_CHECK = ("git rev-parse --is-inside-work-tree >/dev/null 2>&1 && git remote get-url origin "
-              "&& { git symbolic-ref --short -q HEAD || git rev-parse --short HEAD; }")
+              "&& { git symbolic-ref --short -q HEAD || git rev-parse --short HEAD; } "
+              "&& { git log -1 --format=%cI 2>/dev/null || echo -; }")  # the date of the commit checked out
 
 
 def _without_userinfo(url: str) -> str:
@@ -340,10 +341,20 @@ async def repo_note(ctx: TurnContext) -> str:
                 "Do not clone it or set up git credentials yourself: tell the human to press Code → Set up, and "
                 "do the parts of the task that need no code until then.\n")
     origin, branch = _without_userinfo(out[0]), out[1]
+    dated = f" (its last commit is from {out[2]})" if len(out) > 2 and out[2] != "-" else ""
     where = f" ({ctx.code.web_url})" if getattr(ctx.code, "web_url", "") else ""
+    main = ctx.code.default_branch
     return (
         f"Repository: the workspace root {root} is already a clone of the project repository{where}: origin "
-        f"{origin}, now on branch {branch}, default branch {ctx.code.default_branch}. git is set up to fetch and "
+        f"{origin}, now on branch {branch}{dated}, default branch {main}. Nobody updates this clone for you: "
+        "others merge to it between your turns. Start with `git fetch origin`; on "
+        f"{main} with no changes of your own, `git pull --ff-only` before you read files; on another branch, "
+        f"`git log --oneline HEAD..origin/{main}` shows what you lack. "
+        "Your sandbox and its clone are yours alone: the other agents (BA, DEV, TESTER...) each work in a sandbox "
+        "of their own and cannot see your files, branches or ports (only a human can open a port of yours, through "
+        "Servers → Preview). They see only what you push to GitLab, write in Jira, or say in the thread. Commit and "
+        "push before you hand off, and point to branches, commits and MRs (with their GitLab links), never to paths "
+        "or ports in your sandbox. git is set up to fetch and "
         "to push branches with the project's credentials: do not configure credentials, and never read, print or "
         "copy ~/.git-credentials or any token. Work on merge requests only through the mr_* tools, not by calling "
         "the code host's API (curl) yourself. For links in Jira or in your reply, use the URLs mr_create and mr_get "

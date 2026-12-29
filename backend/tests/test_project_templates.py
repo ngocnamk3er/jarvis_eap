@@ -427,6 +427,14 @@ def test_agents_are_told_what_their_workspace_holds(tmp_path, monkeypatch):
     note = asyncio.run(repo_note(ctx))
     assert "already a clone" in note and "origin http://192.168.67.1:8929/shop/shop-demo.git" in note
     assert "on branch" in note and "glpat-secret" not in note and "~/.git-credentials" in note
+    # the clone is never refreshed by the platform: the agent is told to fetch, and how old its checkout is
+    assert "Nobody updates this clone" in note and "`git fetch origin`" in note and "git pull --ff-only" in note
+    assert "last commit is from" not in note  # no commit yet
+    # other agents see only what reaches GitLab, Jira or the thread
+    assert "yours alone" in note and "Commit and push before you hand off" in note
+    subprocess.run(["git", "-C", str(ws), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q",
+                    "--allow-empty", "-m", "start"], check=True)
+    assert "on branch main (its last commit is from 20" in asyncio.run(repo_note(ctx))
 
     assert asyncio.run(repo_note(TurnContext(jira=None, jira_key="SHOP", server=server, role="REVIEWER", code=code))) == ""
     assert asyncio.run(repo_note(TurnContext(jira=None, jira_key="SHOP", server=server, role="DEV"))) == ""

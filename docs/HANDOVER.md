@@ -151,6 +151,19 @@ xong (Jira MCP đã tách ra :8011 nên agent vẫn dùng được Jira).
 
 ## 4. Đã làm
 
+### 2026-12-29: Agent tự fetch, và biết sandbox của mình không ai khác thấy
+
+- Clone trong sandbox chỉ được kéo **một lần** (`sandbox.provision`, khi sandbox được tạo; file
+  `~/.jarvis-provisioned` chặn lần sau) và không ai cập nhật nó. BA/DEV vẫn mới nhờ prompt bắt `git fetch && checkout
+  -B … origin/main`; PO/TESTER thì đọc bản cũ (không thấy spec BA đã merge).
+- Chọn cách agent tự làm (không để platform fetch hộ): `repo_note` giờ ghi ngày commit đang checkout (`REPO_CHECK`
+  thêm `git log -1 --format=%cI`) và dặn `git fetch origin`; trên nhánh mặc định không có thay đổi riêng thì
+  `git pull --ff-only`; nhánh khác thì `git log HEAD..origin/<main>`.
+- Cùng chỗ: sandbox và clone là của riêng agent; agent khác chỉ thấy cái đã push lên GitLab, ghi vào Jira hoặc viết
+  trong thread. Commit + push trước khi handoff, trỏ tới nhánh / commit / MR (link GitLab), không trỏ tới đường dẫn
+  hay cổng trong sandbox (cổng chỉ người mở được qua Servers → Preview).
+- Áp dụng cho mọi role có shell (REVIEWER và Orchestrator không có shell).
+
 ### 2026-12-29: Agent không còn `cat docs/spec/README.md` khi dự án chưa có spec (commit d028df2)
 
 - Triệu chứng: chat `@po` ở dự án mới (QD), thẻ live hiện `cat /workspace/repo/docs/spec/README.md` → ERR. Do
