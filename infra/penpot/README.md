@@ -61,9 +61,28 @@ Tools: `high_level_overview`, `execute_code` (JavaScript against the Penpot plug
 - `PENPOT_BOT_MCP_KEY`: the bot's MCP key (Penpot access token of type `mcp`). It is also stored in the platform DB
   as the BA's "Penpot MCP" credential (Agent Studio → URL param `userToken`), shown masked.
 
-The bot owns the design file "Pay-Core — BA designs" in its Drafts. To look at the designs as yourself,
-register your own account at http://localhost:9001 (email verification is off) and have the bot invite you to its
-team, or log in as the bot.
+The bot's Drafts hold two design files:
+
+| File | What | Open in the bridge |
+|---|---|---|
+| "Jarvis — BA designs" | The BA's file since 2026-12-29 (created empty for the projects after Pay-Core) | Yes, Page 1 |
+| "Pay-Core — BA designs" | The old file: `PAY-…` boards on Page 1, and the page "EAP × Jarvis — tích hợp" (EAP design) | No, kept as it is |
+
+To look at the designs as yourself, register your own account at http://localhost:9001 (email verification is off)
+and have the bot invite you to its team, or log in as the bot.
+
+## The design file: `bridge/target.json`
+
+`target.json` tells the bridge which file to keep open: `teamId`, `fileId` and `pageId` make the workspace URL
+`http://localhost:9001/#/workspace?team-id=…&file-id=…&page-id=…`; `projectId` (the bot's Drafts) is only kept as a
+record. Every Penpot MCP call runs in that tab, so the BA draws in that file, on that page. The platform has no
+Penpot file per project: all projects that pick Penpot share this one.
+
+To use another file:
+
+1. Log in to http://localhost:9001 as the bot, create or open the file, go to the page the BA should draw on.
+2. Copy `team-id`, `file-id` and `page-id` from the address bar into `target.json`.
+3. Restart the bridge (it reads `target.json` only when it starts) and check its log shows `mcp status: connected`.
 
 ## Start / stop
 

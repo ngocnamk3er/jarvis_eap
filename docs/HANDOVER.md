@@ -55,7 +55,7 @@ mock, chat + checkpoint agent, luật môi trường, các lần duyệt. Tiến
 | 4 | Deploy Jarvis lên server/cluster chung để người khác dùng | anh | Hiện chỉ chạy trên máy này; preview cần tên miền wildcard (`preview_domain`). |
 | 5 | Cho TESTER mở Preview (kiểm thử nhánh trước khi merge) | anh | Cần cấp vé cho agent + thêm origin vào Playwright MCP. |
 | 6 | Chạy `infra/backup/backup-data.sh` lần đầu sau khi chuyển Postgres | anh | Nhánh `backup-data` còn là bản SQLite trước 2026-12-25 (bản cuối có SHOP + Pay-Core); chạy lại sẽ thay bằng DB hiện tại (chỉ có TODO). Script đẩy lên GitHub. |
-| 7 | Penpot cho dự án mới | anh | Bridge (`infra/penpot/bridge`) đang tắt và `target.json` vẫn trỏ file thiết kế thời Pay-Core: dự án chọn Penpot cần một file của nó và bridge mở file đó. Dự án TODO không dùng Penpot. |
+| 7 | Penpot cho dự án mới | anh | 2026-12-29: đã tạo file "Jarvis — BA designs" (Drafts của bot) và `target.json` trỏ sang nó; file cũ "Pay-Core — BA designs" giữ nguyên. Mọi dự án chọn Penpot vẫn dùng chung một file (board phân biệt bằng key); file riêng cho từng dự án thì platform phải tạo file và bridge phải mở nhiều tab — chưa làm. Bridge là process thường: khởi động lại máy phải chạy lại. |
 
 Đã quyết: môi trường app chỉ qua Jenkins + ArgoCD (không còn server môi trường giả). Các hướng đã bàn nếu làm sau: ops console dạng sandbox + RBAC theo namespace; pod app chạy
 Kata bằng `runtimeClassName` trong Deployment. **Không** dùng `Sandbox` cho môi trường app: đã thử, controller không

@@ -104,8 +104,8 @@ Với mỗi ticket:
 Kiểm thiết kế ở 4.2b:
 
 - **Penpot:** mở `http://localhost:9001`, đăng nhập bằng tài khoản bot (`PENPOT_BOT_EMAIL` / `PENPOT_BOT_PASSWORD` trong
-  `infra/penpot/.env`) hoặc tài khoản của bạn đã được mời vào team của bot. Mở file thiết kế (file bridge đang mở,
-  `infra/penpot/bridge/target.json`) → có board `QD-n …` cho từng màn hình của ticket, dựng bằng shape và text; board
+  `infra/penpot/.env`) hoặc tài khoản của bạn đã được mời vào team của bot. Mở file thiết kế **"Jarvis — BA designs"**
+  (file bridge đang mở, `infra/penpot/bridge/target.json`) → có board `QD-n …` cho từng màn hình của ticket, dựng bằng shape và text; board
   của ticket trước vẫn còn. Chỉ xem, không xoá board.
 - **Mermaid:** tab **Specification** → ô **Version** chọn MR đang mở (spec như sau khi merge) → khối Mermaid hiện thành
   hình. Hộp đỏ "Mermaid diagram does not parse" nghĩa là BA đã không kiểm sơ đồ đó.
