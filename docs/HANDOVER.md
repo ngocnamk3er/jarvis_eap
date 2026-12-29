@@ -151,7 +151,7 @@ xong (Jira MCP đã tách ra :8011 nên agent vẫn dùng được Jira).
 
 ## 4. Đã làm
 
-### 2026-12-29: Xem agent làm việc trực tiếp (stream từng tool call + token), Penpot không bị cắt, cheat sheet cho BA
+### 2026-12-29: Xem agent làm việc trực tiếp (stream từng tool call + token), Penpot không bị cắt, cheat sheet cho BA (commit faf515d)
 
 - **Live view.** `backend/app/services/live.py` là hub pub/sub trong process: mỗi lượt agent (`_run_llm_agent`) mở một
   run, đẩy `step_start` / `step` cho từng tool call, `model_start` / `text` cho từng token (callback `TokenStream`,
