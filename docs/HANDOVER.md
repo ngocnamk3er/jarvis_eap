@@ -1,6 +1,6 @@
 # Bàn giao — Jarvis Platform MVP
 
-Cập nhật: **2026-12-28**. Đọc mục 1–3 là đủ để làm tiếp; các mục sau dùng khi cần tra cứu. Kịch bản test (tạo dự án mới rồi chạy): `docs/TEST_SCENARIO.md`.
+Cập nhật: **2026-12-29**. Đọc mục 1–3 là đủ để làm tiếp; các mục sau dùng khi cần tra cứu. Kịch bản test (tạo dự án mới, mô tả dự án cho `@po`, chạy từng ticket; có sẵn prompt): `docs/TEST_SCENARIO.md`.
 
 ## 1. Tóm tắt
 
@@ -150,6 +150,14 @@ used", có thêm bước **First build** (build ngay `main`, app mẫu lên dev 
 xong (Jira MCP đã tách ra :8011 nên agent vẫn dùng được Jira).
 
 ## 4. Đã làm
+
+### 2026-12-29: Kịch bản test đi hết luồng người dùng, có sẵn prompt (commit c43fd12)
+
+- `docs/TEST_SCENARIO.md` viết lại: dự án mới `QD` (cổng `30200-30219`) bật PO, BA, DEV, REVIEWER, TESTER → mô tả dự án
+  cho `@po` trong Project thread (prompt dán sẵn, yêu cầu đúng 3 story) → chạy orchestrator lần lượt `QD-1..3`, người
+  merge ở giữa → tự bấm thử app. Kèm bảng prompt khi ticket bị kẹt. **Chưa chạy thử** (OpenRouter hết credit, 402).
+- `infra/playwright/README.md`: dung lượng image, và cách pull tag `-amd64` / `-arm64` khi Docker cũ báo
+  "OCI image index found".
 
 ### 2026-12-28: Chạy kịch bản test (QA, QB, QC), sửa REVIEWER / TESTER / DEV, Playwright mặc định (commit 90efdbe)
 
