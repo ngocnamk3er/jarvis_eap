@@ -76,6 +76,16 @@ Mỗi story ghi thêm phần "Thiết kế" cho BA:
 Không tạo ticket nào khác. Trả lời bằng danh sách key ticket vừa tạo.
 ```
 
+**Trong lúc PO làm (xem trực tiếp):** ngay dưới tin nhắn của bạn hiện một thẻ viền đứt `PO … working`:
+- mỗi tool call một dòng: đang chạy thì có vòng quay + lệnh/tham số chính (vd. `jira__createJiraIssue` + tên story), xong
+  thì hiện tóm tắt và **OK** / **ERR**, bấm vào xem output;
+- chữ của PO chảy ra từng đoạn, có con trỏ nhấp nháy ở cuối;
+- góc thẻ đếm số tool call và thời gian.
+
+Khi PO trả lời, thẻ biến mất và tin nhắn thật của PO hiện ra. Nếu lượt bị lỗi, thẻ cũng biến mất và trình duyệt hiện
+hộp thoại "Agent call failed". Mở cùng thread ở tab thứ hai (hoặc F5 giữa chừng) thì phải thấy cùng thẻ đó tiếp tục
+chạy. Không thấy thẻ mà chỉ thấy "Agent working…" tới cuối thì là streaming hỏng: ghi vào bảng kết quả.
+
 **Phải thấy (1–3 phút):** PO trả lời 3 key (`QD-1`, `QD-2`, `QD-3`); **Jira Board** có 3 ticket ở Backlog, mỗi ticket
 có acceptance criteria đánh số và phần "Thiết kế".
 
@@ -96,6 +106,7 @@ Với mỗi ticket:
 |---|---|---|
 | 4.1 | **Jira Board** → bấm ticket (hoặc Workspace → chọn ticket) → thanh tím → **Run orchestrator**. Không cần gõ gì | Bar hiện "Orchestrator is working", thread có dòng "Orchestrator delegated this ticket to BA" |
 | 4.2 | Chờ (~5–15 phút) | BA vẽ wireframe trên Penpot (thread có ảnh board, tên `QD-n <màn hình>`), viết spec trong `docs/spec/` có khối Mermaid (thread có ảnh sơ đồ đã render) và, với QD-1 / QD-3, file `docs/spec/diagrams/*.drawio` → DEV code + test trên cùng nhánh, **một MR** (tab **Code & Reviews**) → status `jarvis-ci` success (fail thì orchestrator tự giao DEV sửa) → REVIEWER approve (MR có "approved by") → bar "Orchestrator waits for a person to merge MR !n" |
+| 4.2a | Trong lúc chờ, mở thread của ticket | Mỗi agent orchestrator giao việc có một thẻ viền đứt riêng (BA, rồi DEV, REVIEWER…) chạy trực tiếp như ở bước 3: Penpot `execute_code` lỗi phải hiện **ERR**, không phải OK |
 | 4.2b | Kiểm thiết kế trong lúc chờ merge (xem dưới bảng) | Đủ wireframe, sơ đồ Mermaid và file .drawio mà ticket yêu cầu |
 | 4.3 | GitLab (`http://localhost:8929/qd/qd/-/merge_requests`) → đọc MR (spec + code) → **Merge** | **Deployments** có build mới success, `dev` chạy version mới (~1–2 phút) |
 | 4.4 | Chờ (~3–10 phút) | Orchestrator tự tỉnh, giao TESTER kiểm trên `http://192.168.67.1:30200` (thread có ảnh chụp trình duyệt), rồi kết thúc **done**; báo cáo cuối ghi tiêu chí nào chưa kiểm được (nếu có) |
@@ -156,6 +167,7 @@ Lỗi khác:
 | 1 Tạo dự án | | | |
 | 2 App mẫu lên dev | | | |
 | 3 PO chia 3 ticket | | | |
+| Xem trực tiếp (thẻ tool call + chữ chảy, F5 giữa chừng) | | | |
 | QD-1: tới chờ merge / thiết kế (Penpot, Mermaid, .drawio) / sau merge tới done / tự bấm thử | | | |
 | QD-2: tới chờ merge / thiết kế (Penpot, Mermaid) / sau merge tới done / tự bấm thử | | | |
 | QD-3: tới chờ merge / thiết kế (Penpot, Mermaid, .drawio) / sau merge tới done / tự bấm thử | | | |
