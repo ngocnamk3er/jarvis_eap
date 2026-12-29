@@ -151,6 +151,16 @@ xong (Jira MCP đã tách ra :8011 nên agent vẫn dùng được Jira).
 
 ## 4. Đã làm
 
+### 2026-12-29: MR không xoá nhánh nguồn khi merge nữa
+
+- `create_mr` đặt `remove_source_branch: False`. Trước đây GitLab xoá nhánh khi merge MR, clone trong sandbox vẫn còn
+  nhánh đó (và `origin/<nhánh>` khi fetch không prune), prompt lại bảo dùng lại nhánh của ticket → `git pull` fail
+  (ca MR !3 ở máy công ty). Giữ nhánh thì việc sửa tiếp trên nhánh của ticket chạy được.
+- Prompt DEV: dùng lại nhánh của ticket nếu sau `git fetch --prune origin` nó còn trên origin; prompt chung: nhánh do
+  người xoá trên GitLab (tick "Delete source branch" lúc merge) thì tạo nhánh mới từ `origin/main`.
+- MR tạo trước đó vẫn mang cờ xoá nhánh (cờ theo từng MR): bỏ tick lúc merge nếu muốn giữ. Nhánh cũ sẽ tích lại trên
+  GitLab, dọn tay khi cần.
+
 ### 2026-12-29: Không còn MR rỗng đi lọt pipeline; model thấy được lệnh fail (commit 4dff317)
 
 - Gặp ở máy công ty: MR !3 (`QD-1-spec`, head đã nằm trong main) và !4 (`DEV-REPAIR-TIMEOUT`, nhánh 0 commit) được

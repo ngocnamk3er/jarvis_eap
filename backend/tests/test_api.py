@@ -427,7 +427,7 @@ def test_gitlab_client_requests(monkeypatch, client):
     monkeypatch.setattr(gl, "_req", fake_req)
     mr = asyncio.run(gl.create_mr("PAY-1-x", "PAY-1: x", "d", "Dev Agent", "PAY-1"))
     post = next(c for c in calls if c[0] == "POST")
-    assert post[2]["json"]["target_branch"] == "main" and post[2]["json"]["remove_source_branch"] is True
+    assert post[2]["json"]["target_branch"] == "main" and post[2]["json"]["remove_source_branch"] is False
     assert mr.iid == 7 and mr.pipeline == "success" and mr.approved_by == ["lead"] and mr.issue_key == "PAY-1"
     # the list shows the review state too (its badges), without the notes themselves
     listed = asyncio.run(gl._to_mr({"iid": 7, "title": "PAY-1: x", "source_branch": "PAY-1-x", "target_branch": "main",

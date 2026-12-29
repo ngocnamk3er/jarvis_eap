@@ -265,7 +265,9 @@ class RestGitLab:
         existing = await self._req("GET", "/merge_requests", params={"state": "opened", "source_branch": source}) or []
         m = existing[0] if existing else await self._req("POST", "/merge_requests", json={
             "source_branch": source, "target_branch": self.default_branch, "title": title,
-            "description": f"{description}\n\n_Opened by {author} via Jarvis._", "remove_source_branch": True,
+            # The branch stays after the merge: an agent goes on with the ticket's branch (a fix after review or
+            # test), and one GitLab deleted under its clone made `git pull` fail where the agent did not look.
+            "description": f"{description}\n\n_Opened by {author} via Jarvis._", "remove_source_branch": False,
         })
         mr = await self._to_mr(m, detail=True)
         _record(self.project_id, {**mr.to_dict(), "issue_key": issue_key or mr.issue_key})
