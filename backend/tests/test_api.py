@@ -413,8 +413,10 @@ def test_gitlab_client_requests(monkeypatch, client):
             return {"iid": 7, "title": "PAY-1: x", "source_branch": "PAY-1-x", "target_branch": "main",
                     "state": state["mr"], "sha": "abc123", "merged_by": {"username": "lead"}}
         if url.endswith("/statuses"):
-            return [{"name": "jenkins", "status": "running", "created_at": "1"},
-                    {"name": "jenkins", "status": "success", "created_at": "2"}]
+            # Auto DevOps jobs no runner picks up stay pending; only the platform's own CI counts
+            return [{"name": "jenkins-ci", "status": "running", "created_at": "1"},
+                    {"name": "jenkins-ci", "status": "success", "created_at": "2"},
+                    *({"name": n, "status": "pending", "created_at": "3"} for n in ("build", "test", "secret_detection"))]
         if url.endswith("/approvals"):
             return {"approved_by": [{"user": {"username": "lead"}}]}
         return []

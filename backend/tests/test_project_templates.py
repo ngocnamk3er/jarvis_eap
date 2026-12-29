@@ -658,7 +658,8 @@ class _FakeGitLab:
         if path == "/projects" and method == "POST":
             group = next(g for g in self.groups.values() if g["id"] == body["namespace_id"])
             full = f"{group['full_path']}/{body['path']}"
-            self.projects[full] = {"id": 100 + len(self.projects), "path_with_namespace": full}
+            self.projects[full] = {"id": 100 + len(self.projects), "path_with_namespace": full,
+                                   "auto_devops_enabled": body.get("auto_devops_enabled", True)}  # GitLab's default
             return self.projects[full]
         if "branches" in parts:
             return {"name": parts[-1]} if (int(parts[1]), unquote(parts[-1])) in self.branches else None
@@ -702,6 +703,8 @@ def test_the_platform_makes_the_repositories_with_a_starter_app(client, monkeypa
     status = _wait_setup(client, proj["id"])
     repos = next(s for s in status["steps"] if s["id"] == "repos")
     assert repos["state"] == "done" and "group projects/shop, projects/shop/shop, projects/shop/shop-deploy" in repos["detail"]
+    # both repositories are made without Auto DevOps (GitLab would queue jobs no runner may run)
+    assert [gl.projects[p]["auto_devops_enabled"] for p in ("projects/shop/shop", "projects/shop/shop-deploy")] == [False, False]
 
     code, deploy = gl.projects["projects/shop/shop"]["id"], gl.projects["projects/shop/shop-deploy"]["id"]
     starter_files = {a["file_path"]: a["content"] for pid, c in gl.commits if pid == code for a in c["actions"]}
@@ -1332,3 +1335,29 @@ def test_agents_are_told_a_new_project_may_have_no_spec_yet():
     assert "`ls docs/spec` first" in po and "no spec yet, go on without it" in po
     ba = spec_flow("BA", "QD-1-expenses", ctx)
     assert "create it, and docs/spec/changelog.md, when they are missing" in ba
+
+
+def test_ci_counts_only_the_platforms_own_statuses():
+    import asyncio
+
+    from app.services import builder
+    from app.services.code_host import CI_STATUS_NAMES, RestGitLab
+
+    assert builder.STATUS_NAME in CI_STATUS_NAMES
+    gl = RestGitLab({"id": "p", "git_mode": "gitlab", "git_base_url": "http://gitlab", "git_project_path": "q/q",
+                     "git_token": "t", "git_default_branch": "main", "jira_project_key": "Q"})
+    auto_devops = [{"name": n, "status": "pending", "created_at": "2"}
+                   for n in ("build", "test", "code_quality", "container_scanning", "semgrep-sast", "secret_detection")]
+
+    def ci(statuses):
+        async def req(method, url, **kw):
+            return statuses
+        gl._req = req
+        return asyncio.run(gl._pipeline("abc"))
+
+    # the company GitLab: Auto DevOps on, no runner, jarvis-ci green -> green
+    assert ci([{"name": "jarvis-ci", "status": "success", "created_at": "1"}, *auto_devops]) == "success"
+    assert ci(auto_devops) == "none"  # no result of the platform's yet
+    assert ci([{"name": "jarvis-ci", "status": "running", "created_at": "1"},
+               {"name": "jarvis-ci", "status": "failed", "created_at": "3"}, *auto_devops]) == "failed"
+    assert ci([{"name": "jenkins-ci", "status": "running", "created_at": "1"}]) == "running"

@@ -151,6 +151,18 @@ xong (Jira MCP đã tách ra :8011 nên agent vẫn dùng được Jira).
 
 ## 4. Đã làm
 
+### 2026-12-29: CI không còn kẹt "running" vì job Auto DevOps của GitLab
+
+- Gặp ở máy công ty: MR !1 của QD có `jarvis-ci` success mà orchestrator chờ CI mãi. GitLab công ty bật Auto DevOps
+  mặc định; repo không có `.gitlab-ci.yml` nên GitLab sinh 6 job (build, test, code_quality, container_scanning,
+  semgrep-sast, secret_detection), không có runner nên pending mãi; `code_host._pipeline` đọc **mọi** status trên
+  commit nên kết luận "running". GitLab local không gặp: Auto DevOps của instance tắt, 0 runner.
+- `_pipeline` chỉ đọc `CI_STATUS_NAMES = ("jarvis-ci", "jenkins-ci")`; không có thì `none`. Orchestrator, `mr_get`
+  (REVIEWER) và danh sách MR đều qua hàm này.
+- `repo_setup` tạo repo code và `-deploy` với `auto_devops_enabled: False`; repo có sẵn thì không đụng.
+- Dự án đã tạo ở công ty (QD): bỏ tick Settings → CI/CD → Auto DevOps cho `qd` và `qd-deploy`, Cancel pipeline treo
+  của MR !1 (tắt Auto DevOps không huỷ pipeline đang có).
+
 ### 2026-12-29: Agent tự fetch, và biết sandbox của mình không ai khác thấy (commit a32382d)
 
 - Clone trong sandbox chỉ được kéo **một lần** (`sandbox.provision`, khi sandbox được tạo; file

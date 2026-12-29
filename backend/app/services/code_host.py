@@ -20,6 +20,8 @@ import httpx
 
 from app.db import get_conn, new_id, now_iso
 
+CI_STATUS_NAMES = ("jarvis-ci", "jenkins-ci")  # the platform's CI (builder.STATUS_NAME) and the Jenkins MR job
+
 BRANCH_RE = re.compile(r"^(?!-)[A-Za-z0-9._/-]{1,120}$")
 
 
@@ -203,10 +205,14 @@ class RestGitLab:
                                                           "description": description[:250]})
 
     async def _pipeline(self, sha: str) -> str:
+        """The commit's CI result, from the platform's own statuses only. GitLab puts other statuses on a commit too:
+        Auto DevOps (on by default in many GitLabs) makes jobs for a repository without .gitlab-ci.yml, and without a
+        GitLab Runner they stay pending forever, which would keep a green MR "running"."""
         statuses = await self._req("GET", f"/repository/commits/{sha}/statuses") or [] if sha else []
         latest: dict[str, str] = {}
         for s in sorted(statuses, key=lambda s: s.get("created_at") or ""):
-            latest[s.get("name") or "ci"] = s.get("status") or ""
+            if s.get("name") in CI_STATUS_NAMES:
+                latest[s["name"]] = s.get("status") or ""
         vals = set(latest.values())
         if not vals:
             return "none"

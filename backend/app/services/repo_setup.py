@@ -140,7 +140,9 @@ async def provision(base_url: str, token: str, parent: str, key: str, name: str,
         if not proj:
             proj = await gl.req("POST", "/projects", json={
                 "name": repo_name, "path": repo_name, "namespace_id": group["id"], "visibility": "private",
-                "initialize_with_readme": False, "default_branch": branch})
+                "initialize_with_readme": False, "default_branch": branch,
+                # no .gitlab-ci.yml: with Auto DevOps on, GitLab would make jobs that no runner may ever run
+                "auto_devops_enabled": False})
             done.append(path)
         projects[role] = proj
 
