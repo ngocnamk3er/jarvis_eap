@@ -151,7 +151,7 @@ xong (Jira MCP đã tách ra :8011 nên agent vẫn dùng được Jira).
 
 ## 4. Đã làm
 
-### 2026-12-29: MR không xoá nhánh nguồn khi merge nữa
+### 2026-12-29: MR không xoá nhánh nguồn khi merge nữa (commit 62c6d7a)
 
 - `create_mr` đặt `remove_source_branch: False`. Trước đây GitLab xoá nhánh khi merge MR, clone trong sandbox vẫn còn
   nhánh đó (và `origin/<nhánh>` khi fetch không prune), prompt lại bảo dùng lại nhánh của ticket → `git pull` fail
