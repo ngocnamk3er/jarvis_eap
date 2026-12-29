@@ -151,7 +151,7 @@ xong (Jira MCP đã tách ra :8011 nên agent vẫn dùng được Jira).
 
 ## 4. Đã làm
 
-### 2026-12-29: CI không còn kẹt "running" vì job Auto DevOps của GitLab
+### 2026-12-29: CI không còn kẹt "running" vì job Auto DevOps của GitLab (commit a30fc31)
 
 - Gặp ở máy công ty: MR !1 của QD có `jarvis-ci` success mà orchestrator chờ CI mãi. GitLab công ty bật Auto DevOps
   mặc định; repo không có `.gitlab-ci.yml` nên GitLab sinh 6 job (build, test, code_quality, container_scanning,
