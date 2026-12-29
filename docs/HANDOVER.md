@@ -151,6 +151,14 @@ xong (Jira MCP đã tách ra :8011 nên agent vẫn dùng được Jira).
 
 ## 4. Đã làm
 
+### 2026-12-29: Cheat sheet Penpot nói rõ `storage` sống bao lâu và dùng chung với ai
+
+- Thử trên Penpot local: `storage` của `execute_code` nằm trong tab Penpot của bridge, mọi BA mọi dự án dùng chung
+  (còn khoá từ lần thử hôm trước), khởi động lại bridge thì rỗng; bản thiết kế vẫn còn.
+- Cheat sheet: lưu id theo key ticket (`storage["<ISSUE-KEY>"] = {…}`); `storage` là object thường (không có
+  get/set, lỗi Qwen gặp), chỉ dùng trong một lượt, lượt sau tìm board theo tên `<ISSUE-KEY> <screen>`.
+  `infra/penpot/README.md` ghi lại kết quả thử.
+
 ### 2026-12-29: CI không còn kẹt "running" vì job Auto DevOps của GitLab (commit a30fc31)
 
 - Gặp ở máy công ty: MR !1 của QD có `jarvis-ci` success mà orchestrator chờ CI mãi. GitLab công ty bật Auto DevOps

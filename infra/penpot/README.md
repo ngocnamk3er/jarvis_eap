@@ -78,6 +78,9 @@ and have the bot invite you to its team, or log in as the bot.
   Before 2026-12-29 the guide was cut at 4000 and agents guessed the API.
 - A BA with the Penpot MCP gets `PENPOT_CHEAT_SHEET` (same file) in its prompt: board, text, fills, positions, fonts,
   `storage`, each line run on Penpot 2.18. After a Penpot upgrade, run its snippets again on a scratch board.
+- `storage` (kept between `execute_code` calls) lives in the bridge's Penpot tab: every BA of every project shares it,
+  and restarting the bridge empties it (checked 2026-12-29; the design itself is kept). The cheat sheet has agents key
+  it by ticket and find their boards by name in later turns.
 - A failed `execute_code` comes back as text "Tool execution failed: …" without `isError`; the platform counts it as
   failed (ERR in the thread).
 

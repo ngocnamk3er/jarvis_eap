@@ -1322,7 +1322,8 @@ def test_the_ba_gets_the_penpot_cheat_sheet_only_with_the_penpot_mcp(monkeypatch
                   {"name": "execute_code", "description": "run JS", "inputSchema": {"type": "object", "properties": {}}}]}
     with_penpot = _prompt(monkeypatch, "BA", [penpot])
     for fact in ('createText("Label") needs a non-empty string', '"500" fails', "shape.resize(w, h)",
-                 "Fills and strokes are replaced whole", "penpotUtils.setParentXY", "storage"):
+                 "Fills and strokes are replaced whole", "penpotUtils.setParentXY", "storage",
+                 'storage["<ISSUE-KEY>"]', "within one turn only", "find your boards by name"):
         assert fact in with_penpot, fact
     assert "Penpot API facts" not in _prompt(monkeypatch, "BA", [])
 

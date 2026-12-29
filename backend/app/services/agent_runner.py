@@ -518,8 +518,11 @@ MCP_OUTPUT_LIMITS = {"penpot__high_level_overview": 32_000, "penpot__penpot_api_
 # Ideas also from the community skills ar27111994/penpot-mcp and github/awesome-copilot penpot-uiux-design (MIT),
 # where they matched what Penpot 2.18 does (some of their notes, e.g. on appendChild order, did not).
 PENPOT_CHEAT_SHEET = """Penpot API facts (checked on this Penpot); follow them rather than exploring the API:
-- Draw one screen per execute_code call (about 10 shapes). Keep ids in `storage` (storage.listBoard = b.id) and get \
-shapes back with penpotUtils.findShapeById(id). Return small plain data (ids, names, sizes).
+- Draw one screen per execute_code call (about 10 shapes). Keep ids in `storage` under your ticket's key \
+(storage["<ISSUE-KEY>"] = { listBoard: b.id }) and get shapes back with penpotUtils.findShapeById(id). Return small plain \
+data (ids, names, sizes).
+- `storage` is a plain object (no get or set) shared by every agent drawing in this Penpot, and it is emptied when \
+Penpot reloads: use it within one turn only. In a later turn, find your boards by name ('<ISSUE-KEY> <screen>').
 - New board to the right of the others: const x = penpot.root.children.filter(s => s.type === "board")\
 .reduce((m, s) => Math.max(m, s.x + s.width + 100), 0); const b = penpot.createBoard(); b.name = "<ISSUE-KEY> Expenses"; \
 b.resize(390, 844); b.x = x; b.y = 0. Mobile 390x844, desktop 1440x900.
