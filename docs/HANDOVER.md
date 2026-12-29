@@ -161,7 +161,7 @@ xong (Jira MCP đã tách ra :8011 nên agent vẫn dùng được Jira).
     thinking (sự kiện live `rethink` đổi phần chữ đã hiện); `<think>` không đóng thì phần còn lại là thinking.
 - Middleware `SplitThinking` (trong cùng) bỏ thinking khỏi câu trả lời trước khi vào hội thoại: tin nhắn lưu, ticket và
   lượt gọi model sau chỉ có câu trả lời. Thẻ live hiện thinking riêng (nghiêng, nhạt; thu gọn "Thought · N chars").
-- Thinking **lưu kèm tin nhắn cuối** (commit sau): cột `thread_messages.thinking` (backend tự `ALTER TABLE … ADD COLUMN
+- Thinking **lưu kèm tin nhắn cuối** (commit 6628ff7): cột `thread_messages.thinking` (backend tự `ALTER TABLE … ADD COLUMN
   IF NOT EXISTS` khi khởi động), gom thinking mọi lần gọi model trong lượt (`SplitThinking.parts` → `GraphTurn.thinking`
   → `ctx.thinking`), tối đa 20.000 ký tự giữ phần cuối (`THINKING_LIMIT`). Tin nhắn agent và Orchestrator hiện dòng
   "Thought · N chars" thu gọn phía trên nội dung.
