@@ -151,7 +151,7 @@ xong (Jira MCP đã tách ra :8011 nên agent vẫn dùng được Jira).
 
 ## 4. Đã làm
 
-### 2026-12-29: Không còn MR rỗng đi lọt pipeline; model thấy được lệnh fail
+### 2026-12-29: Không còn MR rỗng đi lọt pipeline; model thấy được lệnh fail (commit 4dff317)
 
 - Gặp ở máy công ty: MR !3 (`QD-1-spec`, head đã nằm trong main) và !4 (`DEV-REPAIR-TIMEOUT`, nhánh 0 commit) được
   tạo, "CI passed" (status `jarvis-ci` cũ trên commit đã test), REVIEWER approve, orchestrator chờ merge; fix thật nằm
