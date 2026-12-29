@@ -182,7 +182,7 @@ xong (Jira MCP đã tách ra :8011 nên agent vẫn dùng được Jira).
   Tag lấy theo `ROLE_MENTION_MAP` (`agent_runner.py`): thêm role mới thì sửa cả hai chỗ.
 - Thử trên app thật (dự án QC), không gửi tin nào.
 
-### 2026-12-29: Kịch bản test đi hết luồng người dùng, có sẵn prompt (commit c43fd12, 1153888, 798fcbe, 87c58f5)
+### 2026-12-29: Kịch bản test đi hết luồng người dùng, có sẵn prompt (commit c43fd12, 1153888, 798fcbe, 87c58f5, 6e4e841)
 
 - `docs/TEST_SCENARIO.md` viết lại: dự án mới `QD` (cổng `30200-30219`) bật PO, BA, DEV, REVIEWER, TESTER → mô tả dự án
   cho `@po` trong Project thread (prompt dán sẵn, yêu cầu đúng 3 story) → chạy orchestrator lần lượt `QD-1..3`, người
@@ -195,6 +195,8 @@ xong (Jira MCP đã tách ra :8011 nên agent vẫn dùng được Jira).
   bridge sau khi khởi động lại, đặt `CHROME_PATH` nếu không có Chromium bản 1228.
 - (87c58f5) File thiết kế mới "Jarvis — BA designs" (Drafts của bot), `infra/penpot/bridge/target.json` trỏ sang nó; file
   "Pay-Core — BA designs" giữ nguyên. README có mục `target.json` và cách đổi file.
+- (6e4e841) Kiểm xem trực tiếp: bước 3 ghi thẻ live của PO phải hiện gì (tool call OK/ERR, chữ chảy, F5 vẫn thấy),
+  bước 4.2a kiểm thẻ của từng agent trong thread ticket (Penpot lỗi phải là ERR), thêm dòng trong bảng kết quả.
 - `infra/playwright/README.md`: dung lượng image, và cách pull tag `-amd64` / `-arm64` khi Docker cũ báo
   "OCI image index found".
 
