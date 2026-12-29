@@ -19,7 +19,8 @@ tiêu cá nhân**, 3 ticket. Mất khoảng 2–3 giờ (mỗi ticket ~25–50 p
     trình xem `.drawio` của tab Specification.
   - Penpot :9001 + Penpot MCP :4401 (`infra/penpot`, `docker compose -p penpot up -d`) **và bridge**:
     `cd infra/penpot/bridge && set -a && . ../.env && set +a && node bridge.mjs` (để chạy trong một terminal riêng;
-    khởi động lại máy là phải chạy lại). Thiếu bridge thì mọi lệnh Penpot của BA lỗi "no connected plugin".
+    khởi động lại máy là phải chạy lại). Thiếu bridge thì mọi lệnh Penpot của BA lỗi "no connected plugin"
+    (vì sao cần bridge và tài khoản bot: `infra/penpot/README.md`).
   - Kiểm nhanh: `docker ps | grep -E 'mermaid-mcp|drawio|penpot-penpot-mcp'` và `pgrep -af bridge.mjs`.
 - Tài khoản model (OpenRouter) còn credit: hết credit thì agent dừng giữa chừng với lỗi 402.
 - Một **setup token GitLab** (Owner/Maintainer trên group cha, hoặc root; scope `api`). Thu hồi sau bước 1.

@@ -13,13 +13,40 @@ Everything listens on localhost only.
 `docker-compose.yaml` is upstream `penpot/penpot docker/images/docker-compose.yaml` with: localhost-only ports,
 MCP ports published, the secret key read from `.env`, telemetry off, `restart: unless-stopped`.
 
-## How the MCP works here
+## How the MCP works here: why a bridge and a bot account
 
-Penpot's MCP server does not edit files itself. Each tool call goes over a WebSocket to the "MCP plugin" running
-inside an open Penpot workspace tab of the same user, and runs there. So something must keep a tab open:
-`bridge/bridge.mjs` runs a headless Chromium logged in as the bot account, opens the design file in
-`bridge/target.json`, and reopens it if the plugin disconnects, the page crashes or the session expires.
-Without the bridge, Penpot MCP calls fail ("no connected plugin").
+Penpot's MCP server does not edit files itself. Each tool call goes over a WebSocket (port 4402) to the "MCP plugin"
+running inside an open Penpot workspace tab of **the same user as the MCP key**, and runs there, against the Penpot
+plugin API:
+
+```
+BA agent → Penpot MCP :4401 → WebSocket :4402 → MCP plugin in an open Penpot tab → the design file
+```
+
+**The bridge** (`bridge/bridge.mjs`): something must keep that tab open all the time, and no person does. The bridge
+runs a headless Chromium, logs in, opens the design file in `bridge/target.json` and watches the plugin's status. It
+logs in again when the session expires (the workspace redirects to the login page), and reopens the tab when the
+plugin disconnects or the page crashes. Without the bridge there is no tab to forward to, and every Penpot MCP call
+fails with "no connected plugin".
+
+**The bot account** ("Jarvis Design Bot"): the MCP key (`userToken`, a Penpot access token of type `mcp`) belongs to
+one Penpot user, and the server forwards calls only to a tab of that user, so the bridge must log in as the key's
+owner. That owner is a dedicated account, not a person's, because:
+
+- the bridge logs in by itself, so it needs the password in `.env` (`PENPOT_BOT_EMAIL` / `PENPOT_BOT_PASSWORD`);
+  a person's password does not belong there;
+- the agents' edits stay apart from people's work: the design file is in the bot's Drafts;
+- people look at the designs as the bot, or from their own account once the bot invites them to its team.
+
+All projects share that one design file; the BA names each board `<ISSUE-KEY> <screen>`, so a project's boards are
+told apart by their key.
+
+Two things to know on another machine:
+
+- The bridge is a plain process, not a container: after a reboot start it again by hand (see Start / stop).
+- It looks for Chromium at `~/.cache/ms-playwright/chromium-1228/chrome-linux64/chrome`. Where that build is not
+  there, set `CHROME_PATH` to a Chromium or Chrome binary before `node bridge.mjs` (or install it with
+  `npx playwright install chromium` and point `CHROME_PATH` at the build it downloads).
 
 Tools: `high_level_overview`, `execute_code` (JavaScript against the Penpot plugin API), `penpot_api_info`,
 `export_shape` (returns a PNG, which the platform shows in the thread and passes to the model).
