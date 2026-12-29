@@ -1245,3 +1245,67 @@ def test_tester_and_dev_prompts_say_how_a_web_page_is_checked(monkeypatch):
     assert "UI criteria count only when you did them in the browser" in seeing and "no browser" not in seeing
     dev = _prompt(monkeypatch, "DEV", [])
     assert "node --check" in dev and "does not show the page works" in dev
+
+
+def test_penpots_guide_and_tool_descriptions_reach_the_model_long_enough():
+    from app.services import agent_runner
+
+    long = "d" * 1800
+    penpot = {"name": "Penpot MCP", "tool_schemas": [
+        {"name": n, "description": long, "inputSchema": {"type": "object", "properties": {}}}
+        for n in ("high_level_overview", "penpot_api_info", "execute_code", "export_shape")]}
+    other = {"name": "Jira MCP", "tool_schemas": [
+        {"name": "getJiraIssue", "description": long, "inputSchema": {"type": "object", "properties": {}}}]}
+    specs = {s["function"]["name"]: s["function"] for s in agent_runner.mcp_function_specs([penpot, other])}
+    # the limits are keyed by the names the agent really calls
+    assert set(agent_runner.MCP_OUTPUT_LIMITS) <= set(specs)
+    assert agent_runner.MCP_OUTPUT_LIMITS["penpot__high_level_overview"] >= 30_000  # the guide is ~29 400 characters
+    assert long in specs["penpot__execute_code"]["description"]  # not cut at 1000
+    assert len(specs["jira__getJiraIssue"]["description"]) == 1000  # other MCPs keep the short description
+
+
+def test_penpots_guide_is_fetched_whole_and_its_failures_count_as_failures(monkeypatch):
+    import asyncio
+
+    from app.services import agent_runner
+    from app.services.agent_runner import TurnContext
+
+    guide = "g" * 29_430
+    limits: list = []
+
+    async def fake_call(mcp, tool_name, args, limit=6000):
+        limits.append((tool_name, limit))
+        if tool_name == "execute_code":
+            return True, "Tool execution failed: Error: Cannot set property width which has only a getter", []
+        text = guide if tool_name == "high_level_overview" else "j" * 9000
+        return True, text if limit is None else text[:limit], []
+
+    monkeypatch.setattr(agent_runner, "call_mcp_tool_full", fake_call)
+    penpot = {"name": "Penpot MCP", "url": "http://127.0.0.1:4401/mcp", "tool_schemas": [
+        {"name": n, "description": n, "inputSchema": {"type": "object", "properties": {}}}
+        for n in ("high_level_overview", "execute_code")]}
+    browser = {"name": "Playwright MCP", "url": "http://127.0.0.1:8931/mcp", "tool_schemas": [
+        {"name": "browser_snapshot", "description": "x", "inputSchema": {"type": "object", "properties": {}}}]}
+    ctx = TurnContext(jira=None, jira_key="QD", server=None, role="BA", enabled_mcps=[penpot, browser])
+
+    def run(name, args):
+        return asyncio.run(agent_runner._execute_tool(name, args, ctx))
+
+    ok, _, out = run("penpot__high_level_overview", {})
+    assert ok and out == guide  # whole: the graph cuts it at its own 32 000, not 6000 here
+    ok, summary, _ = run("penpot__execute_code", {"code": "shape.width = 5"})
+    assert not ok  # shown as ERR in the thread, not OK
+    ok, _, out = run("playwright__browser_snapshot", {})
+    assert ok and len(out) == 6000  # other MCPs keep the old cut
+    assert limits == [("high_level_overview", None), ("execute_code", 6000), ("browser_snapshot", 6000)]
+
+
+def test_the_ba_gets_the_penpot_cheat_sheet_only_with_the_penpot_mcp(monkeypatch):
+    penpot = {"name": "Penpot MCP", "url": "http://127.0.0.1:4401/mcp", "discovered_tools": ["execute_code"],
+              "allowed_tools": [], "tool_schemas": [
+                  {"name": "execute_code", "description": "run JS", "inputSchema": {"type": "object", "properties": {}}}]}
+    with_penpot = _prompt(monkeypatch, "BA", [penpot])
+    for fact in ('createText("Label") needs a non-empty string', '"500" fails', "shape.resize(w, h)",
+                 "Fills and strokes are replaced whole", "penpotUtils.setParentXY", "storage"):
+        assert fact in with_penpot, fact
+    assert "Penpot API facts" not in _prompt(monkeypatch, "BA", [])

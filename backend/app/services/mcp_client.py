@@ -144,7 +144,8 @@ async def discover_mcp_tools(url: str, headers: dict[str, str] | None = None) ->
         if "error" in data:
             return False, [], f"tools/list failed: {data['error']}"
         tools = [
-            {"name": t["name"], "description": (t.get("description") or "")[:1000],
+            # Kept long here; what reaches the model is cut per MCP (agent_runner.mcp_function_specs).
+            {"name": t["name"], "description": (t.get("description") or "")[:4000],
              "inputSchema": t.get("inputSchema") or {"type": "object", "properties": {}}}
             for t in data.get("result", {}).get("tools", []) if isinstance(t, dict) and "name" in t
         ]

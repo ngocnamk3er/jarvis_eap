@@ -71,6 +71,16 @@ The bot's Drafts hold two design files:
 To look at the designs as yourself, register your own account at http://localhost:9001 (email verification is off)
 and have the bot invite you to its team, or log in as the bot.
 
+## What the agent is told, and what it gets whole
+
+- Penpot's guide (`high_level_overview`, ~29 000 characters) and API pages (`penpot_api_info`) reach the model whole
+  (`MCP_OUTPUT_LIMITS` in `backend/app/services/agent_runner.py`); other tools are cut at 4000 characters, saying so.
+  Before 2026-12-29 the guide was cut at 4000 and agents guessed the API.
+- A BA with the Penpot MCP gets `PENPOT_CHEAT_SHEET` (same file) in its prompt: board, text, fills, positions, fonts,
+  `storage`, each line run on Penpot 2.18. After a Penpot upgrade, run its snippets again on a scratch board.
+- A failed `execute_code` comes back as text "Tool execution failed: …" without `isError`; the platform counts it as
+  failed (ERR in the thread).
+
 ## The design file: `bridge/target.json`
 
 `target.json` tells the bridge which file to keep open: `teamId`, `fileId` and `pageId` make the workspace URL

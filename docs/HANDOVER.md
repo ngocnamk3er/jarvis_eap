@@ -151,6 +151,29 @@ xong (Jira MCP đã tách ra :8011 nên agent vẫn dùng được Jira).
 
 ## 4. Đã làm
 
+### 2026-12-29: Xem agent làm việc trực tiếp (stream từng tool call + token), Penpot không bị cắt, cheat sheet cho BA
+
+- **Live view.** `backend/app/services/live.py` là hub pub/sub trong process: mỗi lượt agent (`_run_llm_agent`) mở một
+  run, đẩy `step_start` / `step` cho từng tool call, `model_start` / `text` cho từng token (callback `TokenStream`,
+  chỉ node `model`, không lấy node tóm tắt), `run_end` (kèm lỗi nếu hỏng); `_insert_msg` đẩy `message`. SSE:
+  `GET /api/projects/{pid}/threads/{key}/live` gửi snapshot rồi sự kiện, mỗi kết nối tối đa 25 s (uvicorn `--reload`
+  chờ response mở) rồi EventSource tự nối lại (`retry: 1000`). `chat_model` truyền `streaming=True` (LangChain chỉ
+  stream khi tham số được truyền rõ). Frontend: `useThreadLive` + `LiveRunCard` trong `WorkspaceView` (thẻ viền đứt:
+  từng tool đang chạy / xong OK-ERR + output, chữ chảy ra từng token, bỏ markup DSML).
+  - Giới hạn: hub nằm trong một process — chạy 2+ pod backend thì phải chuyển sang Redis pub/sub.
+  - Đã test backend (thứ tự sự kiện, lỗi, model không stream) và SSE qua proxy Next (không bị buffer); **chưa xem trên
+    UI với agent thật** vì cụm sandbox `kata-poc` đang tắt (lượt agent treo ở `repo_note`).
+- **Penpot không bị cắt nữa.** Trước đây output tool cắt ở 4000 ký tự, kết quả MCP ở 6000, mô tả tool MCP ở 1000 —
+  hướng dẫn `high_level_overview` (29k) mất phần `resize` / `fills`. Giờ: `MCP_OUTPUT_LIMITS` (`agent_runner.py`)
+  cho `penpot__high_level_overview` 32k, `penpot__penpot_api_info` 12k và lấy nguyên ở tầng MCP; mô tả tool Penpot
+  2000 (`MCP_DESCRIPTION_LIMITS`), discovery giữ 4000. Output bị cắt có dòng `[output cut at N of M characters]`.
+  Dự án đã có giữ mô tả 1000 ký tự cũ cho tới khi discovery chạy lại.
+- **Lỗi Penpot tính là lỗi.** MCP Penpot trả `Tool execution failed: ...` mà không có `isError`; trước đây UI hiện OK.
+- **Cheat sheet Penpot cho BA** (`PENPOT_CHEAT_SHEET`, chỉ thêm khi dự án bật MCP Penpot): từng đoạn đã chạy thử trên
+  Penpot 2.18 local. Tham khảo skill MIT ar27111994/penpot-mcp và github/awesome-copilot `penpot-uiux-design`, nhưng
+  vài điều trong đó sai với 2.18 (x/y của con ghi được, thứ tự append là thứ tự lớp, flex cột không đảo). Nâng cấp
+  Penpot thì chạy lại các đoạn mẫu (`infra/penpot/README.md`).
+
 ### 2026-12-29: Gõ "@" trong ô chat gợi ý agent (commit 94769cc)
 
 - `frontend/src/components/MentionInput.tsx` thay ô chat của thread (`WorkspaceView`): gõ `@` hiện các agent dự án đang

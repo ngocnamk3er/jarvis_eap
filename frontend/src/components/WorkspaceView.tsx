@@ -16,6 +16,7 @@ import {
   Terminal as TerminalIcon,
   Wrench,
 } from "lucide-react";
+import { LiveRunCard } from "@/components/LiveRunCard";
 import { MentionInput } from "@/components/MentionInput";
 import { OrchestratorBar } from "@/components/OrchestratorBar";
 import {
@@ -31,6 +32,7 @@ import {
   type ThreadMessage,
   type ThreadTurnResult,
 } from "@/lib/api";
+import { mergeMessages, useThreadLive } from "@/lib/useThreadLive";
 
 interface Props {
   project: Project;
@@ -102,6 +104,7 @@ export function WorkspaceView({
   const [saveNotice, setSaveNotice] = useState<string>("");
 
   const chatEndRef = useRef<HTMLDivElement>(null);
+  const stickToBottom = useRef(true); // follow new output unless the reader scrolled up
   const selectedServer = servers.find((s) => s.id === selectedServerId) || servers[0];
   const isProjectThread = threadKey === PROJECT_THREAD;
   const issue = isProjectThread ? undefined : issues.find((i) => i.key === threadKey);
@@ -110,8 +113,14 @@ export function WorkspaceView({
 
   useEffect(() => {
     setMessages([]);
-    api.listThreadMessages(project.id, threadKey).then(setMessages).catch(console.error);
+    stickToBottom.current = true;
+    api.listThreadMessages(project.id, threadKey)
+      .then((loaded) => setMessages((live) => mergeMessages(loaded, live))) // keep what streamed in meanwhile
+      .catch(console.error);
   }, [project.id, threadKey]);
+
+  // What the agents are doing right now, and the messages saved meanwhile (no reload needed).
+  const liveRuns = useThreadLive(project.id, threadKey, (m) => setMessages((prev) => mergeMessages(prev, [m])));
 
   // The orchestrator works in the background: pull in what it (and the agents it delegates to) added.
   const onOrchestratorActivity = useCallback(() => {
@@ -130,8 +139,8 @@ export function WorkspaceView({
   }, [project.id, threadKey, isProjectThread, issue?.status]);
 
   useEffect(() => {
-    chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages]);
+    if (stickToBottom.current) chatEndRef.current?.scrollIntoView({ behavior: "auto", block: "end" });
+  }, [messages, liveRuns]);
 
   useEffect(() => {
     if (rightTab === "files" && selectedServer) {
@@ -187,7 +196,7 @@ export function WorkspaceView({
     setBusyLabel(label);
     try {
       const res = await call();
-      setMessages((prev) => [...prev, ...res.messages]);
+      setMessages((prev) => mergeMessages(prev, res.messages)); // some may have streamed in already
       if (res.issue) onIssueUpdated(res.issue);
       if (res.switched_server_id) onSelectServer(res.switched_server_id);
     } catch (err) {
@@ -217,6 +226,7 @@ export function WorkspaceView({
       created_at: new Date().toISOString(),
     };
     setMessages((prev) => [...prev, optimistic]);
+    stickToBottom.current = true;
     await runTurn(isProjectThread && !/@\w+/.test(text) ? "PM is coordinating the agents..." : "Agent working...", async () => {
       const res = await api.chatThread(project.id, threadKey, {
         sender_member_id: activeMember.id,
@@ -389,8 +399,14 @@ export function WorkspaceView({
                            onActivity={onOrchestratorActivity} />
         )}
 
-        <div className="flex-1 overflow-y-auto p-4 space-y-3.5">
-          {messages.length === 0 && (
+        <div
+          className="flex-1 overflow-y-auto p-4 space-y-3.5"
+          onScroll={(e) => {
+            const el = e.currentTarget;
+            stickToBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+          }}
+        >
+          {messages.length === 0 && liveRuns.length === 0 && (
             <div className="text-xs text-[var(--text-muted)] text-center py-10">
               No messages yet. Ask your agent, or type <code>@</code> to pick an agent to talk to.
             </div>
@@ -460,7 +476,10 @@ export function WorkspaceView({
             </div>
             ),
           )}
-          {sending && (
+          {liveRuns.map((run) => (
+            <LiveRunCard key={run.run} run={run} badge={ROLE_BADGE} />
+          ))}
+          {sending && liveRuns.length === 0 && (
             <div className="text-[11px] text-[var(--text-muted)] flex items-center gap-1.5 animate-pulse">
               <Hourglass className="w-3.5 h-3.5" /> {busyLabel}
             </div>

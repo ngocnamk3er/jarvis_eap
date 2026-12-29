@@ -17,7 +17,7 @@ from app.models import RoleType, ToolCallRecord
 from app.services.code_host import CodeHostError, RestGitLab
 from app.services.executor import run_command_on_server
 from app.services.jira_client import Issue, JiraError, MockJira, RestJira
-from app.services import spec_tools
+from app.services import live, spec_tools
 from app.services import deploy as deploy_svc
 from app.services.deploy import describe_pipeline, qa_env, rollout_by
 from app.services.mcp_client import call_mcp_tool, call_mcp_tool_full, mcp_session_scope
@@ -481,14 +481,50 @@ def _mcp_tools(mcp: dict[str, Any]) -> list[dict[str, Any]]:
             if (not allowed or t["name"] in allowed) and t["name"] not in blocked]
 
 
+# Penpot's MCP is driven by JavaScript against its plugin API, which models barely know: the agent needs Penpot's
+# own guide and API pages whole. At the default limits it got 4000 of the guide's ~29 000 characters (nothing on
+# text, layout or creating designs), cut API pages and a cut execute_code description, and guessed the API.
+MCP_DESCRIPTION_LIMIT = 1000  # characters of an MCP tool's description sent to the model on every call
+MCP_DESCRIPTION_LIMITS = {"penpot": 2000}  # per MCP slug: execute_code's description is ~1500 characters
+MCP_OUTPUT_LIMITS = {"penpot__high_level_overview": 32_000, "penpot__penpot_api_info": 12_000}  # else 4000
+
+# How to draw a wireframe with Penpot's execute_code, in the prompt of an agent that has the Penpot MCP. Each line was
+# run on Penpot 2.18 (2026-12-29); it answers the errors agents made: shape.width = …, fills[0].fillColor = …,
+# createText(""), fontWeight "500", lost references between calls, exploring penpot.currentUser and the selection.
+# Ideas also from the community skills ar27111994/penpot-mcp and github/awesome-copilot penpot-uiux-design (MIT),
+# where they matched what Penpot 2.18 does (some of their notes, e.g. on appendChild order, did not).
+PENPOT_CHEAT_SHEET = """Penpot API facts (checked on this Penpot); follow them rather than exploring the API:
+- Draw one screen per execute_code call (about 10 shapes). Keep ids in `storage` (storage.listBoard = b.id) and get \
+shapes back with penpotUtils.findShapeById(id). Return small plain data (ids, names, sizes).
+- New board to the right of the others: const x = penpot.root.children.filter(s => s.type === "board")\
+.reduce((m, s) => Math.max(m, s.x + s.width + 100), 0); const b = penpot.createBoard(); b.name = "<ISSUE-KEY> Expenses"; \
+b.resize(390, 844); b.x = x; b.y = 0. Mobile 390x844, desktop 1440x900.
+- width and height are read-only: shape.resize(w, h). x and y are page coordinates and writable for any shape; to \
+place a child relative to its board: b.appendChild(s); penpotUtils.setParentXY(s, 16, 96).
+- Text: penpot.createText("Label") needs a non-empty string (with "" it returns null). Then t.fontSize = "16"; \
+t.fontWeight = "600"; t.name = "label-total". The default font (Source Sans Pro) has weights 200, 300, 400, 600, \
+700, 900 only: "500" fails. text.resize() makes growType "fixed": set t.growType = "auto-height" after it.
+- Fills and strokes are replaced whole, never edited in place: s.fills = [{ fillColor: "#F3F4F6", fillOpacity: 1 }]; \
+s.strokes = [{ strokeColor: "#D1D5DB", strokeOpacity: 1, strokeWidth: 1, strokeStyle: "solid", strokeAlignment: \
+"inner" }]; s.borderRadius = 8. Colours are upper-case hex.
+- Children stack in the order they are appended (last on top): append a row's background before its text. A list: \
+const l = penpot.createBoard(); b.appendChild(l); const f = l.addFlexLayout(); f.dir = "column"; f.rowGap = 8; \
+then l.appendChild(item) in reading order; await l.waitForLayoutUpdate() before reading positions.
+- Name shapes by function (input-amount, button-save, row-expense). Do not read penpot.currentUser or the selection; \
+they are not needed. When a call fails, read the error, change the code, and do not send the same code again.
+"""
+
+
+
 def mcp_function_specs(enabled_mcps: list[dict[str, Any]]) -> list[dict[str, Any]]:
     specs = []
     for m in enabled_mcps:
+        limit = MCP_DESCRIPTION_LIMITS.get(mcp_slug(m), MCP_DESCRIPTION_LIMIT)
         for t in _mcp_tools(m):
             params = spec_tools.adapt_schema(mcp_slug(m), t)
             specs.append({"type": "function", "function": {
                 "name": f"{mcp_slug(m)}__{t['name']}"[:64],
-                "description": f"[{m['name']}] {t.get('description') or t['name']}"[:1000],
+                "description": f"[{m['name']}] {t.get('description') or t['name']}"[:limit],
                 "parameters": params if params.get("type") == "object" else {"type": "object", "properties": {}},
             }})
     return specs
@@ -657,8 +693,11 @@ async def _execute_tool(name: str, args: dict[str, Any], ctx: TurnContext) -> tu
             # thread nor the model would see it. The platform saves every returned image itself.
             args = {k: v for k, v in args.items() if k != "filename"}
         args, save_as = spec_tools.prepare(slug, tool_name, args)
-        whole = slug == spec_tools.DRAWIO_SLUG and tool_name == "create_diagram"  # the diagram XML must arrive whole
+        whole = (slug == spec_tools.DRAWIO_SLUG and tool_name == "create_diagram"  # the diagram XML must arrive whole
+                 or f"{slug}__{tool_name}" in MCP_OUTPUT_LIMITS)  # cut later, at its own limit, saying so
         ok, out, images = await call_mcp_tool_full(match, tool_name, args, limit=None if whole else 6000)
+        if ok and slug == "penpot" and out.startswith("Tool execution failed"):
+            ok = False  # Penpot reports a failed execute_code as text, without isError: show it as failed
         ok, out = await spec_tools.finish(slug, tool_name, ok, out, save_as, ctx.server)
         if save_as:
             args = {**args, "save_as": save_as}
@@ -726,6 +765,15 @@ async def model_accepts_images(model: str) -> bool:
             pass
         _VISION_CACHE.setdefault(model, False)
     return _VISION_CACHE[model]
+
+
+def live_hint(args: dict[str, Any]) -> str:
+    """What a running tool call is about, for the live view: the command, else the first telling argument."""
+    for k in ("command", "path", "file_path", "role", "event", "iid", "task", "save_as", "issueIdOrKey", "key", "jql",
+              "url", "jobFullName", "summary", "element", "outcome"):
+        if args.get(k) not in (None, ""):
+            return str(args[k]).strip().replace("\n", " ")[:160]
+    return ""
 
 
 def _arg_hint(args: dict[str, Any]) -> str:
@@ -1079,7 +1127,7 @@ async def _run_llm_agent(
                 "named '<ISSUE-KEY> <screen>', build it from shapes and text (not images), and keep earlier boards "
                 "unless the ticket says otherwise. After drawing, check it with penpot__export_shape on the board and "
                 "describe in the ticket which boards you made.\n"
-            )
+            ) + PENPOT_CHEAT_SHEET
         if ctx.code:
             code_flow += spec_flow(agent_cfg["role"], branch_hint, ctx)
         handoff_rule = (
@@ -1108,15 +1156,20 @@ async def _run_llm_agent(
                                deploy=ctx.deploy)
     model = agent_cfg["model"] or settings.llm_default_model
     recorded_calls: list[ToolCallRecord] = []
+    project_id = ctx.project_id or project["id"]
+    thread_key = ctx.thread_key or (issue.key if issue else "_project")
+    run = live.start(project_id, thread_key, agent_cfg["role"], agent_cfg["display_name"])  # shown live in the thread
 
     async def execute(name: str, args: dict[str, Any]) -> tuple[bool, str, str]:
         ctx.last_images = []
+        run.step_start(name, live_hint(args))
         try:
             ok, summary, output = await _execute_tool(name, args, ctx)
         except Exception as exc:  # a tool failing is something the model should see, not a crashed turn
             ok, summary, output = False, f"{name} failed", f"{type(exc).__name__}: {exc}"
         recorded_calls.append(ToolCallRecord(tool=name, summary=summary, output=output[:2500], ok=ok,
                                              images=ctx.last_images))
+        run.step(name, summary, ok, output, ctx.last_images)
         return ok, summary, output
 
     async def pending_images() -> list[BaseMessage]:
@@ -1133,25 +1186,32 @@ async def _run_llm_agent(
         return [HumanMessage(f"[platform note]: your model ({model}) cannot view images; the screenshot was saved "
                              "for humans. Use the page snapshot instead.")]
 
-    turn = await run_graph_turn(
-        thread_id=thread_id_for(ctx.project_id or project["id"], ctx.thread_key or (issue.key if issue else "_project"),
-                                agent_cfg["role"]),
-        role=agent_cfg["role"],
-        model=model,
-        system_prompt=system_prompt,
-        tool_specs=tools,
-        execute=execute,
-        history=history,
-        user_message=user_message,
-        asked_msg_id=ctx.asked_msg_id,
-        to_chat=history_messages,
-        max_rounds=MAX_TOOL_ROUNDS,
-        warn_before=LAST_ROUNDS_WARNING,
-        pending_images=pending_images,
-    )
+    try:
+        turn = await run_graph_turn(
+            thread_id=thread_id_for(project_id, thread_key, agent_cfg["role"]),
+            role=agent_cfg["role"],
+            model=model,
+            system_prompt=system_prompt,
+            tool_specs=tools,
+            execute=execute,
+            history=history,
+            user_message=user_message,
+            asked_msg_id=ctx.asked_msg_id,
+            to_chat=history_messages,
+            max_rounds=MAX_TOOL_ROUNDS,
+            warn_before=LAST_ROUNDS_WARNING,
+            pending_images=pending_images,
+            callbacks=[live.TokenStream(run)],
+            output_limits=MCP_OUTPUT_LIMITS,
+        )
+    except BaseException as exc:  # failed or cancelled (Stop): the run ends without a message
+        live.end(run, error=f"{type(exc).__name__}: {exc}"[:300] or "stopped")
+        raise
+    live.end(run)
     text = strip_tool_markup(turn.text)
     if turn.limit_hit:
         note = (f"⚠️ Stopped at the tool-call limit ({MAX_TOOL_ROUNDS} rounds) before finishing; "
                 f"ask the agent to continue.\n\n")
         return note + (text or "(No summary.)"), recorded_calls, "live_llm"
     return text or "(No response)", recorded_calls, "live_llm"
+

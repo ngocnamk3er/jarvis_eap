@@ -1310,3 +1310,95 @@ def test_an_approval_after_a_request_for_changes_counts():
     assert _last_verdict([asked, ok, chat]) == "approve"
     assert _last_verdict([ok, asked]) == "changes"
     assert _last_verdict([chat]) == ""
+
+
+# ------------------------------------------------------------------------------------------------ live view
+
+
+def test_thread_live_sends_a_snapshot_then_the_runs_events(client, monkeypatch):
+    from app.api import workspace
+    from app.services import live
+
+    monkeypatch.setattr(workspace, "LIVE_CONNECTION_SECONDS", 2)
+    pid, _, _ = _seed(client)
+    run = live.start(pid, "PAY-418", "DEV", "Dev Agent")  # a turn already going when the browser opens the thread
+    run.step_start("bash", "pytest -q")
+    events = []
+    with client.stream("GET", f"/api/projects/{pid}/threads/pay-418/live") as r:
+        assert r.headers["content-type"].startswith("text/event-stream")
+        assert "no-transform" in r.headers["cache-control"]  # or a compressing proxy holds the events back
+        for line in r.iter_lines():
+            if not line.startswith("data: "):
+                continue
+            events.append(json.loads(line[6:]))
+            if events[-1]["type"] == "snapshot":  # from another thread than the server's loop, as a pool would
+                run.step("bash", "pytest -q", True, "3 passed", [])
+                run.text("All tests pass.")
+                live.end(run)
+    snap = events[0]
+    assert snap["type"] == "snapshot" and [r["role"] for r in snap["runs"]] == ["DEV"]
+    assert snap["runs"][0]["items"] == [{"kind": "tool", "tool": "bash", "hint": "pytest -q", "running": True}]
+    assert [e["type"] for e in events[1:]] == ["step", "text", "run_end"]
+    assert events[1]["output"] == "3 passed" and events[2]["delta"] == "All tests pass." and not events[3]["error"]
+    assert live.snapshot(pid, "PAY-418") == []  # an ended run is not in the next snapshot
+
+
+def test_an_agent_turn_is_streamed_step_by_step_then_its_message(client, monkeypatch):
+    from uuid import uuid4
+
+    from app.config import settings
+    from app.services import agent_graph, agent_runner, live
+
+    monkeypatch.setattr(settings, "llm_api_key", "test")
+    events: list[tuple[str, dict]] = []
+    real_publish = live.publish
+    monkeypatch.setattr(live, "publish", lambda pid, key, ev: (events.append((key, ev)), real_publish(pid, key, ev)))
+
+    async def graph(**kw):  # the model loop, scripted: one tool call, then a streamed reply
+        await kw["execute"]("bash", {"command": "pytest -q"})
+        tokens = kw["callbacks"][0]
+        rid = uuid4()
+        await tokens.on_chat_model_start({}, [], run_id=rid, metadata={"langgraph_node": "model"})
+        for t in ("Tests ", "pass."):
+            await tokens.on_llm_new_token(t, run_id=rid)
+        summary_call = uuid4()  # the summarization middleware's model call is not the agent talking
+        await tokens.on_chat_model_start({}, [], run_id=summary_call, metadata={"langgraph_node": "Summarization"})
+        await tokens.on_llm_new_token("summary of the past", run_id=summary_call)
+        return agent_graph.GraphTurn(text="Tests pass.", limit_hit=False, model_calls=2)
+
+    monkeypatch.setattr(agent_runner, "run_graph_turn", graph)
+    pid, members, _ = _seed(client)
+    chat = client.post(f"/api/projects/{pid}/threads/PAY-418/chat",
+                       json={"sender_member_id": members["DEV"]["id"], "message": "@dev run the tests"})
+    assert chat.status_code == 200, chat.text
+    assert {k for k, _ in events} == {"PAY-418"}
+    kinds = [e["type"] for _, e in events]
+    assert kinds == ["message", "run_start", "step_start", "step", "model_start", "text", "text", "run_end", "message"]
+    by = {e["type"]: e for _, e in events}
+    assert events[0][1]["message"]["sender_type"] == "human"
+    assert by["run_start"]["role"] == "DEV" and by["step_start"]["hint"] == "pytest -q"
+    assert by["step"]["tool"] == "bash" and by["run_end"]["error"] == ""
+    assert "".join(e["delta"] for _, e in events if e["type"] == "text") == "Tests pass."
+    last = events[-1][1]["message"]
+    assert last["sender_type"] == "agent" and last["role"] == "DEV" and last["content"] == "Tests pass."
+    assert [tc["tool"] for tc in last["tool_calls"]][-1] == "bash"  # after the arrival move of the ticket
+
+
+def test_a_failed_turn_ends_its_live_run_with_the_error(client, monkeypatch):
+    from app.config import settings
+    from app.services import agent_runner, live
+
+    monkeypatch.setattr(settings, "llm_api_key", "test")
+    events: list[dict] = []
+    monkeypatch.setattr(live, "publish", lambda pid, key, ev: events.append(ev))
+
+    async def graph(**kw):
+        raise RuntimeError("402 Payment Required")
+
+    monkeypatch.setattr(agent_runner, "run_graph_turn", graph)
+    pid, members, _ = _seed(client)
+    with pytest.raises(RuntimeError):
+        client.post(f"/api/projects/{pid}/threads/PAY-418/chat",
+                    json={"sender_member_id": members["DEV"]["id"], "message": "@dev go"})
+    end = next(e for e in events if e["type"] == "run_end")
+    assert "402 Payment Required" in end["error"] and live.snapshot(pid, "PAY-418") == []

@@ -129,3 +129,102 @@ def test_screenshots_reach_the_model_once_and_are_not_stored(ckpt):
     llm.replies, llm.requests = [AIMessage("ok")], []
     run(llm, [], "again", executed)
     assert not any("screenshot" in m.text for m in llm.requests[0][0])  # not in the checkpoint either
+
+
+class Streaming(Scripted):
+    """Like Scripted, but streams its replies a few characters at a time, as ChatOpenAI(streaming=True) does.
+    LangChain streams only when `streaming` was given to the constructor, not from a default."""
+
+    streaming: bool = False
+
+    def _stream(self, messages, stop=None, run_manager=None, **kwargs):
+        from langchain_core.messages import AIMessageChunk
+        from langchain_core.outputs import ChatGenerationChunk
+
+        result = self._generate(messages, stop=stop, **kwargs)
+        reply = result.generations[0].message
+        text = reply.text
+        for i in range(0, len(text), 4):
+            chunk = ChatGenerationChunk(message=AIMessageChunk(content=text[i:i + 4]))
+            if run_manager:
+                run_manager.on_llm_new_token(chunk.text, chunk=chunk)
+            yield chunk
+        if reply.tool_calls:
+            yield ChatGenerationChunk(message=AIMessageChunk(content="", tool_call_chunks=[
+                {"name": c["name"], "args": __import__("json").dumps(c["args"]), "id": c["id"], "index": 0}
+                for c in reply.tool_calls]))
+
+
+def _live_run(llm, executed, monkeypatch):
+    from app.services import live
+
+    events: list[dict] = []
+    monkeypatch.setattr(live, "publish", lambda pid, key, ev: events.append(ev))
+    run = live.start("proj", "PAY-1", "DEV", "Dev Agent")
+
+    async def execute(name, args):
+        executed.append((name, args))
+        return True, f"{name} ok", "3 passed"
+
+    async def go():
+        try:
+            return await agent_graph.run_graph_turn(
+                thread_id="proj:PAY-1:DEV", role="DEV", model="scripted", system_prompt="You are DEV.",
+                tool_specs=SPECS, execute=execute, history=[], user_message="fix it", asked_msg_id=None,
+                to_chat=history_messages, max_rounds=24, warn_before=1, llm=llm,
+                callbacks=[live.TokenStream(run)])
+        finally:
+            await agent_graph.close_checkpointer()
+
+    turn = asyncio.run(go())
+    live.end(run)
+    return turn, run, events
+
+
+def test_the_agents_text_streams_token_by_token_into_its_live_run(ckpt, monkeypatch):
+    executed: list = []
+    first = AIMessage("Running the tests.", tool_calls=[{"name": "bash", "args": {"command": "pytest"}, "id": "c1"}])
+    llm = Streaming(replies=[first, AIMessage("All tests pass now.")], streaming=True)  # set, as chat_model does
+    turn, run, events = _live_run(llm, executed, monkeypatch)
+    assert turn.text == "All tests pass now." and executed == [("bash", {"command": "pytest"})]
+    kinds = [e["type"] for e in events]
+    assert kinds.count("model_start") == 2  # one per model call: each one's text is its own block
+    deltas = [e["delta"] for e in events if e["type"] == "text"]
+    assert len(deltas) > 2 and "".join(deltas) == "Running the tests.All tests pass now."
+    assert [i["text"] for i in run.items if i["kind"] == "text"] == ["Running the tests.", "All tests pass now."]
+    assert kinds[-1] == "run_end"
+
+
+def test_a_model_that_does_not_stream_still_shows_its_text(ckpt, monkeypatch):
+    executed: list = []
+    turn, run, events = _live_run(Scripted(replies=[AIMessage("Done without streaming.")]), executed, monkeypatch)
+    assert [i["text"] for i in run.items if i["kind"] == "text"] == ["Done without streaming."]
+    assert [e["delta"] for e in events if e["type"] == "text"] == ["Done without streaming."]
+
+
+def test_a_cut_tool_output_says_so_and_a_tool_can_have_a_longer_limit(ckpt):
+    long_output = "x" * 9000
+    specs = SPECS + [{"type": "function", "function": {
+        "name": "penpot__high_level_overview", "description": "Penpot's guide",
+        "parameters": {"type": "object", "properties": {}}}}]
+    llm = Scripted(replies=[bash_call("cat big.log", 1),
+                            AIMessage("", tool_calls=[{"name": "penpot__high_level_overview", "args": {}, "id": "c2"}]),
+                            AIMessage("read both")])
+
+    async def execute(name, args):
+        return True, name, long_output
+
+    async def go():
+        try:
+            return await agent_graph.run_graph_turn(
+                thread_id="proj:PAY-1:BA", role="BA", model="scripted", system_prompt="You are BA.",
+                tool_specs=specs, execute=execute, history=[], user_message="draw it", asked_msg_id=None,
+                to_chat=history_messages, max_rounds=24, warn_before=1, llm=llm,
+                output_limits={"penpot__high_level_overview": 32_000})
+        finally:
+            await agent_graph.close_checkpointer()
+
+    asyncio.run(go())
+    results = [m.text for m in llm.requests[-1][0] if isinstance(m, ToolMessage)]
+    assert results[0] == "x" * 4000 + "\n[output cut at 4000 of 9000 characters]"  # the default limit, and it says so
+    assert results[1] == long_output  # Penpot's guide reaches the model whole

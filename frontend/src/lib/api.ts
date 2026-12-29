@@ -358,6 +358,31 @@ export interface ThreadMessage {
   created_at: string;
 }
 
+/** One agent turn going on in a thread, as GET …/threads/{key}/live streams it (backend services/live.py). */
+export type LiveItem =
+  | { kind: "text"; text: string } // what the model wrote in one call, growing token by token
+  | { kind: "tool"; tool: string; hint: string; running: boolean; summary?: string; ok?: boolean; output?: string;
+      images?: string[] };
+
+export interface LiveRun {
+  run: string;
+  role: RoleType;
+  name: string;
+  started: number; // epoch seconds
+  items: LiveItem[];
+  ended?: boolean; // the turn ended; its saved message is on its way
+}
+
+export type LiveEvent =
+  | { type: "snapshot"; runs: LiveRun[] }
+  | ({ type: "run_start" } & LiveRun)
+  | { type: "model_start"; run: string }
+  | { type: "text"; run: string; delta: string }
+  | { type: "step_start"; run: string; tool: string; hint: string }
+  | { type: "step"; run: string; tool: string; summary: string; ok: boolean; output: string; images: string[] }
+  | { type: "run_end"; run: string; role: RoleType; error: string }
+  | { type: "message"; message: ThreadMessage };
+
 export interface CodeConfig {
   git_mode: GitMode | "local"; // "local": made before Platform git was removed, no longer works
   git_base_url: string;
@@ -494,6 +519,8 @@ export const api = {
     }),
 
   listThreads: (projectId: string) => req<ThreadInfo[]>(`/api/projects/${projectId}/threads`),
+  /** Server-sent events of the thread (EventSource reconnects by itself; each connection starts with a snapshot). */
+  threadLiveUrl: (projectId: string, threadKey: string) => `/api/projects/${projectId}/threads/${threadKey}/live`,
   listThreadMessages: (projectId: string, threadKey: string) =>
     req<ThreadMessage[]>(`/api/projects/${projectId}/threads/${threadKey}/messages`),
   chatThread: (projectId: string, threadKey: string, body: { sender_member_id: string; message: string; target_server_id: string | null }) =>

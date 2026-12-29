@@ -45,7 +45,7 @@ SEED_MESSAGES = 10  # a role new to a thread starts from this many of its latest
 MAX_NEW_MESSAGES = 30  # at most this many unseen thread messages are added in one turn
 SUMMARIZE_AT_TOKENS = 60_000  # compact the role's conversation past this size…
 KEEP_MESSAGES = 20  # …keeping this many of its latest messages as they are
-TOOL_OUTPUT_TO_MODEL = 4000
+TOOL_OUTPUT_TO_MODEL = 4000  # characters of a tool's output the model gets, unless the tool has its own limit
 
 WARNING_NOTE = (
     "[platform note]: only {left} tool rounds are left in this turn. Stop exploring and finish your part now: record "
@@ -148,17 +148,26 @@ class GraphTurn:
     resumed: bool = False  # the role already had a conversation in this thread
 
 
-def _as_tools(specs: list[dict[str, Any]], execute: ExecuteFn) -> list[StructuredTool]:
+def cut_output(output: str, limit: int) -> str:
+    """The output as the model gets it; when cut, it says so, so the model does not take a part for the whole."""
+    if len(output) <= limit:
+        return output
+    return f"{output[:limit]}\n[output cut at {limit} of {len(output)} characters]"
+
+
+def _as_tools(specs: list[dict[str, Any]], execute: ExecuteFn,
+              output_limits: dict[str, int] | None = None) -> list[StructuredTool]:
     lock = asyncio.Lock()  # one tool at a time: they share the server, the browser page and the turn's context
 
     def make(spec: dict[str, Any]) -> StructuredTool:
         fn = spec["function"]
         name = fn["name"]
+        limit = (output_limits or {}).get(name, TOOL_OUTPUT_TO_MODEL)
 
         async def run(**kwargs: Any) -> str:
             async with lock:
                 _, _, output = await execute(name, kwargs)
-                return output[:TOOL_OUTPUT_TO_MODEL]
+                return cut_output(output, limit)
 
         return StructuredTool.from_function(
             coroutine=run, name=name, description=fn.get("description") or name,
@@ -171,8 +180,10 @@ def _as_tools(specs: list[dict[str, Any]], execute: ExecuteFn) -> list[Structure
 def chat_model(model: str) -> BaseChatModel:
     from langchain_openai import ChatOpenAI  # an OpenAI-compatible endpoint (OpenRouter by default)
 
+    # streaming: the reply arrives token by token, which the thread shows live (services/live.py); the turn still
+    # gets the whole message at the end, as before.
     return ChatOpenAI(model=model, base_url=settings.llm_base_url, api_key=settings.llm_api_key,
-                      timeout=60, max_retries=1)
+                      timeout=60, max_retries=1, streaming=True)
 
 
 def _new_input(history: list[dict[str, Any]], role: str, state: dict[str, Any], asked_msg_id: str | None,
@@ -211,6 +222,8 @@ async def run_graph_turn(
     warn_before: int,
     pending_images: ImagesFn | None = None,
     llm: BaseChatModel | None = None,
+    callbacks: list[Any] | None = None,  # e.g. live.TokenStream: the model's tokens as they come
+    output_limits: dict[str, int] | None = None,  # tool name -> characters of its output the model gets
 ) -> GraphTurn:
     llm = llm or chat_model(model)
     turn = GraphTurn(text="", limit_hit=False, model_calls=0)
@@ -218,7 +231,7 @@ async def run_graph_turn(
     saver = await checkpointer()
     graph = create_agent(
         llm,
-        _as_tools(tool_specs, execute),
+        _as_tools(tool_specs, execute, output_limits),
         system_prompt=system_prompt,
         middleware=[
             ThreadMemory(),
@@ -230,7 +243,9 @@ async def run_graph_turn(
         checkpointer=saver,
         name=f"{role.lower()}-agent",
     )
-    config = {"configurable": {"thread_id": thread_id}, "recursion_limit": 4 * max_rounds + 20}
+    config: dict[str, Any] = {"configurable": {"thread_id": thread_id}, "recursion_limit": 4 * max_rounds + 20}
+    if callbacks:
+        config["callbacks"] = callbacks
     state = (await graph.aget_state(config)).values or {}
     fresh, seen_ids = _new_input(history, role, state, asked_msg_id, to_chat)
     turn.resumed = bool(state.get("messages"))

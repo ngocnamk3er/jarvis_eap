@@ -1,11 +1,13 @@
 """A project's workspace: its Jira link, its issues, and one chat thread per issue plus the project thread."""
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import dataclass
 from typing import Any
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import StreamingResponse
 
 from app.config import settings
 from app.db import PROJECT_THREAD, get_conn, new_id, now_iso
@@ -34,7 +36,7 @@ from app.services.agent_runner import (
     needs_approval,
     run_agent_turn,
 )
-from app.services import orchestrator, project_setup
+from app.services import live, orchestrator, project_setup
 from app.services.code_host import CodeHostError, MergeRequest, code_host_for, git_env
 from app.services.deploy import auto_envs, deploy_config, qa_env, rollout_by, trigger_ci
 from app.services.jira_client import MOCK_STATUSES, Issue, JiraError, jira_for
@@ -275,6 +277,44 @@ def list_thread_messages(project_id: str, thread_key: str):
         return [_row_to_msg(r) for r in rows]
 
 
+LIVE_CONNECTION_SECONDS = 25  # then the browser reconnects (EventSource does it by itself) and gets a fresh snapshot
+LIVE_PING_SECONDS = 10
+
+
+@router.get("/threads/{thread_key}/live")
+async def thread_live(project_id: str, thread_key: str, request: Request):
+    """Server-sent events: what the agents are doing in this thread right now (services/live.py).
+
+    A connection is kept LIVE_CONNECTION_SECONDS at most: uvicorn waits for open responses before it stops or
+    reloads, so a stream that never ends would hold every restart. The browser reconnects and gets a snapshot of the
+    runs still going, so nothing is lost but the events of the moment in between, which the snapshot covers."""
+    key = _key(thread_key)
+
+    async def events():
+        queue = live.subscribe(project_id, key)
+        try:
+            yield "retry: 1000\n\n"
+            yield _sse({"type": "snapshot", "runs": live.snapshot(project_id, key)})
+            loop = asyncio.get_running_loop()
+            until = loop.time() + LIVE_CONNECTION_SECONDS
+            while (left := until - loop.time()) > 0:
+                if await request.is_disconnected():
+                    return
+                try:
+                    yield _sse(await asyncio.wait_for(queue.get(), min(LIVE_PING_SECONDS, left)))
+                except asyncio.TimeoutError:
+                    yield ": ping\n\n"
+        finally:
+            live.unsubscribe(project_id, key, queue)
+
+    return StreamingResponse(events(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"})
+
+
+def _sse(event: dict[str, Any]) -> str:
+    return f"data: {json.dumps(event, default=str)}\n\n"
+
+
 def _insert_msg(conn, project_id: str, thread_key: str, sender_type: str, sender_name: str, role: str,
                 content: str, tool_calls: list[dict[str, Any]] | None = None, server_id: str | None = None) -> dict[str, Any]:
     mid = new_id("msg")
@@ -285,7 +325,9 @@ def _insert_msg(conn, project_id: str, thread_key: str, sender_type: str, sender
         (mid, project_id, thread_key, sender_type, sender_name, role, content, json.dumps(tool_calls or []),
          server_id, now_iso()),
     )
-    return _row_to_msg(conn.execute("SELECT * FROM thread_messages WHERE id = ?", (mid,)).fetchone())
+    msg = _row_to_msg(conn.execute("SELECT * FROM thread_messages WHERE id = ?", (mid,)).fetchone())
+    live.publish(project_id, thread_key, {"type": "message", "message": msg})  # browsers add it without a reload
+    return msg
 
 
 _KEEP = object()
