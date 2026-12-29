@@ -698,6 +698,9 @@ def test_the_platform_makes_the_repositories_with_a_starter_app(client, monkeypa
     code, deploy = gl.projects["projects/shop/shop"]["id"], gl.projects["projects/shop/shop-deploy"]["id"]
     starter_files = {a["file_path"]: a["content"] for pid, c in gl.commits if pid == code for a in c["actions"]}
     assert {"app.py", "test_app.py", "Dockerfile", "README.md"} <= set(starter_files)
+    # an empty spec from the start, so agents reading docs/spec/README.md find it
+    assert {"docs/spec/README.md", "docs/spec/changelog.md"} <= set(starter_files)
+    assert "R-<AREA>-<n>" in starter_files["docs/spec/README.md"]
     assert "EXPOSE 8080" in starter_files["Dockerfile"] and '"/health"' in starter_files["app.py"]
     assert gl.protected[code] == {"name": "main", "push_access_level": 0, "merge_access_level": 40}
     assert gl.protected[deploy] == {"name": "main", "push_access_level": 30, "merge_access_level": 30}
@@ -728,6 +731,7 @@ def test_the_starter_app_passes_its_own_tests(tmp_path):
     from app.services import starter
 
     for path, text in starter.files('Shop "Demo"', "SHOP", 8080, "health").items():
+        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / path).write_text(text)
     run = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"], cwd=tmp_path,
                          capture_output=True, text=True)
@@ -1149,6 +1153,7 @@ def test_real_docker_build_and_deploy(client, gitops, tmp_path, monkeypatch):
     subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
     subprocess.run(["git", "init", "-q", "-b", "main", str(work)], check=True)
     for path, text in starter.files("Docker test", "DKTEST", 8080, "/health", "builtin").items():
+        (work / path).parent.mkdir(parents=True, exist_ok=True)
         (work / path).write_text(text)
     for cmd in (["add", "-A"], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "starter"],
                 ["push", "-q", str(bare), "main"]):
@@ -1309,3 +1314,13 @@ def test_the_ba_gets_the_penpot_cheat_sheet_only_with_the_penpot_mcp(monkeypatch
                  "Fills and strokes are replaced whole", "penpotUtils.setParentXY", "storage"):
         assert fact in with_penpot, fact
     assert "Penpot API facts" not in _prompt(monkeypatch, "BA", [])
+
+
+def test_agents_are_told_a_new_project_may_have_no_spec_yet():
+    from app.services.agent_runner import TurnContext, spec_flow
+
+    ctx = TurnContext(jira=None, jira_key="QD", server=None)
+    po = spec_flow("PO", "QD-1-expenses", ctx)
+    assert "`ls docs/spec` first" in po and "no spec yet, go on without it" in po
+    ba = spec_flow("BA", "QD-1-expenses", ctx)
+    assert "create it, and docs/spec/changelog.md, when they are missing" in ba

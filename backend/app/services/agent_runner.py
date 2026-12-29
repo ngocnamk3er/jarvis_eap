@@ -429,7 +429,9 @@ def spec_flow(role: str, branch_hint: str, ctx: TurnContext) -> str:
     text = (
         "Specification: docs/spec/ in the repository is the project's specification and the source of truth for "
         "behaviour (docs/spec/README.md is the index; rules have IDs such as R-REF-3). Read the parts the ticket "
-        "touches before you work. When the ticket and the spec disagree, or two parts of the spec do, point it out "
+        "touches before you work: `ls docs/spec` first and read only files that are there. A project whose first "
+        "spec is not written (or not merged) yet has no docs/spec: then there is no spec yet, go on without it. "
+        "When the ticket and the spec disagree, or two parts of the spec do, point it out "
         "and ask a human to decide; do not settle it yourself. Spec and code are merged together by a person, "
         "who reads both in the merge request.\n"
     )
@@ -437,7 +439,8 @@ def spec_flow(role: str, branch_hint: str, ctx: TurnContext) -> str:
         text += (
             "You keep docs/spec up to date for each story, in the repository: on the ticket's branch (git fetch "
             f"origin && git checkout -B {branch_hint} origin/{main}, or the ticket's branch if it already exists), "
-            "edit the Markdown in docs/spec/ (rules with IDs, acceptance criteria, API, UI), add a line to "
+            "edit the Markdown in docs/spec/ (rules with IDs, acceptance criteria, API, UI), list each spec file in "
+            "docs/spec/README.md (create it, and docs/spec/changelog.md, when they are missing), add a line to "
             "docs/spec/changelog.md, commit and `git push -u origin <branch>`. DEV continues on the same branch, so "
             "spec and code reach main together in one merge request, which DEV opens when the code is ready: when the "
             "ticket needs code, do not open it yourself, hand off to DEV. Only for a change that is spec alone, open "

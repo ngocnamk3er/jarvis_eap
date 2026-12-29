@@ -151,6 +151,16 @@ xong (Jira MCP đã tách ra :8011 nên agent vẫn dùng được Jira).
 
 ## 4. Đã làm
 
+### 2026-12-29: Agent không còn `cat docs/spec/README.md` khi dự án chưa có spec
+
+- Triệu chứng: chat `@po` ở dự án mới (QD), thẻ live hiện `cat /workspace/repo/docs/spec/README.md` → ERR. Do
+  `spec_flow` dặn mọi agent có repo "docs/spec/README.md is the index… read before you work", mà repo mới không có
+  `docs/spec` cho tới khi spec đầu tiên của BA được merge.
+- Prompt (`spec_flow`): `ls docs/spec` trước, chỉ đọc file có trong đó; không có `docs/spec` thì chưa có spec, làm
+  tiếp. BA ghi mỗi file spec vào `docs/spec/README.md`, tạo nó và `changelog.md` nếu thiếu.
+- Starter (`starter.py`) tạo sẵn `docs/spec/README.md` (mục lục trống + quy ước ID `R-<AREA>-<n>`) và
+  `docs/spec/changelog.md`. Dự án đã tạo (QD…) không có hai file này; chỉ có phần prompt áp dụng.
+
 ### 2026-12-29: Tách phần thinking của model (cách của jarvis-backend) (commit 47c4bc0)
 
 - Hai kiểu model trả thinking, như `ThinkingChatOpenAI` + `ThinkingParser` bên jarvis-backend:

@@ -92,7 +92,28 @@ Starter service made by Jarvis with the project: `python app.py` serves on :{por
 Dependencies go in `requirements.txt` (none yet): CI installs it before the tests and the Dockerfile into the image.
 
 {ci_note}
+
+The product's specification is in `docs/spec/` (kept by the BA agent; spec and code are merged together).
 ''',
+        "docs/spec/README.md": f'''# {name}: specification
+
+The source of truth for how the product behaves. The BA agent keeps it up to date with each story, on the story's
+branch, so spec and code are reviewed and merged together in one merge request.
+
+## Contents
+
+No spec yet: the first story adds its file here, one line each, e.g.
+`- [Expenses](expenses.md): add, list and delete expenses (R-EXP-*)`.
+
+## Conventions
+
+- One Markdown file per feature area. Rules have IDs `R-<AREA>-<n>` (R-EXP-1, R-EXP-2...); an ID is never reused.
+- Acceptance criteria refer to the rules they check. API: method, path, request, responses with status codes.
+- Diagrams: ```mermaid blocks in the text; larger ones (architecture, deployment) as `diagrams/*.drawio`.
+- Every change adds a line to [changelog.md](changelog.md).
+''',
+        "docs/spec/changelog.md": "# Spec changelog\n\nOne line per change, newest last: date, ticket, what changed.\n\n"
+                                  "- Spec started (empty), with the project.\n",
     }
 
 
