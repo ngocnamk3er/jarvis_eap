@@ -263,7 +263,8 @@ CREATE TABLE IF NOT EXISTS thread_messages (
     content TEXT NOT NULL,
     tool_calls_json TEXT NOT NULL DEFAULT '[]',
     target_server_id TEXT,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    thinking TEXT NOT NULL DEFAULT ''  -- an agent's thinking during the turn (services/thinking.py)
 );
 CREATE INDEX IF NOT EXISTS idx_thread_messages ON thread_messages (project_id, thread_key, created_at);
 
@@ -481,6 +482,8 @@ def init_db() -> None:
     """Create or upgrade the schema. A new platform starts without projects: they are made from a template."""
     with get_conn() as conn:
         conn.execute(SCHEMA_SQL)
+        # added 2026-12-29: the agent's thinking, kept with its message
+        conn.execute("ALTER TABLE thread_messages ADD COLUMN IF NOT EXISTS thinking TEXT NOT NULL DEFAULT ''")
         _point_jira_mcps(conn)
         # sandboxes run on the default runtime since 2026-12-28, no longer in Kata VMs
         conn.execute("UPDATE servers SET runtime_stack = 'Sandbox' WHERE runtime_stack = 'Kata sandbox'")

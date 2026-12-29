@@ -356,6 +356,7 @@ export interface ThreadMessage {
   tool_calls: ToolCallRecord[];
   target_server_id: string | null;
   created_at: string;
+  thinking?: string; // the agent's thinking during the turn (folded away under the message)
 }
 
 /** One agent turn going on in a thread, as GET …/threads/{key}/live streams it (backend services/live.py). */

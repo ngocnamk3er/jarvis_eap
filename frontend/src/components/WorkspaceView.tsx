@@ -16,7 +16,7 @@ import {
   Terminal as TerminalIcon,
   Wrench,
 } from "lucide-react";
-import { LiveRunCard } from "@/components/LiveRunCard";
+import { LiveRunCard, Thinking } from "@/components/LiveRunCard";
 import { MentionInput } from "@/components/MentionInput";
 import { OrchestratorBar } from "@/components/OrchestratorBar";
 import {
@@ -438,6 +438,11 @@ export function WorkspaceView({
                   {new Date(m.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
                 </span>
               </div>
+              {m.thinking && (
+                <div className="mb-1.5">
+                  <Thinking text={m.thinking} live={false} />
+                </div>
+              )}
               <div className="text-xs leading-relaxed whitespace-pre-wrap">{m.content}</div>
 
               {m.tool_calls && m.tool_calls.length > 0 && (

@@ -262,6 +262,7 @@ def test_think_tags_are_shown_as_thinking_and_kept_out_of_the_reply(ckpt, monkey
     llm = Streaming(replies=[first, AIMessage("<think>\nAll green.\n</think>\n\nAll tests pass now.")], streaming=True)
     turn, run, events = _live_run(llm, executed, monkeypatch)
     assert turn.text == "All tests pass now."  # the saved message
+    assert turn.thinking == "The tests failed, run them again.\n\nAll green."  # saved with it, one part per call
     assert _thinking_and_text(run) == [("thinking", "The tests failed, run them again."), ("text", "Running the tests."),
                                        ("thinking", "\nAll green.\n"), ("text", "All tests pass now.")]
     assert "<" not in "".join(e.get("delta", "") for e in events)  # no piece of a tag reached the browser
@@ -284,7 +285,7 @@ def test_a_reply_with_only_the_closing_tag_was_thinking_up_to_it(ckpt, monkeypat
 def test_thinking_in_a_field_of_its_own_is_shown_as_thinking(ckpt, monkeypatch):
     reply = AIMessage("Done.", additional_kwargs={"reasoning": "Nothing left to do."})
     turn, run, events = _live_run(Reasoning(replies=[reply], streaming=True), [], monkeypatch)
-    assert turn.text == "Done."
+    assert turn.text == "Done." and turn.thinking == "Nothing left to do."
     assert _thinking_and_text(run) == [("thinking", "Nothing left to do."), ("text", "Done.")]
 
 

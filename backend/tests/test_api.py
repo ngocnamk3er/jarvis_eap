@@ -1384,6 +1384,30 @@ def test_an_agent_turn_is_streamed_step_by_step_then_its_message(client, monkeyp
     assert [tc["tool"] for tc in last["tool_calls"]][-1] == "bash"  # after the arrival move of the ticket
 
 
+def test_the_agents_thinking_is_saved_with_its_message(client, monkeypatch):
+    from app.config import settings
+    from app.services import agent_graph, agent_runner
+
+    monkeypatch.setattr(settings, "llm_api_key", "test")
+    long = "x" * (agent_runner.THINKING_LIMIT + 50)
+
+    async def graph(**kw):
+        return agent_graph.GraphTurn(text="Tests pass.", limit_hit=False, model_calls=2,
+                                     thinking="Run pytest first.\n\nAll green, report it.")
+
+    monkeypatch.setattr(agent_runner, "run_graph_turn", graph)
+    pid, members, _ = _seed(client)
+    chat = client.post(f"/api/projects/{pid}/threads/PAY-418/chat",
+                       json={"sender_member_id": members["DEV"]["id"], "message": "@dev run the tests"})
+    assert chat.status_code == 200, chat.text
+    saved = client.get(f"/api/projects/{pid}/threads/PAY-418/messages").json()
+    agent = [m for m in saved if m["sender_type"] == "agent"][-1]
+    assert agent["content"] == "Tests pass." and agent["thinking"] == "Run pytest first.\n\nAll green, report it."
+    assert all(m["thinking"] == "" for m in saved if m["sender_type"] == "human")
+    kept = agent_runner.keep_thinking(long)  # a long one keeps its end, the part that led to the answer
+    assert kept.endswith("x" * agent_runner.THINKING_LIMIT) and kept.startswith("[first 50 characters")
+
+
 def test_a_failed_turn_ends_its_live_run_with_the_error(client, monkeypatch):
     from app.config import settings
     from app.services import agent_runner, live

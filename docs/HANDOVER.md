@@ -161,8 +161,12 @@ xong (Jira MCP đã tách ra :8011 nên agent vẫn dùng được Jira).
     thinking (sự kiện live `rethink` đổi phần chữ đã hiện); `<think>` không đóng thì phần còn lại là thinking.
 - Middleware `SplitThinking` (trong cùng) bỏ thinking khỏi câu trả lời trước khi vào hội thoại: tin nhắn lưu, ticket và
   lượt gọi model sau chỉ có câu trả lời. Thẻ live hiện thinking riêng (nghiêng, nhạt; thu gọn "Thought · N chars").
-- Thinking **không lưu** cùng tin nhắn cuối (jarvis-frontend có lưu); chưa thử với model thật (OpenRouter 402, Qwen ở
-  máy công ty): khi chạy Qwen, xem thẻ live có tách đúng không.
+- Thinking **lưu kèm tin nhắn cuối** (commit sau): cột `thread_messages.thinking` (backend tự `ALTER TABLE … ADD COLUMN
+  IF NOT EXISTS` khi khởi động), gom thinking mọi lần gọi model trong lượt (`SplitThinking.parts` → `GraphTurn.thinking`
+  → `ctx.thinking`), tối đa 20.000 ký tự giữ phần cuối (`THINKING_LIMIT`). Tin nhắn agent và Orchestrator hiện dòng
+  "Thought · N chars" thu gọn phía trên nội dung.
+- Chưa thử với model thật (OpenRouter 402, Qwen ở máy công ty): khi chạy Qwen, xem thẻ live và tin nhắn có tách đúng
+  không.
 
 ### 2026-12-29: Xem agent làm việc trực tiếp (stream từng tool call + token), Penpot không bị cắt, cheat sheet cho BA (commit faf515d)
 

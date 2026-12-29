@@ -100,7 +100,7 @@ export function LiveRunCard({ run, badge }: { run: LiveRun; badge: Record<string
 }
 
 /** The model's thinking: while it goes on, its latest lines in a small box; once the model moved on, folded away. */
-function Thinking({ text, live }: { text: string; live: boolean }) {
+export function Thinking({ text, live }: { text: string; live: boolean }) {
   const label = (
     <span className="flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wide">
       <Brain className="w-3 h-3" /> {live ? "Thinking" : `Thought · ${text.length.toLocaleString()} chars`}

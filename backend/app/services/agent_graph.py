@@ -140,17 +140,27 @@ class TurnLimits(AgentMiddleware):
 
 class SplitThinking(AgentMiddleware):
     """Takes the model's <think>…</think> out of its reply, into additional_kwargs["reasoning"], before the reply
-    joins the conversation: the saved message, the ticket and the next model call get only what it said."""
+    joins the conversation: the message's text, the ticket and the next model call get only what it said. The
+    turn's thinking (also what came in a field of its own) is collected, to be saved with the agent's message."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.parts: list[str] = []  # the turn's thinking, one part per model call
 
     async def awrap_model_call(self, request: ModelRequest, handler):
         response = await handler(request)
         for message in getattr(response, "result", None) or []:
-            if isinstance(message, AIMessage) and isinstance(message.content, str):
+            if not isinstance(message, AIMessage):
+                continue
+            if isinstance(message.content, str):
                 thinking, answer = split_thinking(message.content)
                 if thinking:
                     before = message.additional_kwargs.get("reasoning") or ""
                     message.additional_kwargs["reasoning"] = f"{before}\n{thinking}".strip()
                     message.content = answer
+            reasoning = (message.additional_kwargs.get("reasoning") or "").strip()
+            if reasoning:
+                self.parts.append(reasoning)
         return response
 
 
@@ -164,6 +174,7 @@ class GraphTurn:
     model_calls: int
     new_messages: int = 0
     resumed: bool = False  # the role already had a conversation in this thread
+    thinking: str = ""  # the model's thinking in this turn, model calls apart by a blank line
 
 
 def cut_output(output: str, limit: int) -> str:
@@ -274,6 +285,7 @@ async def run_graph_turn(
     llm = llm or chat_model(model)
     turn = GraphTurn(text="", limit_hit=False, model_calls=0)
     limits = TurnLimits(max_rounds, warn_before, pending_images)
+    split = SplitThinking()
     saver = await checkpointer()
     graph = create_agent(
         llm,
@@ -285,7 +297,7 @@ async def run_graph_turn(
             SummarizationMiddleware(llm, backend=StateBackend(), trigger=("tokens", SUMMARIZE_AT_TOKENS),
                                     keep=("messages", KEEP_MESSAGES)),
             limits,
-            SplitThinking(),  # innermost: the reply as the model gave it
+            split,  # innermost: the reply as the model gave it
         ],
         checkpointer=saver,
         name=f"{role.lower()}-agent",
@@ -306,4 +318,5 @@ async def run_graph_turn(
     turn.text = (last.text if last else "") or ""
     turn.limit_hit = limits.limit_hit
     turn.model_calls = limits.calls
+    turn.thinking = "\n\n".join(split.parts)
     return turn

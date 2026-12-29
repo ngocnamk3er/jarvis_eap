@@ -202,6 +202,7 @@ def _row_to_msg(row) -> dict[str, Any]:
         "tool_calls": json.loads(row["tool_calls_json"] or "[]"),
         "target_server_id": row["target_server_id"],
         "created_at": row["created_at"],
+        "thinking": row["thinking"] or "",
     }
 
 
@@ -316,14 +317,15 @@ def _sse(event: dict[str, Any]) -> str:
 
 
 def _insert_msg(conn, project_id: str, thread_key: str, sender_type: str, sender_name: str, role: str,
-                content: str, tool_calls: list[dict[str, Any]] | None = None, server_id: str | None = None) -> dict[str, Any]:
+                content: str, tool_calls: list[dict[str, Any]] | None = None, server_id: str | None = None,
+                thinking: str = "") -> dict[str, Any]:
     mid = new_id("msg")
     conn.execute(
         """INSERT INTO thread_messages (id, project_id, thread_key, sender_type, sender_name, role,
-                                        content, tool_calls_json, target_server_id, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                                        content, tool_calls_json, target_server_id, created_at, thinking)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (mid, project_id, thread_key, sender_type, sender_name, role, content, json.dumps(tool_calls or []),
-         server_id, now_iso()),
+         server_id, now_iso(), thinking),
     )
     msg = _row_to_msg(conn.execute("SELECT * FROM thread_messages WHERE id = ?", (mid,)).fetchone())
     live.publish(project_id, thread_key, {"type": "message", "message": msg})  # browsers add it without a reload
@@ -523,7 +525,8 @@ async def _agent_turn(project: dict[str, Any], thread_key: str, role: str, messa
 
     with get_conn() as conn:
         agent_msg = _insert_msg(conn, project_id, thread_key, "agent", agent_cfg["display_name"], role, reply_text,
-                                [tc.model_dump() for tc in tool_calls], ctx.server["id"] if ctx.server else None)
+                                [tc.model_dump() for tc in tool_calls], ctx.server["id"] if ctx.server else None,
+                                thinking=ctx.thinking)
         _set_thread(conn, project_id, thread_key, active_role=role)
         notes: list[dict[str, Any]] = []
         for ev in ctx.events:
@@ -579,7 +582,7 @@ async def _orchestrator_turn(project: dict[str, Any], thread_key: str, message: 
         project=project, issue=issue, history=history, user_message=message, agent_cfg=agent_cfg, ctx=ctx)
     with get_conn() as conn:
         agent_msg = _insert_msg(conn, project_id, thread_key, "agent", agent_cfg["display_name"], ORCHESTRATOR,
-                                reply_text, [tc.model_dump() for tc in tool_calls])
+                                reply_text, [tc.model_dump() for tc in tool_calls], thinking=ctx.thinking)
         _set_thread(conn, project_id, thread_key, active_role=ORCHESTRATOR)
     return TurnResult(agent_msg, ctx, ORCHESTRATOR, agent_cfg["display_name"], None, issue, llm_mode, [])
 

@@ -8,8 +8,8 @@ ThinkingParser in chat_service.py):
   template often opens <think> in the prompt itself, so the answer has only the closing </think>: everything before
   it was thinking. A <think> never closed (the model was cut off) is thinking to the end.
 
-What is thinking is shown live (services/live.py) but kept out of the saved message, the ticket and the conversation
-the model is given again.
+What is thinking is shown live (services/live.py) and saved with the agent's message (thread_messages.thinking), but
+kept out of the message's text, the ticket and the conversation the model is given again.
 """
 
 from __future__ import annotations

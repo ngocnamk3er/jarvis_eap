@@ -125,6 +125,16 @@ class TurnContext:
     scope: list[str] = field(default_factory=list)  # product verification: the only hosts agents may reach
     agents: list[str] = field(default_factory=list)  # conductor: the roles that have an agent in this project
     reads: dict[str, str] = field(default_factory=dict)  # mr_diff / repo_read_file this turn: content hash -> summary
+    thinking: str = ""  # the model's thinking during the turn, saved with the agent's message
+
+
+THINKING_LIMIT = 20_000  # characters of a turn's thinking saved with its message (the end: it led to the answer)
+
+
+def keep_thinking(thinking: str) -> str:
+    if len(thinking) <= THINKING_LIMIT:
+        return thinking
+    return f"[first {len(thinking) - THINKING_LIMIT} characters of thinking not kept]\n" + thinking[-THINKING_LIMIT:]
 
 
 URL_RE = re.compile(r"\b(?:https?|wss?|ftp)://[^\s'\"<>()]+", re.I)
@@ -1208,6 +1218,7 @@ async def _run_llm_agent(
         live.end(run, error=f"{type(exc).__name__}: {exc}"[:300] or "stopped")
         raise
     live.end(run)
+    ctx.thinking = keep_thinking(turn.thinking)
     text = strip_tool_markup(turn.text)
     if turn.limit_hit:
         note = (f"⚠️ Stopped at the tool-call limit ({MAX_TOOL_ROUNDS} rounds) before finishing; "

@@ -281,6 +281,7 @@ class ThreadMessageOut(BaseModel):
     tool_calls: list[ToolCallRecord] = Field(default_factory=list)
     target_server_id: str | None = None
     created_at: str
+    thinking: str = ""  # the agent's thinking during the turn (services/thinking.py)
 
 
 class ThreadChatRequest(BaseModel):
