@@ -151,7 +151,7 @@ xong (Jira MCP đã tách ra :8011 nên agent vẫn dùng được Jira).
 
 ## 4. Đã làm
 
-### 2026-12-29: Tách phần thinking của model (cách của jarvis-backend)
+### 2026-12-29: Tách phần thinking của model (cách của jarvis-backend) (commit 47c4bc0)
 
 - Hai kiểu model trả thinking, như `ThinkingChatOpenAI` + `ThinkingParser` bên jarvis-backend:
   - **trường riêng** `reasoning` (OpenRouter) / `reasoning_content` (vLLM, DeepSeek): `langchain-openai` 1.6 bỏ
