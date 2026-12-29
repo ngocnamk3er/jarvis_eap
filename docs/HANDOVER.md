@@ -151,11 +151,14 @@ xong (Jira MCP đã tách ra :8011 nên agent vẫn dùng được Jira).
 
 ## 4. Đã làm
 
-### 2026-12-29: Kịch bản test đi hết luồng người dùng, có sẵn prompt (commit c43fd12)
+### 2026-12-29: Kịch bản test đi hết luồng người dùng, có sẵn prompt (commit c43fd12, 1153888)
 
 - `docs/TEST_SCENARIO.md` viết lại: dự án mới `QD` (cổng `30200-30219`) bật PO, BA, DEV, REVIEWER, TESTER → mô tả dự án
   cho `@po` trong Project thread (prompt dán sẵn, yêu cầu đúng 3 story) → chạy orchestrator lần lượt `QD-1..3`, người
   merge ở giữa → tự bấm thử app. Kèm bảng prompt khi ticket bị kẹt. **Chưa chạy thử** (OpenRouter hết credit, 402).
+- (1153888) Dự án trong kịch bản bật thêm Design (Penpot), Diagram check (Mermaid), Editable diagrams (draw.io); prompt
+  cho PO yêu cầu mỗi story có phần "Thiết kế"; bước 4.2b kiểm thiết kế trước merge. Bridge Penpot
+  (`infra/penpot/bridge`) phải chạy, không thì Penpot báo "no connected plugin" (2026-12-29 nó đang tắt).
 - `infra/playwright/README.md`: dung lượng image, và cách pull tag `-amd64` / `-arm64` khi Docker cũ báo
   "OCI image index found".
 
