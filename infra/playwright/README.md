@@ -13,6 +13,21 @@ cd infra/playwright
 docker compose up -d
 ```
 
+The image is ~451 MB to download (~1.2 GB unpacked); from `mcr.microsoft.com` it took 15–20 minutes here.
+
+**"OCI image index found" on pull.** `v0.0.88` is an OCI image index (a list of the amd64 and arm64 images). An old
+Docker Engine, an old Podman/containerd, or a registry proxy or mirror (Nexus, Harbor, a company mirror) that does
+not handle OCI indexes refuses it with that message. Pull the single-platform tag instead (the registry serves it as
+a plain Docker v2 manifest to old clients) and give it the name the compose file uses:
+
+```bash
+docker pull mcr.microsoft.com/playwright/mcp:v0.0.88-amd64      # an ARM machine: v0.0.88-arm64
+docker tag mcr.microsoft.com/playwright/mcp:v0.0.88-amd64 mcr.microsoft.com/playwright/mcp:v0.0.88
+docker compose up -d
+```
+
+The lasting fix is a newer Docker, or a mirror that accepts OCI indexes.
+
 Before 2026-12-28 it ran as `npx @playwright/mcp` on the host (a command in `README.md`). Stop
 that one first if it is still running: both use port 8931.
 
