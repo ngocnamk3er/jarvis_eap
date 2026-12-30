@@ -151,7 +151,7 @@ xong (Jira MCP đã tách ra :8011 nên agent vẫn dùng được Jira).
 
 ## 4. Đã làm
 
-### 2026-12-30: Vẽ Penpot bằng SVG (`penpot_draw_svg`) + gợi ý sửa lỗi Penpot
+### 2026-12-30: Vẽ Penpot bằng SVG (`penpot_draw_svg`) + gợi ý sửa lỗi Penpot (commit 5aa5665)
 
 - Vấn đề: Qwen 3.6 35B viết code `execute_code` hay sai API (thuộc tính read-only, `textAlign`, biến không có giữa các
   lần gọi…).
