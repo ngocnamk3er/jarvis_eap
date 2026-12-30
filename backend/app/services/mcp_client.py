@@ -8,6 +8,7 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import json
+import re
 from typing import Any, AsyncIterator
 
 import httpx
@@ -46,6 +47,12 @@ def split_secrets(url: str, headers: dict[str, str] | None) -> tuple[str, dict[s
     parts = urlsplit(url)
     params = dict(parse_qsl(parts.query)) | query
     return urlunsplit(parts._replace(query=urlencode(params))), headers
+
+
+def redact(text: str) -> str:
+    """An error message without the query strings of the URLs in it: httpx puts the whole URL in its errors, and a
+    Penpot MCP URL carries its user token there (split_secrets)."""
+    return re.sub(r"(https?://[^\s'\"?#]+)\?[^\s'\"#]*", r"\1?…", text)
 
 
 class _Session:
@@ -151,7 +158,7 @@ async def discover_mcp_tools(url: str, headers: dict[str, str] | None = None) ->
         ]
         return True, tools, f"Connected to MCP server — discovered {len(tools)} tools."
     except Exception as exc:
-        return False, [], f"MCP connection error: {exc}"
+        return False, [], f"MCP connection error: {redact(str(exc))}"
 
 
 def _content_text(result: Any) -> str:
@@ -205,4 +212,4 @@ async def call_mcp_tool_full(
                   if isinstance(c, dict) and c.get("type") == "image" and c.get("data")]
         return not result.get("isError", False), _content_text(result)[:limit], images
     except Exception as exc:
-        return False, f"MCP tool call failed: {exc}", []
+        return False, f"MCP tool call failed: {redact(str(exc))}", []

@@ -82,7 +82,18 @@ and have the bot invite you to its team, or log in as the bot.
   and restarting the bridge empties it (checked 2026-12-29; the design itself is kept). The cheat sheet has agents key
   it by ticket and find their boards by name in later turns.
 - A failed `execute_code` comes back as text "Tool execution failed: …" without `isError`; the platform counts it as
-  failed (ERR in the thread).
+  failed (ERR in the thread). It also gets a "Hint:" line for known mistakes (`PENPOT_ERROR_HINTS` in
+  `agent_runner.py`).
+- New screens go through the platform tool `penpot_draw_svg` (`backend/app/services/penpot_svg.py`): the model writes
+  one SVG per screen; rect/circle/ellipse, text and base64 PNG/JPEG/GIF/WebP images become native Penpot layers named
+  by their SVG ids (texts stay editable, in Penpot's default font); paths, lines, polygons, `use`, gradients and
+  rotated groups go through `createShapeFromSvg`. What it cannot draw comes back as a "Not drawn as written" list.
+- Everything sent to `createShapeFromSvg` is checked first (path and points grammar, transforms, ids): on 2.18 the
+  malformed path `M350 40 l20 -20 l20 20 z34A` loops until the bridge's tab crashes, and boards not yet saved are lost.
+  An `<image>` inside the import gives a group Penpot cannot read back, so images are uploaded with `uploadMediaData`.
+- The MCP server refuses requests over ~100 KB (413), so big screens are sent in parts of ≤ 60 KB / 250 layers.
+- Text offsets (baseline, middle, larger first tspan) were measured against Chromium with Source Sans Pro on 2.18;
+  recheck them after a Penpot upgrade.
 
 ## The design file: `bridge/target.json`
 

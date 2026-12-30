@@ -1309,11 +1309,52 @@ def test_penpots_guide_is_fetched_whole_and_its_failures_count_as_failures(monke
 
     ok, _, out = run("penpot__high_level_overview", {})
     assert ok and out == guide  # whole: the graph cuts it at its own 32 000, not 6000 here
-    ok, summary, _ = run("penpot__execute_code", {"code": "shape.width = 5"})
+    ok, summary, out = run("penpot__execute_code", {"code": "shape.width = 5"})
     assert not ok  # shown as ERR in the thread, not OK
+    assert "\nHint: That property is read-only. Size: shape.resize(w, h)" in out  # and the model is told the fix
     ok, _, out = run("playwright__browser_snapshot", {})
     assert ok and len(out) == 6000  # other MCPs keep the old cut
     assert limits == [("high_level_overview", None), ("execute_code", 6000), ("browser_snapshot", 6000)]
+
+
+# Errors as Penpot 2.18 gives them (from a BA's log and from probing it), and a word of the fix each must point to.
+_PENPOT_ERRORS = [
+    ("Tool execution failed: Error: Error handling task: [PENPOT PLUGIN] Value not valid: Font weight '500' not "
+     "supported for the current font. Supported weights: 200, 300, 400, 600, 700, 900. Code: :fontWeight", '"600"'),
+    ("Cannot set property width of #<$G__27818$$> which has only a getter", "resize(w, h)"),
+    ("Cannot add property strokeWidthTop, object is not extensible", "s.strokes = ["),
+    ("[PENPOT PLUGIN] Value not valid: :rect. Code: :appendChild", "Only boards and groups take children"),
+    ("[PENPOT PLUGIN] Value not valid: :text. Code: :appendChild", "Only boards and groups take children"),
+    ("[PENPOT PLUGIN] Value not valid: . Code: :name", "non-empty string"),
+    ("Tool execution failed: Error: Error handling task: [PENPOT PLUGIN] Value not valid. Code: :createText",
+     "createText(text) takes one non-empty string"),
+    ("Tool execution failed: Error: Error handling task: Cannot set properties of null (setting 'name')",
+     'createText("") returns null'),
+    ("Tool execution failed: Error: Error handling task: Cannot read properties of undefined (reading 'id')",
+     "Variables do not survive between execute_code calls"),
+    ("Tool execution failed: Error: Error handling task: storage.set is not a function", "plain object"),
+    ("Tool execution failed: Error: Unexpected error sending task response: plugin sendMessage: the message could "
+     "not be cloned. Ensure the message does not contain functions", "do not draw those shapes again"),
+    ("Tool execution failed: Error: Error handling task: Permission user:read is not granted", "penpot.root"),
+    ("Tool execution failed: Error: No Penpot sessions are connected. Please connect the Penpot MCP plugin and "
+     "retry.", "bridge"),
+    ("[PENPOT PLUGIN] Value not valid. Code: :layoutChild", "look up layoutChild"),  # no hint of its own
+]
+
+
+@pytest.mark.parametrize("error,fix", _PENPOT_ERRORS)
+def test_a_failed_penpot_call_says_how_to_fix_it(error, fix):
+    from app.services.agent_runner import penpot_hint
+
+    hint = penpot_hint(error)
+    assert hint.startswith("\nHint: ") and fix in hint
+    assert hint.count("Hint:") == 1  # one error, one fix
+
+
+def test_a_penpot_error_without_a_known_fix_gets_no_hint():
+    from app.services.agent_runner import penpot_hint
+
+    assert penpot_hint("Tool execution failed: Error: Error handling task: Unexpected token ')'") == ""
 
 
 def test_the_ba_gets_the_penpot_cheat_sheet_only_with_the_penpot_mcp(monkeypatch):

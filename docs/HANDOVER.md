@@ -1,6 +1,6 @@
 # Bàn giao — Jarvis Platform MVP
 
-Cập nhật: **2026-12-29**. Đọc mục 1–3 là đủ để làm tiếp; các mục sau dùng khi cần tra cứu. Kịch bản test (tạo dự án mới, mô tả dự án cho `@po`, chạy từng ticket; có sẵn prompt): `docs/TEST_SCENARIO.md`.
+Cập nhật: **2026-12-30**. Đọc mục 1–3 là đủ để làm tiếp; các mục sau dùng khi cần tra cứu. Kịch bản test (tạo dự án mới, mô tả dự án cho `@po`, chạy từng ticket; có sẵn prompt): `docs/TEST_SCENARIO.md`.
 
 ## 1. Tóm tắt
 
@@ -150,6 +150,31 @@ used", có thêm bước **First build** (build ngay `main`, app mẫu lên dev 
 xong (Jira MCP đã tách ra :8011 nên agent vẫn dùng được Jira).
 
 ## 4. Đã làm
+
+### 2026-12-30: Vẽ Penpot bằng SVG (`penpot_draw_svg`) + gợi ý sửa lỗi Penpot
+
+- Vấn đề: Qwen 3.6 35B viết code `execute_code` hay sai API (thuộc tính read-only, `textAlign`, biến không có giữa các
+  lần gọi…).
+- Gợi ý sửa lỗi: `PENPOT_ERROR_HINTS` + `penpot_hint()` trong `agent_runner.py`. Lượt gọi Penpot MCP fail được thêm
+  dòng "Hint: …" (vd. size → `shape.resize(w, h)`); lỗi "Value not valid … Code: :X" lạ có gợi ý chung.
+- Tool mới `penpot_draw_svg(board, svg)` (`services/penpot_svg.py`), chỉ có khi project bật Penpot MCP có
+  `execute_code`. Model viết 1 SVG cho mỗi màn hình; platform đọc SVG (viewBox, CSS đơn giản, %, em, tspan,
+  dominant-baseline, text-anchor) rồi sinh script chạy qua `execute_code`:
+  - rect/circle/ellipse/text/ảnh base64 → layer Penpot thật, tên theo id SVG, text sửa được (font mặc định của
+    Penpot, màu từng tspan qua `getRange`, `lineHeight`);
+  - path/line/polygon/polyline/use/gradient/nhóm xoay → `createShapeFromSvg`, sau khi kiểm ngữ pháp kỹ;
+  - không vẽ được thì trả danh sách "Not drawn as written"; SVG đọc không được thì không gửi gì tới Penpot.
+  - Prompt BA/design: màn hình mới vẽ bằng `penpot_draw_svg`, `execute_code` chỉ để sửa.
+- Kiểm tra: fuzz 6000 SVG (Python, 0 lỗi), 3 lượt 192 SVG trên Penpot local (0 fail, 0 crash), stress 600 phần tử →
+  3 phần, 900 layer, 32 s. Vị trí text so với Chromium cùng font: lệch ≤ 1 px.
+- Phát hiện khi kiểm:
+  - path sai ngữ pháp (`M350 40 l20 -20 l20 20 z34A`) làm `createShapeFromSvg` lặp tới khi tab bridge crash, mất board
+    chưa lưu → giờ mọi thứ gửi vào import đều được kiểm trước;
+  - MCP từ chối request > ~100 KB (413) → chia phần ≤ 60 KB / 250 layer;
+  - `<image>` trong import cho group Penpot không đọc lại được → ảnh upload bằng `uploadMediaData`;
+  - thông báo lỗi MCP in cả URL có `userToken` → `mcp_client.redact()` bỏ query string.
+- Lưu ý: hằng số căn text đo trên Penpot 2.18, máy công ty cần cùng bản. Chưa thử với Qwen thật (mới test bằng script).
+  Key MCP bot đã lộ một lần trong log phiên làm việc (lỗi 413), đổi key nếu lo.
 
 ### 2026-12-29: MR không xoá nhánh nguồn khi merge nữa (commit 62c6d7a)
 

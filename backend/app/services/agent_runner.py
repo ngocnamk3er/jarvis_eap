@@ -17,7 +17,7 @@ from app.models import RoleType, ToolCallRecord
 from app.services.code_host import CodeHostError, RestGitLab
 from app.services.executor import run_command_on_server
 from app.services.jira_client import Issue, JiraError, MockJira, RestJira
-from app.services import live, spec_tools
+from app.services import live, penpot_svg, spec_tools
 from app.services import deploy as deploy_svc
 from app.services.deploy import describe_pipeline, qa_env, rollout_by
 from app.services.mcp_client import call_mcp_tool, call_mcp_tool_full, mcp_session_scope
@@ -258,6 +258,20 @@ def _openai_tool_specs(enabled_mcps: list[dict[str, Any]], jira_key: str = "", m
         ["mcp_name", "tool_name"],
     )]
     mcp = [*mcp_fns, *generic]
+    if any(mcp_slug(m) == "penpot" for m in enabled_mcps):
+        mcp.append(fn(
+            "penpot_draw_svg",
+            "Draw one screen in Penpot from SVG: a new board named `board`, to the right of the other boards, the "
+            "size of the SVG. rect, circle and ellipse become Penpot shapes; text becomes editable Penpot text (the "
+            "default font, Source Sans Pro); <g id=...> becomes a named group; path, line, polygon, polyline, image "
+            "and gradients are imported as paths. Each element's id becomes its layer name, so give every element "
+            "an id saying what it is (input-amount, button-save, row-expense). Write plain attributes (x, y, width, "
+            "height, rx, fill, stroke, stroke-width, font-size, font-weight, text-anchor) and translate() only; use "
+            "one <tspan dy=...> per extra line of a text. Returns the board's id and what could not be drawn.",
+            {"board": {"type": "string", "description": "The board's name: '<ISSUE-KEY> <screen>'."},
+             "svg": {"type": "string", "description": "The whole screen as one <svg> with width and height."}},
+            ["board", "svg"],
+        ))
     iid = {"iid": {"type": "integer", "description": "The MR number, e.g. 3 for !3."}}
     code_specs = {
         "mr_create": fn(
@@ -520,7 +534,7 @@ MCP_OUTPUT_LIMITS = {"penpot__high_level_overview": 32_000, "penpot__penpot_api_
 # Ideas also from the community skills ar27111994/penpot-mcp and github/awesome-copilot penpot-uiux-design (MIT),
 # where they matched what Penpot 2.18 does (some of their notes, e.g. on appendChild order, did not).
 PENPOT_CHEAT_SHEET = """Penpot API facts (checked on this Penpot); follow them rather than exploring the API:
-- Draw one screen per execute_code call (about 10 shapes). Keep ids in `storage` under your ticket's key \
+- New screens go through penpot_draw_svg. With execute_code, change one screen per call (about 10 shapes). Keep ids in `storage` under your ticket's key \
 (storage["<ISSUE-KEY>"] = { listBoard: b.id }) and get shapes back with penpotUtils.findShapeById(id). Return small plain \
 data (ids, names, sizes).
 - `storage` is a plain object (no get or set) shared by every agent drawing in this Penpot, and it is emptied when \
@@ -543,6 +557,98 @@ then l.appendChild(item) in reading order; await l.waitForLayoutUpdate() before 
 they are not needed. When a call fails, read the error, change the code, and do not send the same code again.
 """
 
+
+# Penpot's errors and what fixes them, appended to a failed call's output. Each message as Penpot 2.18 gives it
+# (checked 2026-12-30). An unknown name reads as undefined in execute_code, not as a ReferenceError, so a variable
+# kept from an earlier call shows up as "Cannot read properties of undefined".
+PENPOT_ERROR_HINTS: list[tuple[re.Pattern[str], str]] = [(re.compile(p), h) for p, h in (
+    (r"Font weight '[^']*' not supported",
+     'fontWeight is a string, one of the weights the error lists: "400" regular, "600" semibold, "700" bold.'),
+    (r"which has only a getter",
+     "That property is read-only. Size: shape.resize(w, h). Into a board: board.appendChild(shape)."),
+    (r"object is not extensible",
+     "Penpot objects take no new properties: that name is not in the API (look it up with penpot__penpot_api_info). "
+     'A border is a stroke: s.strokes = [{ strokeColor: "#D1D5DB", strokeOpacity: 1, strokeWidth: 1, '
+     'strokeStyle: "solid", strokeAlignment: "inner" }].'),
+    (r"Value not valid: :\w+\. Code: :appendChild",
+     "Only boards and groups take children, not rectangles or texts. Append both to the board, the background "
+     "first and the text after it (last appended is on top)."),
+    (r"Code: :name\b", "name must be a non-empty string."),
+    (r"Code: :createText", "penpot.createText(text) takes one non-empty string."),
+    (r"properties of null",
+     'Something is null: penpot.createText("") returns null (give it text), and penpotUtils.findShapeById returns '
+     "null for an id Penpot no longer has (storage is emptied when Penpot reloads: find the board by name)."),
+    (r"properties of undefined",
+     "Something is undefined. Variables do not survive between execute_code calls: each call is a new function, "
+     "and a name from an earlier call reads as undefined. Keep ids in storage[\"<ISSUE-KEY>\"] and get shapes back "
+     "with penpotUtils.findShapeById(id), or find your board by name in penpot.root.children."),
+    (r"storage\.\w+ is not a function",
+     'storage is a plain object: storage["<ISSUE-KEY>"] = { listBoard: b.id }, then read storage["<ISSUE-KEY>"].'),
+    (r"could not be cloned",
+     "The code ran and its shapes exist; only its return value could not be sent back. Return plain data such as "
+     "{ id: b.id, name: b.name }, and do not draw those shapes again: find them by name."),
+    (r"Permission \S+ is not granted",
+     "Users, teams and other files are not readable here, and drawing does not need them: work on penpot.root and "
+     "your boards."),
+    (r"No Penpot sessions are connected",
+     "Penpot's bridge is not connected. Do not retry in a loop: tell the human the Penpot bridge must be running, "
+     "and do the parts of the task that need no design."),
+)]
+
+
+def penpot_hint(output: str) -> str:
+    """What fixes a failed Penpot call, for the model: a small model guesses this API, and the bare error rarely says
+    what to do instead."""
+    hints = [h for p, h in PENPOT_ERROR_HINTS if p.search(output)]
+    m = None if hints else re.search(r"Value not valid.*?Code: :([\w-]+)", output)
+    if m:
+        hints.append(f"The value given to {m.group(1)} has the wrong type or format: look up {m.group(1)} with "
+                     "penpot__penpot_api_info.")
+    return "".join(f"\nHint: {h}" for h in hints)
+
+
+async def _draw_svg(args: dict[str, Any], ctx: TurnContext) -> tuple[bool, str, str]:
+    """penpot_draw_svg: the SVG is read and checked here, then drawn by one fixed script through execute_code
+    (services/penpot_svg.py)."""
+    match = next((m for m in ctx.enabled_mcps if mcp_slug(m) == "penpot"), None)
+    if not match:
+        return False, "Penpot not enabled", "This agent has no Penpot MCP server."
+    if "execute_code" not in [t["name"] for t in _mcp_tools(match)]:
+        return False, "Penpot drawing not allowed", "execute_code is not allowed on this agent's Penpot MCP server."
+    board = re.sub(r"\s+", " ", str(args.get("board", ""))).strip()[:120] or "Screen"
+    if ctx.issue_key and not board.upper().startswith(ctx.issue_key.upper()):
+        board = f"{ctx.issue_key} {board}"
+    try:
+        drawing = penpot_svg.read_svg(str(args.get("svg", "")))
+    except penpot_svg.SvgError as exc:
+        return False, f"Penpot → {board}: SVG not drawn", f"Nothing was drawn. {exc}"
+    res: dict[str, Any] = {}
+    notes = list(drawing.notes)
+    parts = penpot_svg.parts(drawing)
+    for n, ops in enumerate(parts):
+        ok, out, _ = await call_mcp_tool_full(
+            match, "execute_code", {"code": penpot_svg.script(board, drawing, ops, res.get("board"))}, limit=None)
+        try:
+            part = json.loads(out)["result"] if ok and not out.startswith("Tool execution failed") else None
+        except (ValueError, KeyError, TypeError):
+            part = None
+        if not isinstance(part, dict) or not part.get("board"):
+            why = (part or {}).get("error") if isinstance(part, dict) else out[:1500]
+            if not res:
+                return False, f"Penpot → {board}: failed", f"Nothing was drawn: {why}{penpot_hint(str(why))}"
+            notes.append(f"part {n + 1} of {len(parts)} was not drawn: {why}")
+            break
+        notes += part.get("notes", [])
+        res = {**part, "layers": res.get("layers", 0) + part.get("layers", 0), "same": res.get("same", part["same"])}
+    text = (f"Drew board '{res['name']}' ({res['width']:g}x{res['height']:g}, id {res['board']}) with "
+            f"{res['layers']} layers named by their SVG ids; texts are editable, in Penpot's default font. "
+            f"Check it with penpot__export_shape (shapeId {res['board']}).")
+    if notes:
+        text += "\nNot drawn as written:\n" + "\n".join(f"- {n}" for n in notes[:20])
+    if res.get("same"):
+        text += (f"\nOther boards already have this name ({', '.join(res['same'])}): this one is to the right of "
+                 "them. Say in the ticket which is current.")
+    return True, f"Penpot → draw {res['name']}" + (f" ({len(notes)} not drawn as written)" if notes else ""), text
 
 
 def mcp_function_specs(enabled_mcps: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -701,6 +807,9 @@ async def _execute_tool(name: str, args: dict[str, Any], ctx: TurnContext) -> tu
         ctx.delegations += 1
         return await ctx.delegate(role, key, task)
 
+    if name == "penpot_draw_svg":
+        return await _draw_svg(args, ctx)
+
     if "__" in name:  # an MCP server's tool, exposed as its own function
         slug, tool_name = name.split("__", 1)
         match = next((m for m in ctx.enabled_mcps if mcp_slug(m) == slug), None)
@@ -729,6 +838,8 @@ async def _execute_tool(name: str, args: dict[str, Any], ctx: TurnContext) -> tu
         ok, out, images = await call_mcp_tool_full(match, tool_name, args, limit=None if whole else 6000)
         if ok and slug == "penpot" and out.startswith("Tool execution failed"):
             ok = False  # Penpot reports a failed execute_code as text, without isError: show it as failed
+        if not ok and slug == "penpot":
+            out += penpot_hint(out)
         ok, out = await spec_tools.finish(slug, tool_name, ok, out, save_as, ctx.server)
         if save_as:
             args = {**args, "save_as": save_as}
@@ -1160,11 +1271,13 @@ async def _run_llm_agent(
         if any(mcp_slug(m) == "penpot" for m in ctx.enabled_mcps):
             code_flow += (
                 "Design (Penpot): the project's Penpot design file is open for you. Call penpot__high_level_overview "
-                "once before drawing. penpot__execute_code runs JavaScript against the Penpot plugin API (`penpot`); "
-                "use penpot__penpot_api_info to look up an API you are unsure of. Put each screen on its own board "
-                "named '<ISSUE-KEY> <screen>', build it from shapes and text (not images), and keep earlier boards "
-                "unless the ticket says otherwise. After drawing, check it with penpot__export_shape on the board and "
-                "describe in the ticket which boards you made.\n"
+                "once before drawing. Draw each screen with penpot_draw_svg: write the screen as one SVG (its width "
+                "and height the screen's) and it becomes a board named '<ISSUE-KEY> <screen>' of Penpot shapes and "
+                "editable texts, one call per screen. Build screens from shapes and text (not images), and keep "
+                "earlier boards unless the ticket says otherwise. penpot__execute_code runs JavaScript against the "
+                "Penpot plugin API (`penpot`): use it only to change something already drawn, and "
+                "penpot__penpot_api_info to look up an API you are unsure of. After drawing, check each board with "
+                "penpot__export_shape and describe in the ticket which boards you made.\n"
             ) + PENPOT_CHEAT_SHEET
         if ctx.code:
             code_flow += spec_flow(agent_cfg["role"], branch_hint, ctx)
